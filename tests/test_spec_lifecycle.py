@@ -1,0 +1,99 @@
+"""Business tests: end-to-end Spec lifecycle (new -> phases/TODO -> status -> search -> archive)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from spec_hub.cli import main as cli_main
+
+
+def _run_json(data_dir: Path, *args: str, capsys) -> tuple[int, dict | list]:
+    code = cli_main(["--data-dir", str(data_dir), *args, "--json"])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_spec_full_lifecycle_from_draft_to_central_archive(tmp_path: Path, capsys) -> None:
+    hub_data = tmp_path / "hub-data"
+    proj_dir = tmp_path / "demo-proj"
+    proj_dir.mkdir()
+
+    assert _run_json(hub_data, "project", "add", "demo", str(proj_dir), capsys=capsys)[0] == 0
+
+    # 1. Create a new spec draft
+    code, created = _run_json(
+        hub_data, "new", "fast-distill", "--project", "demo", "--title", "快速蒸馏管线", capsys=capsys
+    )
+    assert code == 0
+    assert created["status"] == "draft"
+    spec_file = Path(created["file_path"])
+    assert spec_file.exists()
+
+    # 2. Check & uncheck TODO deterministically, keeping surrounding content intact
+    code, phases_before = _run_json(hub_data, "phases", "fast-distill", capsys=capsys)
+    assert code == 0
+    assert phases_before["total"] == 1 and phases_before["done"] == 0
+
+    code, checked = _run_json(hub_data, "todo", "check", "fast-distill", "P1", "1", capsys=capsys)
+    assert code == 0
+    assert checked["todo"]["checked"] is True
+    assert checked["phase_just_completed"] is True
+    assert "  - [x] <具体动作与预期产物>" in spec_file.read_text(encoding="utf-8")
+
+    code, unchecked = _run_json(hub_data, "todo", "uncheck", "fast-distill", "P1", "1", capsys=capsys)
+    assert code == 0
+    assert unchecked["todo"]["checked"] is False
+
+    # 3. Transition status draft -> in_progress -> done
+    code, in_prog = _run_json(hub_data, "status", "fast-distill", "in_progress", capsys=capsys)
+    assert code == 0 and in_prog["status"] == "in_progress"
+
+    code, done = _run_json(hub_data, "status", "fast-distill", "done", capsys=capsys)
+    assert code == 0 and done["status"] == "done"
+
+    # 4. Archive moves spec into central archive/<project>/
+    code, archived = _run_json(hub_data, "archive", "fast-distill", capsys=capsys)
+    assert code == 0
+    assert archived["status"] == "archived"
+    assert archived["storage_mode"] == "central"
+    archived_path = Path(archived["file_path"])
+    assert archived_path.parent == (hub_data / "archive" / "demo").resolve()
+    assert archived_path.exists()
+    assert not spec_file.exists()
+
+
+def test_cross_project_chinese_and_english_search_with_filters(tmp_path: Path, capsys) -> None:
+    hub_data = tmp_path / "hub-data"
+    p_a = tmp_path / "proj-a"
+    p_b = tmp_path / "proj-b"
+    p_a.mkdir()
+    p_b.mkdir()
+
+    _run_json(hub_data, "project", "add", "proj-a", str(p_a), capsys=capsys)
+    _run_json(hub_data, "project", "add", "proj-b", str(p_b), capsys=capsys)
+
+    doc_a = p_a / "fast-scan.md"
+    doc_a.write_text("# 增量快速扫描\n支持异步索引与批量缓存。\n", encoding="utf-8")
+    doc_b = p_b / "eval-grader.md"
+    doc_b.write_text("# 独立评测框架\n支持多维度 grader 与批量缓存报告。\n", encoding="utf-8")
+
+    _run_json(hub_data, "register", str(doc_a), "--project", "proj-a", "--status", "in_progress", capsys=capsys)
+    _run_json(hub_data, "register", str(doc_b), "--project", "proj-b", "--status", "archived", capsys=capsys)
+
+    # 3+ char Chinese trigram search
+    _, res_cn3 = _run_json(hub_data, "search", "快速扫描", capsys=capsys)
+    assert [r["slug"] for r in res_cn3] == ["fast-scan"]
+
+    # 2-char Chinese search across projects
+    _, res_cn2 = _run_json(hub_data, "search", "缓存", capsys=capsys)
+    assert {r["slug"] for r in res_cn2} == {"fast-scan", "eval-grader"}
+
+    # English search
+    _, res_en = _run_json(hub_data, "search", "grader", capsys=capsys)
+    assert [r["slug"] for r in res_en] == ["eval-grader"]
+
+    # Project + status filter
+    _, res_filtered = _run_json(
+        hub_data, "search", "缓存", "--project", "proj-a", "--status", "in_progress", capsys=capsys
+    )
+    assert [r["slug"] for r in res_filtered] == ["fast-scan"]

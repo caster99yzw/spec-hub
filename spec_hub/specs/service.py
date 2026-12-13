@@ -1,0 +1,501 @@
+"""Spec lifecycle business service: create, register, sync, phases/TODO, status, archive."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from spec_hub.projects import ProjectRegistry, import_existing_specs
+from spec_hub.specs.document import (
+    default_spec_template,
+    normalize_archived_spec_header,
+    parse_spec_file,
+    update_status_in_file,
+    update_todo_in_file,
+)
+from spec_hub.specs.repository import VALID_STATUSES, SpecRepository, normalize_slug
+from spec_hub.storage import HubPaths, SQLiteStore, resolve_paths, utc_now_iso
+
+
+class SpecService:
+    """Facade for all deterministic Spec and Project operations."""
+
+    def __init__(
+        self,
+        paths: HubPaths | None = None,
+        store: SQLiteStore | None = None,
+        hook_runner: Any | None = None,
+    ) -> None:
+        self.paths = paths or resolve_paths()
+        self.store = store or SQLiteStore(self.paths)
+        self.projects = ProjectRegistry(self.store)
+        self.specs = SpecRepository(self.store)
+        self._hook_runner = hook_runner
+
+    def _dispatch_hooks(
+        self,
+        event: str,
+        *,
+        spec: dict[str, Any],
+        project: dict[str, Any],
+        changes: dict[str, Any] | None = None,
+        no_hooks: bool = False,
+    ) -> list[dict[str, Any]]:
+        if no_hooks:
+            return []
+        if self._hook_runner is None:
+            from spec_hub.plugins import HookDispatcher
+
+            self._hook_runner = HookDispatcher(self.paths)
+        return self._hook_runner.dispatch(
+            event=event,
+            spec=spec,
+            project=project,
+            changes=changes or {},
+            specs_repo=self.specs,
+        )
+
+    # ── Projects ──────────────────────────────────────────────────────────
+
+    def add_project(self, name: str, root_path: str | Path) -> dict[str, Any]:
+        return self.projects.register(name, root_path)
+
+    def remove_project(self, name: str) -> dict[str, Any]:
+        return self.projects.remove(name)
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        return self.projects.list_all()
+
+    def import_project_specs(self, project_name: str) -> dict[str, Any]:
+        return import_existing_specs(
+            project_name, projects=self.projects, specs=self.specs
+        )
+
+    # ── Incremental File Sync ─────────────────────────────────────────────
+
+    def sync_spec(self, slug: str, *, force: bool = False) -> dict[str, Any]:
+        spec = self.specs.get(slug)
+        if not spec:
+            raise KeyError(f"Spec '{slug}' not found")
+        path = Path(spec["file_path"])
+        if not path.exists():
+            return spec
+        mtime_ns = path.stat().st_mtime_ns
+        if not force and mtime_ns == spec["file_mtime_ns"]:
+            return spec
+
+        parsed = parse_spec_file(path)
+        content = path.read_text(encoding="utf-8")
+        return self.specs.save(
+            slug=spec["slug"],
+            title=parsed.title,
+            project_id=spec["project_id"],
+            project_name=spec["project"],
+            status=spec["status"],
+            storage_mode=spec["storage_mode"],
+            file_path=str(path),
+            phases=parsed.phases_as_dicts(),
+            content=content,
+            file_mtime_ns=mtime_ns,
+            archived_at=spec["archived_at"],
+            doc_date=parsed.doc_date or None,
+        )
+
+    def sync_all(self, *, project: str | None = None) -> int:
+        updated = 0
+        for sp in self.specs.list_all(project=project):
+            p = Path(sp["file_path"])
+            if p.exists() and p.stat().st_mtime_ns != sp["file_mtime_ns"]:
+                self.sync_spec(sp["slug"], force=True)
+                updated += 1
+        return updated
+
+    # ── Create & Register ─────────────────────────────────────────────────
+
+    def new_spec(
+        self,
+        slug: str,
+        *,
+        project_name: str,
+        title: str | None = None,
+        content: str | None = None,
+        no_hooks: bool = False,
+    ) -> dict[str, Any]:
+        project = self.projects.require(project_name)
+        norm_slug = normalize_slug(slug)
+        if self.specs.get(norm_slug):
+            raise FileExistsError(f"Spec '{norm_slug}' already exists")
+
+        proj_dir = self.paths.specs_dir / project["name"]
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        target = proj_dir / f"{norm_slug}.md"
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        eff_title = title or norm_slug
+        body = (
+            content
+            if content is not None
+            else default_spec_template(
+                eff_title,
+                date_str,
+                project_name=project["name"],
+                project_root=project["root_path"],
+            )
+        )
+
+        provisional = {
+            "slug": norm_slug,
+            "title": eff_title,
+            "project": project["name"],
+            "status": "draft",
+            "storage_mode": "central",
+            "file_path": str(target.resolve()),
+            "ext_data": {},
+        }
+        before = self._dispatch_hooks(
+            "before_save",
+            spec=provisional,
+            project=project,
+            changes={"action": "new"},
+            no_hooks=no_hooks,
+        )
+
+        target.write_text(body, encoding="utf-8")
+        parsed = parse_spec_file(target)
+        rec = self.specs.save(
+            slug=norm_slug,
+            title=parsed.title,
+            project_id=project["id"],
+            project_name=project["name"],
+            status="draft",
+            storage_mode="central",
+            file_path=str(target.resolve()),
+            phases=parsed.phases_as_dicts(),
+            content=body,
+            file_mtime_ns=target.stat().st_mtime_ns,
+            doc_date=parsed.doc_date or date_str,
+        )
+        after = self._dispatch_hooks(
+            "after_save",
+            spec=rec,
+            project=project,
+            changes={"action": "new"},
+            no_hooks=no_hooks,
+        )
+        rec = self.specs.get(norm_slug) or rec
+        rec["hook_results"] = before + after
+        return rec
+
+    def register_spec(
+        self,
+        file_path: str | Path,
+        *,
+        project_name: str,
+        slug: str | None = None,
+        status: str | None = None,
+        no_hooks: bool = False,
+    ) -> dict[str, Any]:
+        project = self.projects.require(project_name)
+        p = Path(file_path).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Spec file not found: {p}")
+
+        parsed = parse_spec_file(p)
+        content = p.read_text(encoding="utf-8")
+        existing = self.specs.get_by_file_path(str(p))
+
+        if slug:
+            norm_slug = normalize_slug(slug)
+        elif existing:
+            norm_slug = existing["slug"]
+        else:
+            norm_slug = self.specs.allocate_unique_slug(normalize_slug(p.stem), project_name)
+
+        eff_status = status or parsed.inferred_status or "draft"
+        if eff_status not in VALID_STATUSES:
+            raise ValueError(f"Invalid status: {eff_status}")
+
+        provisional = {
+            "slug": norm_slug,
+            "title": parsed.title,
+            "project": project["name"],
+            "status": eff_status,
+            "storage_mode": "linked",
+            "file_path": str(p),
+            "ext_data": existing["ext_data"] if existing else {},
+        }
+        before = self._dispatch_hooks(
+            "before_save",
+            spec=provisional,
+            project=project,
+            changes={"action": "register"},
+            no_hooks=no_hooks,
+        )
+        rec = self.specs.save(
+            slug=norm_slug,
+            title=parsed.title,
+            project_id=project["id"],
+            project_name=project["name"],
+            status=eff_status,
+            storage_mode="linked",
+            file_path=str(p),
+            phases=parsed.phases_as_dicts(),
+            content=content,
+            file_mtime_ns=p.stat().st_mtime_ns,
+            doc_date=parsed.doc_date or None,
+        )
+        after = self._dispatch_hooks(
+            "after_save",
+            spec=rec,
+            project=project,
+            changes={"action": "register"},
+            no_hooks=no_hooks,
+        )
+        rec = self.specs.get(norm_slug) or rec
+        rec["hook_results"] = before + after
+        return rec
+
+    # ── Query / Search / Phases ───────────────────────────────────────────
+
+    def list_specs(
+        self,
+        *,
+        project: str | None = None,
+        status: str | None = None,
+        sync: bool = True,
+    ) -> list[dict[str, Any]]:
+        if sync:
+            self.sync_all(project=project)
+        return self.specs.list_all(project=project, status=status)
+
+    def search_specs(
+        self,
+        query: str,
+        *,
+        project: str | None = None,
+        status: str | None = None,
+        limit: int = 20,
+        sync: bool = True,
+    ) -> list[dict[str, Any]]:
+        if sync:
+            self.sync_all(project=project)
+        return self.specs.search(query, project=project, status=status, limit=limit)
+
+    def show_spec(self, slug: str, *, include_content: bool = True) -> dict[str, Any]:
+        rec = self.sync_spec(slug)
+        if include_content:
+            p = Path(rec["file_path"])
+            rec["content"] = p.read_text(encoding="utf-8") if p.exists() else ""
+        return rec
+
+    def get_phases(self, slug: str) -> dict[str, Any]:
+        rec = self.sync_spec(slug)
+        phases = rec["phases"]
+        return {
+            "slug": rec["slug"],
+            "title": rec["title"],
+            "project": rec["project"],
+            "status": rec["status"],
+            "done": sum(ph.get("done", 0) for ph in phases),
+            "total": sum(ph.get("total", 0) for ph in phases),
+            "phases": phases,
+        }
+
+    # ── TODO / Status / Archive ───────────────────────────────────────────
+
+    def set_todo(
+        self,
+        slug: str,
+        phase_id: str,
+        todo_index: int,
+        *,
+        checked: bool,
+        no_hooks: bool = False,
+    ) -> dict[str, Any]:
+        rec = self.sync_spec(slug)
+        p = Path(rec["file_path"])
+        if not p.exists():
+            raise FileNotFoundError(f"Spec file missing: {p}")
+
+        todo_item, updated_phase, just_completed = update_todo_in_file(
+            p, phase_id, todo_index, checked=checked
+        )
+        updated_spec = self.sync_spec(slug, force=True)
+
+        hook_results: list[dict[str, Any]] = []
+        if just_completed:
+            project = self.projects.get(updated_spec["project"])
+            if project:
+                hook_results = self._dispatch_hooks(
+                    "after_phase_done",
+                    spec=updated_spec,
+                    project=project,
+                    changes={
+                        "phase_id": updated_phase.id,
+                        "phase_title": updated_phase.title,
+                    },
+                    no_hooks=no_hooks,
+                )
+                updated_spec = self.specs.get(slug) or updated_spec
+
+        return {
+            "slug": updated_spec["slug"],
+            "phase": updated_phase.to_dict(),
+            "todo": todo_item.to_dict(),
+            "phase_just_completed": just_completed,
+            "phases": updated_spec["phases"],
+            "hook_results": hook_results,
+        }
+
+    def set_status(
+        self,
+        slug: str,
+        new_status: str,
+        *,
+        no_hooks: bool = False,
+    ) -> dict[str, Any]:
+        if new_status not in ("draft", "saved", "in_progress", "done"):
+            raise ValueError(
+                "status must be one of draft | saved | in_progress | done (use archive for archived)"
+            )
+        rec = self.sync_spec(slug)
+        old_status = rec["status"]
+        project = self.projects.require(rec["project"])
+
+        before = self._dispatch_hooks(
+            "before_status_change",
+            spec=rec,
+            project=project,
+            changes={"from_status": old_status, "to_status": new_status},
+            no_hooks=no_hooks,
+        )
+
+        p = Path(rec["file_path"])
+        mtime_ns = rec["file_mtime_ns"]
+        if p.exists():
+            update_status_in_file(p, new_status, datetime.now().strftime("%Y-%m-%d"))
+            mtime_ns = p.stat().st_mtime_ns
+
+        updated = self.specs.update_status(slug, new_status, file_mtime_ns=mtime_ns)
+        if p.exists():
+            updated = self.sync_spec(slug, force=True)
+
+        after = self._dispatch_hooks(
+            "after_status_change",
+            spec=updated,
+            project=project,
+            changes={"from_status": old_status, "to_status": new_status},
+            no_hooks=no_hooks,
+        )
+        updated = self.specs.get(slug) or updated
+        updated["hook_results"] = before + after
+        return updated
+
+    def archive_spec(self, slug: str, *, no_hooks: bool = False) -> dict[str, Any]:
+        rec = self.sync_spec(slug)
+        project = self.projects.require(rec["project"])
+        old_status = rec["status"]
+        src_path = Path(rec["file_path"])
+
+        before = self._dispatch_hooks(
+            "before_archive",
+            spec=rec,
+            project=project,
+            changes={"from_status": old_status, "to_status": "archived"},
+            no_hooks=no_hooks,
+        )
+
+        archive_dir = self.paths.archive_dir / project["name"]
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = archive_dir / f"{rec['slug']}.md"
+
+        date_str = datetime.now().strftime("%Y-%m-%d")
+        if dest_path.exists() and dest_path.resolve() != src_path.resolve():
+            dest_path = archive_dir / f"{rec['slug']}-{date_str}.md"
+            idx = 2
+            while dest_path.exists():
+                dest_path = archive_dir / f"{rec['slug']}-{date_str}-{idx}.md"
+                idx += 1
+
+        if src_path.exists() and src_path.resolve() != dest_path.resolve():
+            shutil.move(str(src_path), str(dest_path))
+
+        if dest_path.exists():
+            normalize_archived_spec_header(
+                dest_path,
+                code=rec["code"],
+                project_name=project["name"],
+                project_root=project["root_path"],
+                date_str=date_str,
+            )
+            parsed = parse_spec_file(dest_path)
+            content = dest_path.read_text(encoding="utf-8")
+            mtime_ns = dest_path.stat().st_mtime_ns
+        else:
+            parsed = None
+            content = ""
+            mtime_ns = rec["file_mtime_ns"]
+
+        updated = self.specs.save(
+            slug=rec["slug"],
+            title=parsed.title if parsed else rec["title"],
+            project_id=rec["project_id"],
+            project_name=rec["project"],
+            status="archived",
+            storage_mode="central",
+            file_path=str(dest_path.resolve()),
+            phases=parsed.phases_as_dicts() if parsed else rec["phases"],
+            content=content,
+            file_mtime_ns=mtime_ns,
+            archived_at=utc_now_iso(),
+            doc_date=date_str,
+        )
+        after = self._dispatch_hooks(
+            "after_archive",
+            spec=updated,
+            project=project,
+            changes={
+                "from_status": old_status,
+                "to_status": "archived",
+                "archived_path": str(dest_path.resolve()),
+            },
+            no_hooks=no_hooks,
+        )
+        updated = self.specs.get(slug) or updated
+        updated["hook_results"] = before + after
+        return updated
+
+    # ── Local OS Shortcuts ────────────────────────────────────────────────
+
+    def open_dir(self, slug: str) -> dict[str, Any]:
+        rec = self.specs.get(slug)
+        if not rec:
+            raise KeyError(f"Spec '{slug}' not found")
+        target = Path(rec["project_root_path"])
+        if not target.exists():
+            raise FileNotFoundError(f"Project directory not found: {target}")
+        self._open_os_path(target)
+        return {"slug": slug, "opened": str(target)}
+
+    def open_doc(self, slug: str) -> dict[str, Any]:
+        rec = self.specs.get(slug)
+        if not rec:
+            raise KeyError(f"Spec '{slug}' not found")
+        target = Path(rec["file_path"])
+        if not target.exists():
+            raise FileNotFoundError(f"Spec file not found: {target}")
+        self._open_os_path(target)
+        return {"slug": slug, "opened": str(target)}
+
+    @staticmethod
+    def _open_os_path(path: Path) -> None:
+        if sys.platform == "win32":
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])

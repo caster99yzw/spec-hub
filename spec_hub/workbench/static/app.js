@@ -1,0 +1,1236 @@
+/* Spec Hub Desktop Workbench — SPEC-NNN cards, project manager, auto-resume in-progress Claude sessions */
+
+const STATUS_GROUPS = [
+  { key: "draft", label: "草稿" },
+  { key: "saved", label: "创建" },
+  { key: "in_progress", label: "开发中" },
+  { key: "archived", label: "归档" },
+];
+
+const state = {
+  projects: [],
+  selectedProject: "",
+  specs: [],
+  selectedSlug: null,
+  selectedSpec: null,
+  selectedPhaseId: null,
+  viewMode: "doc",
+  docMode: "rendered",
+  collapsedGroups: { archived: true },
+  term: null,
+  fitAddon: null,
+  ws: null,
+  activeSessionId: null,
+  paletteItems: [],
+  paletteIndex: 0,
+};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { detail: text };
+  }
+  if (!res.ok) {
+    const msg =
+      (data && (data.error || data.detail || data.reason)) || `HTTP ${res.status}`;
+    const err = new Error(msg);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function showBanner(message, level = "info") {
+  const el = document.getElementById("feedback-banner");
+  el.textContent = message;
+  el.className = `feedback-banner ${level}`;
+  el.classList.remove("hidden");
+  clearTimeout(showBanner._timer);
+  showBanner._timer = setTimeout(() => el.classList.add("hidden"), 5500);
+}
+
+function reportHookResults(hookResults) {
+  if (!Array.isArray(hookResults) || hookResults.length === 0) return;
+  const failed = hookResults.filter((r) => !r.ok);
+  if (failed.length > 0) {
+    showBanner(
+      `Hook 警告: ${failed.map((r) => `[${r.plugin}] ${r.message}`).join("; ")}`,
+      "warn"
+    );
+  } else {
+    const msgs = hookResults
+      .filter((r) => r.message)
+      .map((r) => `[${r.plugin}] ${r.message}`)
+      .join("; ");
+    if (msgs) showBanner(msgs, "info");
+  }
+}
+
+function setViewMode(mode) {
+  state.viewMode = mode;
+  for (const b of document.querySelectorAll(".seg-btn")) {
+    b.classList.toggle("active", b.dataset.view === mode);
+  }
+  document.getElementById("workspace-body").className = `workspace-body view-${mode}`;
+  if (mode !== "doc") {
+    setTimeout(fitTerminal, 30);
+  }
+}
+
+// ── Projects & Searchable Picker ─────────────────────────────────────────
+
+async function loadProjects() {
+  state.projects = await api("/api/projects");
+  if (
+    state.selectedProject &&
+    !state.projects.some((p) => p.name === state.selectedProject)
+  ) {
+    state.selectedProject = "";
+  }
+  updateProjectPickerTrigger();
+  renderProjectPickerList("");
+  renderProjectsManageList();
+
+  const createSel = document.getElementById("create-project");
+  createSel.innerHTML = "";
+  for (const p of state.projects) {
+    const opt = document.createElement("option");
+    opt.value = p.name;
+    opt.textContent = `${p.name} — ${p.root_path}`;
+    createSel.appendChild(opt);
+  }
+}
+
+function updateProjectPickerTrigger() {
+  const labelEl = document.getElementById("project-picker-label");
+  const countEl = document.getElementById("project-picker-count");
+  const totalSpecs = state.projects.reduce((acc, p) => acc + (p.spec_count || 0), 0);
+
+  if (!state.selectedProject) {
+    labelEl.textContent = "全部项目";
+    countEl.textContent = String(totalSpecs);
+  } else {
+    const found = state.projects.find((p) => p.name === state.selectedProject);
+    labelEl.textContent = state.selectedProject;
+    countEl.textContent = String(found ? found.spec_count : 0);
+  }
+}
+
+function renderProjectPickerList(filterText) {
+  const listEl = document.getElementById("project-picker-list");
+  listEl.innerHTML = "";
+  const kw = (filterText || "").trim().toLowerCase();
+  const totalSpecs = state.projects.reduce((acc, p) => acc + (p.spec_count || 0), 0);
+
+  if (!kw || "全部项目".includes(kw) || "all".includes(kw)) {
+    const allBtn = document.createElement("button");
+    allBtn.type = "button";
+    allBtn.className = "picker-option" + (!state.selectedProject ? " active" : "");
+    allBtn.innerHTML = `
+      <span class="picker-option-name">全部项目</span>
+      <span class="picker-option-count">${totalSpecs}</span>
+    `;
+    allBtn.addEventListener("click", () => selectProjectFilter(""));
+    listEl.appendChild(allBtn);
+  }
+
+  const matched = state.projects.filter(
+    (p) => !kw || p.name.toLowerCase().includes(kw) || p.root_path.toLowerCase().includes(kw)
+  );
+  if (matched.length === 0) {
+    listEl.innerHTML += '<div class="muted" style="padding:10px">无匹配项目</div>';
+    return;
+  }
+  for (const p of matched) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "picker-option" + (state.selectedProject === p.name ? " active" : "");
+    btn.innerHTML = `
+      <span class="picker-option-name">${escapeHtml(p.name)}</span>
+      <span class="picker-option-count">${p.spec_count}</span>
+    `;
+    btn.addEventListener("click", () => selectProjectFilter(p.name));
+    listEl.appendChild(btn);
+  }
+}
+
+function selectProjectFilter(projectName) {
+  state.selectedProject = projectName;
+  updateProjectPickerTrigger();
+  closeProjectPicker();
+  loadSpecs();
+}
+
+function toggleProjectPicker() {
+  const menu = document.getElementById("project-picker-menu");
+  const trigger = document.getElementById("project-picker-trigger");
+  if (!menu.classList.contains("hidden")) {
+    closeProjectPicker();
+  } else {
+    menu.classList.remove("hidden");
+    trigger.classList.add("open");
+    trigger.setAttribute("aria-expanded", "true");
+    const input = document.getElementById("project-filter-input");
+    input.value = "";
+    renderProjectPickerList("");
+    input.focus();
+  }
+}
+
+function closeProjectPicker() {
+  const menu = document.getElementById("project-picker-menu");
+  const trigger = document.getElementById("project-picker-trigger");
+  menu.classList.add("hidden");
+  trigger.classList.remove("open");
+  trigger.setAttribute("aria-expanded", "false");
+}
+
+// ── Plugin Management Modal ──────────────────────────────────────────────
+
+async function openPluginsModal() {
+  document.getElementById("plugins-modal").classList.remove("hidden");
+  await loadAndRenderPlugins();
+}
+
+function closePluginsModal() {
+  document.getElementById("plugins-modal").classList.add("hidden");
+}
+
+async function loadAndRenderPlugins() {
+  const listEl = document.getElementById("plugins-manage-list");
+  const plugins = await api("/api/plugins");
+  listEl.innerHTML = "";
+  if (plugins.length === 0) {
+    listEl.innerHTML = '<div class="muted">暂无已安装插件</div>';
+    return;
+  }
+  for (const p of plugins) {
+    const row = document.createElement("div");
+    row.className = "proj-manage-item";
+
+    const info = document.createElement("div");
+    info.className = "proj-manage-info";
+    info.innerHTML = `
+      <div class="proj-manage-name">${escapeHtml(p.name)}</div>
+      <div class="proj-manage-path" title="${escapeHtml(p.description || p.path)}">${escapeHtml(p.description || p.path)}</div>
+    `;
+
+    const actions = document.createElement("div");
+    actions.className = "proj-manage-actions";
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.className = "btn btn-ghost btn-sm";
+    toggleBtn.textContent = p.enabled ? "停用" : "启用";
+    toggleBtn.addEventListener("click", async () => {
+      try {
+        await api(
+          `/api/plugins/${encodeURIComponent(p.name)}/${p.enabled ? "disable" : "enable"}`,
+          { method: "POST" }
+        );
+        await loadAndRenderPlugins();
+      } catch (err) {
+        showBanner(err.message, "error");
+      }
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "btn btn-danger btn-sm";
+    delBtn.textContent = "卸载";
+    delBtn.addEventListener("click", async () => {
+      if (!confirm(`确定卸载插件「${p.name}」？`)) return;
+      try {
+        await api(`/api/plugins/${encodeURIComponent(p.name)}`, { method: "DELETE" });
+        await loadAndRenderPlugins();
+      } catch (err) {
+        showBanner(err.message, "error");
+      }
+    });
+
+    actions.appendChild(toggleBtn);
+    actions.appendChild(delBtn);
+    row.appendChild(info);
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  }
+}
+
+async function handleInstallPlugin() {
+  const srcEl = document.getElementById("new-plugin-source");
+  const projEl = document.getElementById("new-plugin-projects");
+  const source = srcEl.value.trim();
+  if (!source) {
+    showBanner("请输入插件本地路径或 Git URL", "warn");
+    return;
+  }
+  const projects = projEl.value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  try {
+    await api("/api/plugins/install", {
+      method: "POST",
+      body: JSON.stringify({ source, projects: projects.length ? projects : null }),
+    });
+    srcEl.value = "";
+    projEl.value = "";
+    await loadAndRenderPlugins();
+    showBanner("插件安装成功（已热生效）", "info");
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+// ── Project Management Modal ─────────────────────────────────────────────
+
+function openProjectsModal() {
+  renderProjectsManageList();
+  document.getElementById("projects-modal").classList.remove("hidden");
+}
+
+function closeProjectsModal() {
+  document.getElementById("projects-modal").classList.add("hidden");
+}
+
+function renderProjectsManageList() {
+  const listEl = document.getElementById("projects-manage-list");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (state.projects.length === 0) {
+    listEl.innerHTML = '<div class="muted">暂无已注册项目</div>';
+    return;
+  }
+  for (const p of state.projects) {
+    const row = document.createElement("div");
+    row.className = "proj-manage-item";
+
+    const info = document.createElement("div");
+    info.className = "proj-manage-info";
+    info.innerHTML = `
+      <div class="proj-manage-name">${escapeHtml(p.name)}</div>
+      <div class="proj-manage-path" title="${escapeHtml(p.root_path)}">${escapeHtml(p.root_path)}</div>
+    `;
+
+    const actions = document.createElement("div");
+    actions.className = "proj-manage-actions";
+
+    const impBtn = document.createElement("button");
+    impBtn.className = "btn btn-ghost btn-sm";
+    impBtn.textContent = "导入 Spec";
+    impBtn.addEventListener("click", async () => {
+      try {
+        const res = await api(`/api/projects/${encodeURIComponent(p.name)}/import-specs`, {
+          method: "POST",
+        });
+        await loadProjects();
+        await loadSpecs();
+        showBanner(`已从 ${p.name} 导入 ${res.count} 条 Spec`, "info");
+      } catch (err) {
+        showBanner(err.message, "error");
+      }
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "btn btn-danger btn-sm";
+    delBtn.textContent = "删除";
+    delBtn.addEventListener("click", async () => {
+      if (!confirm(`确定从 Spec Hub 中移除项目「${p.name}」及其 ${p.spec_count} 条索引记录？（不会删除磁盘源码和文档）`)) {
+        return;
+      }
+      try {
+        await api(`/api/projects/${encodeURIComponent(p.name)}`, { method: "DELETE" });
+        if (state.selectedSpec && state.selectedSpec.project === p.name) {
+          state.selectedSlug = null;
+          state.selectedSpec = null;
+          detachTerminal();
+          renderWorkspace();
+        }
+        await loadProjects();
+        await loadSpecs();
+      } catch (err) {
+        showBanner(err.message, "error");
+      }
+    });
+
+    actions.appendChild(impBtn);
+    actions.appendChild(delBtn);
+    row.appendChild(info);
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  }
+}
+
+async function handleAddProject() {
+  const nameEl = document.getElementById("new-proj-name");
+  const pathEl = document.getElementById("new-proj-path");
+  const name = nameEl.value.trim();
+  const rootPath = pathEl.value.trim();
+  if (!name || !rootPath) {
+    showBanner("请输入项目名称和根目录路径", "warn");
+    return;
+  }
+  try {
+    await api("/api/projects", {
+      method: "POST",
+      body: JSON.stringify({ name, root_path: rootPath }),
+    });
+    nameEl.value = "";
+    pathEl.value = "";
+    await loadProjects();
+    await loadSpecs();
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+// ── Specs List (Neat 2-Line Cards: [SPEC-NNN] Title / Project · Date) ────
+
+async function loadSpecs() {
+  const q = document.getElementById("search-input").value.trim();
+  const params = new URLSearchParams();
+  if (state.selectedProject) params.set("project", state.selectedProject);
+  if (q) params.set("q", q);
+  state.specs = await api(`/api/specs?${params.toString()}`);
+
+  const activeCount = state.specs.filter(
+    (s) => s.session && s.session.status !== "exited"
+  ).length;
+  const dot = document.getElementById("active-sessions-dot");
+  dot.className = "status-dot " + (activeCount > 0 ? "dot-running" : "dot-none");
+  document.getElementById("active-sessions-text").textContent = `${activeCount} 个活跃会话`;
+
+  renderSpecGroups();
+}
+
+function renderSpecGroups() {
+  const container = document.getElementById("spec-groups");
+  container.innerHTML = "";
+  const isSearching = document.getElementById("search-input").value.trim().length > 0;
+
+  for (const grp of STATUS_GROUPS) {
+    // Merge any legacy 'done' specs into 'archived' visually if present
+    const items = state.specs.filter((s) =>
+      grp.key === "archived"
+        ? s.status === "archived" || s.status === "done"
+        : s.status === grp.key
+    );
+    const block = document.createElement("div");
+    block.className = "group-block";
+
+    const collapsed = isSearching ? false : !!state.collapsedGroups[grp.key];
+    const header = document.createElement("div");
+    header.className = `group-header group-${grp.key}`;
+    header.innerHTML = `
+      <span class="group-title-left"><span>${collapsed ? "▸" : "▾"}</span><span>${grp.label}</span></span>
+      <span class="group-count">${items.length}</span>
+    `;
+    header.addEventListener("click", () => {
+      state.collapsedGroups[grp.key] = !state.collapsedGroups[grp.key];
+      renderSpecGroups();
+    });
+    block.appendChild(header);
+
+    if (!collapsed && items.length > 0) {
+      const list = document.createElement("div");
+      list.className = "group-list";
+
+      for (const sp of items) {
+        const card = document.createElement("div");
+        card.className = "spec-card" + (sp.slug === state.selectedSlug ? " active" : "");
+        card.title = `${sp.code} ${sp.title}`;
+        card.addEventListener("click", () => selectSpec(sp.slug));
+
+        const sessStatus = sp.session ? sp.session.status : "none";
+        const row1 = document.createElement("div");
+        row1.className = "spec-card-row1";
+        row1.innerHTML = `
+          <span class="spec-code">${escapeHtml(sp.code)}</span>
+          <span class="spec-card-title">${escapeHtml(sp.title)}</span>
+          <span class="status-dot dot-${sessStatus}" title="Claude 会话: ${sessStatus}"></span>
+        `;
+        card.appendChild(row1);
+
+        const dateText = (sp.doc_date || sp.created_at || "").slice(0, 10);
+        const row2 = document.createElement("div");
+        row2.className = "spec-card-row2";
+        row2.innerHTML = `
+          <span class="spec-card-proj">${escapeHtml(sp.project)}</span>
+          <span class="spec-card-date">${escapeHtml(dateText)}</span>
+        `;
+        card.appendChild(row2);
+
+        if (isSearching && sp.snippet) {
+          const snip = document.createElement("div");
+          snip.className = "spec-snippet";
+          snip.textContent = sp.snippet;
+          card.appendChild(snip);
+        }
+
+        list.appendChild(card);
+      }
+      block.appendChild(list);
+    }
+
+    container.appendChild(block);
+  }
+}
+
+// ── Select Spec & State-Driven Claude Lifecycle ──────────────────────────
+
+async function selectSpec(slug) {
+  state.selectedSlug = slug;
+  state.selectedPhaseId = null;
+  const sp = await api(`/api/specs/${encodeURIComponent(slug)}`);
+  state.selectedSpec = sp;
+  renderSpecGroups();
+  renderWorkspace();
+
+  const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
+  if (hasLiveSession) return;
+
+  // Draft stage: no need to remember past session — start a fresh Claude for drafting automatically
+  if (sp.status === "draft") {
+    try {
+      const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
+        method: "POST",
+        body: JSON.stringify({ resume: false }),
+      });
+      if (state.selectedSlug === sp.slug) {
+        state.selectedSpec.session = sess;
+        updateSessionToolbar(sess);
+        setViewMode("split");
+        attachTerminal(sess.session_id);
+        await loadSpecs();
+      }
+    } catch (err) {
+      showBanner(`启动草稿 Claude 失败: ${err.message}`, "warn");
+    }
+    return;
+  }
+
+  // In-progress stage: auto-resume the remembered Claude session
+  if (sp.status === "in_progress" && sp.claude_session_id) {
+    try {
+      const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
+        method: "POST",
+        body: JSON.stringify({ resume: true }),
+      });
+      if (state.selectedSlug === sp.slug) {
+        state.selectedSpec.session = sess;
+        updateSessionToolbar(sess);
+        setViewMode("split");
+        attachTerminal(sess.session_id);
+        showBanner(`已自动恢复 ${sp.code} 的 Claude 会话`, "info");
+        await loadSpecs();
+      }
+    } catch (err) {
+      showBanner(`自动恢复会话失败: ${err.message}`, "warn");
+    }
+  }
+}
+
+function renderMarkdown(mdText) {
+  const renderedEl = document.getElementById("doc-rendered");
+  const rawEl = document.getElementById("doc-raw");
+  rawEl.textContent = mdText || "";
+  if (window.marked && typeof window.marked.parse === "function") {
+    renderedEl.innerHTML = window.marked.parse(mdText || "", { gfm: true, breaks: false });
+  } else {
+    renderedEl.textContent = mdText || "";
+  }
+  applyDocMode();
+}
+
+function applyDocMode() {
+  const renderedEl = document.getElementById("doc-rendered");
+  const rawEl = document.getElementById("doc-raw");
+  const isRendered = state.docMode === "rendered";
+  renderedEl.classList.toggle("hidden", !isRendered);
+  rawEl.classList.toggle("hidden", isRendered);
+  document.getElementById("btn-doc-rendered").classList.toggle("active", isRendered);
+  document.getElementById("btn-doc-raw").classList.toggle("active", !isRendered);
+}
+
+function renderWorkspace() {
+  const emptyEl = document.getElementById("empty-state");
+  const wsEl = document.getElementById("spec-workspace");
+
+  if (!state.selectedSpec) {
+    emptyEl.classList.remove("hidden");
+    wsEl.classList.add("hidden");
+    return;
+  }
+
+  emptyEl.classList.add("hidden");
+  wsEl.classList.remove("hidden");
+
+  const sp = state.selectedSpec;
+  document.getElementById("ws-code").textContent = sp.code;
+  document.getElementById("btn-open-dir").title = `打开项目目录：${sp.project_root_path}`;
+
+  // Stage-specific primary button in topbar:
+  //   draft -> 保存 | saved -> 开始执行 | in_progress -> 归档 | archived -> none
+  const stageBtn = document.getElementById("btn-stage-action");
+  if (sp.status === "draft") {
+    stageBtn.textContent = "保存";
+    stageBtn.className = "btn btn-primary";
+    stageBtn.dataset.action = "save";
+  } else if (sp.status === "saved") {
+    stageBtn.textContent = "开始执行";
+    stageBtn.className = "btn btn-primary";
+    stageBtn.dataset.action = "implement";
+  } else if (sp.status === "in_progress") {
+    stageBtn.textContent = "归档";
+    stageBtn.className = "btn btn-primary";
+    stageBtn.dataset.action = "archive";
+  } else {
+    stageBtn.className = "btn btn-primary hidden";
+    stageBtn.dataset.action = "";
+  }
+
+  const linksEl = document.getElementById("ws-ext-links");
+  linksEl.innerHTML = "";
+  for (const lnk of sp.ext_links || []) {
+    const a = document.createElement("a");
+    a.className = "ext-link-badge";
+    a.href = lnk.url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = lnk.label || lnk.url;
+    linksEl.appendChild(a);
+  }
+
+  renderMarkdown(sp.content || "");
+  renderPhasesBar(sp);
+
+  const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
+  if (hasLiveSession) {
+    updateSessionToolbar(sp.session);
+    setViewMode("split");
+    attachTerminal(sp.session.session_id);
+  } else {
+    updateSessionToolbar(null);
+    detachTerminal();
+    setViewMode("doc");
+  }
+}
+
+function renderPhasesBar(sp) {
+  const barEl = document.getElementById("phases-bar");
+  const stepperEl = document.getElementById("phases-stepper");
+  stepperEl.innerHTML = "";
+
+  if (!sp.phases || sp.phases.length === 0) {
+    barEl.classList.add("hidden");
+    return;
+  }
+  barEl.classList.remove("hidden");
+
+  // Determine current active phase: user-picked, or first incomplete phase, or last if all done
+  const allDone = sp.phases.every((p) => p.completed);
+  const autoCurrent = sp.phases.find((p) => !p.completed) || sp.phases[sp.phases.length - 1];
+  const currentId = state.selectedPhaseId || autoCurrent.id;
+  const currentPhase = sp.phases.find((p) => p.id === currentId) || autoCurrent;
+
+  const track = document.createElement("div");
+  track.className = "stepper-track";
+
+  const summary = document.createElement("span");
+  summary.className = "stepper-summary";
+  summary.innerHTML = allDone
+    ? `共 <strong>${sp.phases.length}</strong> 段 · 已全部完成`
+    : `共 <strong>${sp.phases.length}</strong> 段 · 当前 <strong>${escapeHtml(currentPhase.id)}</strong>`;
+  track.appendChild(summary);
+
+  sp.phases.forEach((ph, idx) => {
+    if (idx > 0) {
+      const line = document.createElement("span");
+      line.className = "step-line" + (sp.phases[idx - 1].completed ? " done" : "");
+      track.appendChild(line);
+    }
+    const isCurrent = !allDone && ph.id === currentPhase.id;
+    const node = document.createElement("button");
+    node.type = "button";
+    node.className =
+      "step-node" + (ph.completed ? " done" : "") + (isCurrent ? " current" : "");
+    node.title = `${ph.id}${ph.title ? "：" + ph.title : ""} (${ph.done}/${ph.total})`;
+    node.innerHTML = `<span class="step-dot"></span><span>${escapeHtml(ph.id)}</span>`;
+    node.addEventListener("click", () => {
+      state.selectedPhaseId = ph.id;
+      renderPhasesBar(state.selectedSpec);
+    });
+    track.appendChild(node);
+  });
+
+  stepperEl.appendChild(track);
+
+  // When in_progress, provide a clean button on the right to dispatch the marked current phase
+  if (sp.status === "in_progress" && !allDone) {
+    const goBtn = document.createElement("button");
+    goBtn.className = "btn btn-ghost btn-sm";
+    goBtn.textContent = `执行 ${currentPhase.id}`;
+    goBtn.addEventListener("click", () => dispatchPhaseToClaude(currentPhase.id));
+    stepperEl.appendChild(goBtn);
+  }
+}
+
+// ── Claude Execution & Resume ────────────────────────────────────────────
+
+async function startClaudeSession({ markInProgress }) {
+  if (!state.selectedSpec) return;
+  const sp = state.selectedSpec;
+  try {
+    if (markInProgress && (sp.status === "draft" || sp.status === "saved")) {
+      const updated = await api(`/api/specs/${encodeURIComponent(sp.slug)}/status`, {
+        method: "POST",
+        body: JSON.stringify({ status: "in_progress" }),
+      });
+      reportHookResults(updated.hook_results);
+      sp.status = updated.status;
+    }
+
+    const firstPending =
+      markInProgress && !sp.claude_session_id
+        ? (sp.phases || []).find((p) => !p.completed)
+        : null;
+
+    const shouldResume = sp.status === "in_progress" && !!sp.claude_session_id;
+    const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
+      method: "POST",
+      body: JSON.stringify({
+        phase: firstPending ? firstPending.id : null,
+        resume: shouldResume,
+      }),
+    });
+    sp.session = sess;
+    if (sess.claude_session_id) sp.claude_session_id = sess.claude_session_id;
+    renderWorkspace();
+    if (sess.resumed) {
+      showBanner(`已恢复 ${sp.code} 上次的 Claude 会话`, "info");
+    } else if (markInProgress) {
+      showBanner(`已开始执行 ${sp.code}（进入开发中）`, "info");
+    }
+    await loadSpecs();
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+async function handleStageAction() {
+  if (!state.selectedSpec) return;
+  const sp = state.selectedSpec;
+  const action = document.getElementById("btn-stage-action").dataset.action;
+
+  if (action === "save") {
+    try {
+      const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/status`, {
+        method: "POST",
+        body: JSON.stringify({ status: "saved" }),
+      });
+      reportHookResults(res.hook_results);
+      showBanner(`${sp.code} 已保存进入「创建」`, "info");
+      await selectSpec(sp.slug);
+      await loadSpecs();
+    } catch (err) {
+      showBanner(err.message, "error");
+    }
+  } else if (action === "implement") {
+    await startClaudeSession({ markInProgress: true });
+  } else if (action === "archive") {
+    if (!confirm(`确认归档 ${sp.code}「${sp.title}」？`)) return;
+    try {
+      const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/archive`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      reportHookResults(res.hook_results);
+      if (state.activeSessionId) {
+        await api(`/api/sessions/${encodeURIComponent(state.activeSessionId)}`, { method: "DELETE" }).catch(() => {});
+        detachTerminal();
+      }
+      showBanner(`${sp.code} 已归档`, "info");
+      await selectSpec(sp.slug);
+      await loadSpecs();
+    } catch (err) {
+      showBanner(err.message, "error");
+    }
+  }
+}
+
+async function dispatchPhaseToClaude(phaseId) {
+  if (!state.selectedSpec) return;
+  try {
+    const res = await api(
+      `/api/specs/${encodeURIComponent(state.selectedSpec.slug)}/dispatch-phase`,
+      { method: "POST", body: JSON.stringify({ phase: phaseId }) }
+    );
+    state.selectedSpec.session = res.session;
+    if (res.session.claude_session_id) {
+      state.selectedSpec.claude_session_id = res.session.claude_session_id;
+    }
+    if (res.status) state.selectedSpec.status = res.status;
+    updateSessionToolbar(res.session);
+    setViewMode("split");
+    attachTerminal(res.session.session_id);
+    showBanner(`已派发 ${phaseId} 给 Claude 执行`, "info");
+    await loadSpecs();
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+async function openCurrentProjectDir() {
+  if (!state.selectedSpec) return;
+  try {
+    await api(`/api/specs/${encodeURIComponent(state.selectedSpec.slug)}/open-dir`, {
+      method: "POST",
+    });
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+// ── Terminal (xterm.js + WebSocket) ──────────────────────────────────────
+
+function ensureXterm() {
+  if (state.term) return;
+  const container = document.getElementById("xterm-container");
+  const term = new window.Terminal({
+    cursorBlink: true,
+    fontSize: 13.5,
+    lineHeight: 1.3,
+    fontFamily: '"Cascadia Code", "JetBrains Mono", Consolas, monospace',
+    theme: {
+      background: "#08090e",
+      foreground: "#eceff7",
+      cursor: "#7aa2ff",
+      selectionBackground: "rgba(94, 139, 255, 0.3)",
+    },
+  });
+  const fitAddon = new window.FitAddon.FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(container);
+  fitAddon.fit();
+
+  term.onData((data) => {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ type: "input", data }));
+    }
+  });
+
+  window.addEventListener("resize", fitTerminal);
+  state.term = term;
+  state.fitAddon = fitAddon;
+}
+
+function fitTerminal() {
+  if (!state.fitAddon || !state.term) return;
+  try {
+    state.fitAddon.fit();
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(
+        JSON.stringify({ type: "resize", cols: state.term.cols, rows: state.term.rows })
+      );
+    }
+  } catch {}
+}
+
+function detachTerminal() {
+  if (state.ws) {
+    state.ws.close();
+    state.ws = null;
+  }
+  state.activeSessionId = null;
+  if (state.term) state.term.reset();
+}
+
+function attachTerminal(sessionId) {
+  ensureXterm();
+  if (state.activeSessionId === sessionId && state.ws && state.ws.readyState === WebSocket.OPEN) {
+    fitTerminal();
+    return;
+  }
+  detachTerminal();
+  state.activeSessionId = sessionId;
+  state.term.reset();
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/ws/terminal/${sessionId}`);
+  state.ws = ws;
+
+  ws.onopen = () => {
+    fitTerminal();
+    state.term.focus();
+  };
+
+  ws.onmessage = (evt) => {
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.type === "output" && msg.data) {
+        state.term.write(msg.data);
+      } else if (msg.type === "exit") {
+        state.term.write("\r\n\x1b[90m[会话已退出]\x1b[0m\r\n");
+        updateSessionToolbar(null);
+        loadSpecs();
+      }
+    } catch {
+      state.term.write(evt.data);
+    }
+  };
+}
+
+function updateSessionToolbar(session) {
+  const dot = document.getElementById("term-status-dot");
+  const text = document.getElementById("term-status-text");
+  const startImpl = document.getElementById("btn-start-implement");
+  const startDisc = document.getElementById("btn-start-discuss");
+  const stopBtn = document.getElementById("btn-stop-session");
+  const docDisc = document.getElementById("btn-doc-start-discuss");
+
+  const status = state.selectedSpec ? state.selectedSpec.status : "";
+  const isArchived = status === "archived" || status === "done";
+  const active = !!(session && session.status !== "exited");
+  const canResume = !!(status === "in_progress" && state.selectedSpec && state.selectedSpec.claude_session_id);
+  startImpl.textContent = canResume ? "继续执行" : "开始执行";
+
+  if (isArchived) {
+    dot.className = "status-dot dot-none";
+    text.textContent = "已归档";
+    startImpl.classList.add("hidden");
+    startDisc.classList.add("hidden");
+    stopBtn.classList.add("hidden");
+    docDisc.classList.add("hidden");
+    return;
+  }
+
+  if (active) {
+    dot.className = `status-dot dot-${session.status}`;
+    const modeText = status === "draft" ? "起草中" : session.resumed ? "已恢复" : "运行中";
+    text.textContent = `Claude ${modeText}`;
+    text.title = session.cwd || "";
+    startImpl.classList.add("hidden");
+    startDisc.classList.add("hidden");
+    stopBtn.classList.remove("hidden");
+    docDisc.classList.add("hidden");
+  } else {
+    dot.className = "status-dot dot-none";
+    text.textContent = "Claude 未启动";
+    text.title = "";
+    // In 'saved' stage, show 讨论 in doc pane (开始执行 is in topbar); in 'in_progress' show 继续执行
+    startImpl.classList.toggle("hidden", status === "draft");
+    startDisc.classList.remove("hidden");
+    stopBtn.classList.add("hidden");
+    docDisc.classList.toggle("hidden", status !== "saved");
+  }
+}
+
+// ── Create Spec Modal ────────────────────────────────────────────────────
+
+let relatedSearchTimer = null;
+
+function openCreateModal() {
+  document.getElementById("create-modal").classList.remove("hidden");
+  document.getElementById("create-idea").focus();
+}
+
+function closeCreateModal() {
+  document.getElementById("create-modal").classList.add("hidden");
+}
+
+async function searchRelatedForCreate() {
+  const idea = document.getElementById("create-idea").value.trim();
+  const listEl = document.getElementById("related-list");
+  const countEl = document.getElementById("related-count");
+  if (!idea) {
+    countEl.textContent = "0 条命中";
+    listEl.innerHTML = '<div class="muted">输入想法后自动触发 FTS5 跨项目检索...</div>';
+    return;
+  }
+  const rows = await api(`/api/specs?q=${encodeURIComponent(idea)}&limit=8`);
+  countEl.textContent = `${rows.length} 条命中`;
+  if (rows.length === 0) {
+    listEl.innerHTML = '<div class="muted">未检索到相关历史 Spec，可直接启动创建会话。</div>';
+    return;
+  }
+  listEl.innerHTML = "";
+  for (const r of rows) {
+    const label = document.createElement("label");
+    label.className = "related-item";
+    label.innerHTML = `
+      <input type="checkbox" class="related-cb" value="${escapeHtml(r.slug)}" checked />
+      <div>
+        <div><span class="spec-code">${escapeHtml(r.code)}</span> <strong>${escapeHtml(r.title)}</strong></div>
+        <div class="muted">${escapeHtml(r.project)} · ${escapeHtml((r.doc_date || "").slice(0, 10))}</div>
+      </div>
+    `;
+    listEl.appendChild(label);
+  }
+}
+
+async function launchCreateSession() {
+  const project = document.getElementById("create-project").value;
+  const idea = document.getElementById("create-idea").value.trim();
+  const checked = Array.from(document.querySelectorAll(".related-cb:checked")).map((el) => el.value);
+  if (!project) {
+    showBanner("请先选择目标项目", "warn");
+    return;
+  }
+  try {
+    const res = await api("/api/sessions/create-spec", {
+      method: "POST",
+      body: JSON.stringify({ project, idea, reference_slugs: checked }),
+    });
+    closeCreateModal();
+    document.getElementById("create-idea").value = "";
+    // Select the newly materialized draft spec immediately (with its live Claude session in split view)
+    state.selectedSlug = res.spec.slug;
+    state.selectedSpec = await api(`/api/specs/${encodeURIComponent(res.spec.slug)}`);
+    state.selectedSpec.session = res.session;
+    await loadProjects();
+    await loadSpecs();
+    renderWorkspace();
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+// ── Ctrl+K Palette ───────────────────────────────────────────────────────
+
+function openPalette() {
+  const modal = document.getElementById("palette-modal");
+  const input = document.getElementById("palette-input");
+  modal.classList.remove("hidden");
+  input.value = "";
+  input.focus();
+  queryPalette("");
+}
+
+function closePalette() {
+  document.getElementById("palette-modal").classList.add("hidden");
+}
+
+async function queryPalette(q) {
+  const url = q.trim()
+    ? `/api/specs?q=${encodeURIComponent(q.trim())}&limit=15`
+    : `/api/specs?limit=15`;
+  state.paletteItems = await api(url);
+  state.paletteIndex = 0;
+  renderPalette();
+}
+
+function renderPalette() {
+  const el = document.getElementById("palette-results");
+  el.innerHTML = "";
+  if (state.paletteItems.length === 0) {
+    el.innerHTML = '<div class="muted" style="padding:14px">未找到匹配的 Spec</div>';
+    return;
+  }
+  state.paletteItems.forEach((sp, idx) => {
+    const row = document.createElement("div");
+    row.className = "palette-item" + (idx === state.paletteIndex ? " selected" : "");
+    row.innerHTML = `
+      <div class="palette-item-top">
+        <span><span class="spec-code">${escapeHtml(sp.code)}</span> ${escapeHtml(sp.title)}</span>
+        <span class="muted">${escapeHtml(sp.project)}</span>
+      </div>
+    `;
+    row.addEventListener("click", () => {
+      closePalette();
+      selectSpec(sp.slug);
+    });
+    el.appendChild(row);
+  });
+}
+
+// ── Resizable Sidebar ────────────────────────────────────────────────────
+
+function wireSidebarResizer() {
+  const resizer = document.getElementById("sidebar-resizer");
+  const sidebar = document.getElementById("sidebar");
+  let dragging = false;
+
+  resizer.addEventListener("mousedown", () => {
+    dragging = true;
+    resizer.classList.add("dragging");
+    document.body.style.cursor = "col-resize";
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    sidebar.style.width = `${Math.max(268, Math.min(520, e.clientX))}px`;
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove("dragging");
+    document.body.style.cursor = "";
+    fitTerminal();
+  });
+}
+
+// ── Event Wiring ─────────────────────────────────────────────────────────
+
+function wireEvents() {
+  wireSidebarResizer();
+
+  document.getElementById("project-picker-trigger").addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleProjectPicker();
+  });
+  document.getElementById("project-filter-input").addEventListener("input", (e) => {
+    renderProjectPickerList(e.target.value);
+  });
+  document.addEventListener("click", (e) => {
+    const picker = document.getElementById("project-picker");
+    if (!picker.contains(e.target)) closeProjectPicker();
+  });
+
+  let searchTimer = null;
+  document.getElementById("search-input").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(loadSpecs, 140);
+  });
+
+  document.getElementById("btn-refresh-all").addEventListener("click", async () => {
+    await loadProjects();
+    await loadSpecs();
+  });
+
+  document.getElementById("btn-manage-plugins").addEventListener("click", openPluginsModal);
+  document.getElementById("btn-close-plugins").addEventListener("click", closePluginsModal);
+  document.getElementById("btn-install-plugin").addEventListener("click", handleInstallPlugin);
+  document.querySelector("#plugins-modal .modal-backdrop").addEventListener("click", closePluginsModal);
+
+  document.getElementById("btn-manage-projects").addEventListener("click", openProjectsModal);
+  document.getElementById("btn-empty-projects").addEventListener("click", openProjectsModal);
+  document.getElementById("btn-close-projects").addEventListener("click", closeProjectsModal);
+  document.getElementById("btn-add-project").addEventListener("click", handleAddProject);
+  document.querySelector("#projects-modal .modal-backdrop").addEventListener("click", closeProjectsModal);
+
+  document.getElementById("btn-create-spec").addEventListener("click", openCreateModal);
+  document.getElementById("btn-empty-create").addEventListener("click", openCreateModal);
+  document.getElementById("btn-close-modal").addEventListener("click", closeCreateModal);
+  document.getElementById("btn-cancel-create").addEventListener("click", closeCreateModal);
+  document.getElementById("btn-launch-create").addEventListener("click", launchCreateSession);
+  document.querySelector("#create-modal .modal-backdrop").addEventListener("click", closeCreateModal);
+  document.querySelector("#palette-modal .modal-backdrop").addEventListener("click", closePalette);
+
+  document.getElementById("create-idea").addEventListener("input", () => {
+    clearTimeout(relatedSearchTimer);
+    relatedSearchTimer = setTimeout(searchRelatedForCreate, 160);
+  });
+
+  let palTimer = null;
+  document.getElementById("palette-input").addEventListener("input", (e) => {
+    clearTimeout(palTimer);
+    palTimer = setTimeout(() => queryPalette(e.target.value), 120);
+  });
+
+  document.getElementById("palette-input").addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      state.paletteIndex = Math.min(state.paletteItems.length - 1, state.paletteIndex + 1);
+      renderPalette();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      state.paletteIndex = Math.max(0, state.paletteIndex - 1);
+      renderPalette();
+    } else if (e.key === "Enter" && state.paletteItems[state.paletteIndex]) {
+      e.preventDefault();
+      const target = state.paletteItems[state.paletteIndex];
+      closePalette();
+      selectSpec(target.slug);
+    }
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openPalette();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+      e.preventDefault();
+      openCreateModal();
+    } else if (e.key === "Escape") {
+      closeProjectPicker();
+      closePluginsModal();
+      closeProjectsModal();
+      closePalette();
+      closeCreateModal();
+    }
+  });
+
+  document.getElementById("btn-open-dir").addEventListener("click", openCurrentProjectDir);
+  document.getElementById("btn-stage-action").addEventListener("click", handleStageAction);
+
+  document.getElementById("btn-start-implement").addEventListener("click", () =>
+    startClaudeSession({ markInProgress: true })
+  );
+  document.getElementById("btn-start-discuss").addEventListener("click", () =>
+    startClaudeSession({ markInProgress: false })
+  );
+  document.getElementById("btn-doc-start-discuss").addEventListener("click", () =>
+    startClaudeSession({ markInProgress: false })
+  );
+
+  document.getElementById("btn-stop-session").addEventListener("click", async () => {
+    if (!state.activeSessionId) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(state.activeSessionId)}`, { method: "DELETE" });
+      detachTerminal();
+      updateSessionToolbar(null);
+      if (state.selectedSpec) {
+        state.selectedSpec.session = null;
+        setViewMode("doc");
+      }
+      await loadSpecs();
+    } catch (err) {
+      showBanner(err.message, "error");
+    }
+  });
+
+  document.getElementById("btn-refresh-doc").addEventListener("click", async () => {
+    if (state.selectedSpec) await selectSpec(state.selectedSpec.slug);
+  });
+
+  document.getElementById("btn-doc-rendered").addEventListener("click", () => {
+    state.docMode = "rendered";
+    applyDocMode();
+  });
+
+  document.getElementById("btn-doc-raw").addEventListener("click", () => {
+    state.docMode = "raw";
+    applyDocMode();
+  });
+
+  for (const btn of document.querySelectorAll(".seg-btn")) {
+    btn.addEventListener("click", () => setViewMode(btn.dataset.view));
+  }
+}
+
+async function boot() {
+  wireEvents();
+  await loadProjects();
+  await loadSpecs();
+  setInterval(async () => {
+    if (document.hidden) return;
+    await loadSpecs();
+  }, 5000);
+}
+
+boot();

@@ -1,0 +1,163 @@
+"""SQLite connection and schema bootstrap (including FTS5 trigram index and migrations)."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+
+from spec_hub.storage.paths import HubPaths, resolve_paths
+
+SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    root_path TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS specs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL DEFAULT '',
+    slug TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK(status IN ('draft', 'saved', 'in_progress', 'done', 'archived')),
+    storage_mode TEXT NOT NULL CHECK(storage_mode IN ('central', 'linked')),
+    file_path TEXT NOT NULL,
+    phases_json TEXT NOT NULL DEFAULT '[]',
+    ext_data_json TEXT NOT NULL DEFAULT '{}',
+    claude_session_id TEXT,
+    doc_date TEXT NOT NULL DEFAULT '',
+    file_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    archived_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_specs_project_id ON specs(project_id);
+CREATE INDEX IF NOT EXISTS idx_specs_status ON specs(status);
+CREATE INDEX IF NOT EXISTS idx_specs_file_path ON specs(file_path);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    spec_id INTEGER REFERENCES specs(id) ON DELETE SET NULL,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    mode TEXT NOT NULL CHECK(mode IN ('create', 'implement')),
+    cwd TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('running', 'waiting', 'idle', 'exited')),
+    claude_session_id TEXT,
+    started_at TEXT NOT NULL,
+    ended_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_spec_id ON sessions(spec_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS specs_fts USING fts5(
+    spec_id UNINDEXED,
+    slug,
+    title,
+    project_name,
+    content,
+    tokenize='trigram'
+);
+"""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+class SQLiteStore:
+    def __init__(self, paths: HubPaths | None = None) -> None:
+        self.paths = paths or resolve_paths()
+        self.db_path = self.paths.db_path
+        with self.connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+            self._migrate(conn)
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        return conn
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        spec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(specs)").fetchall()}
+        if "code" not in spec_cols:
+            conn.execute("ALTER TABLE specs ADD COLUMN code TEXT NOT NULL DEFAULT ''")
+        if "claude_session_id" not in spec_cols:
+            conn.execute("ALTER TABLE specs ADD COLUMN claude_session_id TEXT")
+        if "doc_date" not in spec_cols:
+            conn.execute("ALTER TABLE specs ADD COLUMN doc_date TEXT NOT NULL DEFAULT ''")
+
+        sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        if "claude_session_id" not in sess_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN claude_session_id TEXT")
+
+        # Upgrade old CHECK constraint on specs.status to include 'saved'
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='specs'"
+        ).fetchone()
+        if row and row["sql"] and "'saved'" not in row["sql"]:
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            conn.executescript(
+                """
+                CREATE TABLE specs_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL DEFAULT '',
+                    slug TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL CHECK(status IN ('draft', 'saved', 'in_progress', 'done', 'archived')),
+                    storage_mode TEXT NOT NULL CHECK(storage_mode IN ('central', 'linked')),
+                    file_path TEXT NOT NULL,
+                    phases_json TEXT NOT NULL DEFAULT '[]',
+                    ext_data_json TEXT NOT NULL DEFAULT '{}',
+                    claude_session_id TEXT,
+                    doc_date TEXT NOT NULL DEFAULT '',
+                    file_mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    archived_at TEXT
+                );
+                INSERT INTO specs_new(
+                    id, code, slug, title, project_id, status, storage_mode, file_path,
+                    phases_json, ext_data_json, claude_session_id, doc_date,
+                    file_mtime_ns, created_at, updated_at, archived_at
+                )
+                SELECT
+                    id, code, slug, title, project_id, status, storage_mode, file_path,
+                    phases_json, ext_data_json, claude_session_id, doc_date,
+                    file_mtime_ns, created_at, updated_at, archived_at
+                FROM specs;
+                DROP TABLE specs;
+                ALTER TABLE specs_new RENAME TO specs;
+                CREATE INDEX IF NOT EXISTS idx_specs_project_id ON specs(project_id);
+                CREATE INDEX IF NOT EXISTS idx_specs_status ON specs(status);
+                CREATE INDEX IF NOT EXISTS idx_specs_file_path ON specs(file_path);
+                """
+            )
+            conn.execute("PRAGMA foreign_keys = ON;")
+
+        # Backfill missing SPEC-NNN codes deterministically by id order
+        missing = conn.execute(
+            "SELECT id FROM specs WHERE code IS NULL OR code = '' ORDER BY id ASC"
+        ).fetchall()
+        if missing:
+            existing_codes = {
+                r["code"]
+                for r in conn.execute("SELECT code FROM specs WHERE code != ''").fetchall()
+            }
+            next_num = 1
+            for r in missing:
+                while f"SPEC-{next_num:03d}" in existing_codes:
+                    next_num += 1
+                code = f"SPEC-{next_num:03d}"
+                existing_codes.add(code)
+                conn.execute("UPDATE specs SET code = ? WHERE id = ?", (code, r["id"]))
+                next_num += 1

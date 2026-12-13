@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spec Hub</title>
+  <link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="app" class="shell">
+    <!-- Left Column: Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <header class="sidebar-top">
+        <div class="brand">
+          <svg class="brand-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" rx="5.5" fill="url(#shGrad)" stroke="rgba(122,162,255,0.45)" stroke-width="1.2"/>
+            <rect x="6" y="7" width="12" height="2.2" rx="1.1" fill="#7aa2ff"/>
+            <rect x="6" y="11" width="9" height="2.2" rx="1.1" fill="#e5e9f4"/>
+            <rect x="6" y="15" width="6.5" height="2.2" rx="1.1" fill="#3fd18b"/>
+            <circle cx="16.5" cy="16.1" r="1.7" fill="#3fd18b"/>
+            <defs>
+              <linearGradient id="shGrad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#171b28"/>
+                <stop offset="1" stop-color="#222a44"/>
+              </linearGradient>
+            </defs>
+          </svg>
+          <span class="brand-name">Spec Hub</span>
+        </div>
+        <button id="btn-create-spec" class="btn btn-primary" title="新建草稿（Ctrl+N）">
+          <svg viewBox="0 0 16 16" fill="none"><path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          <span>新建草稿</span>
+        </button>
+      </header>
+
+      <div class="sidebar-controls">
+        <!-- Searchable Project Combobox -->
+        <div class="project-picker" id="project-picker">
+          <button id="project-picker-trigger" class="picker-trigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+            <span class="picker-trigger-left">
+              <svg class="picker-icon" viewBox="0 0 16 16" fill="none"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.4 1.5h4.8A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/></svg>
+              <span id="project-picker-label">全部项目</span>
+            </span>
+            <span class="picker-trigger-right">
+              <span id="project-picker-count" class="picker-count">0</span>
+              <svg class="picker-chevron" viewBox="0 0 16 16" fill="none"><path d="M4.5 6.5L8 10l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </span>
+          </button>
+
+          <div id="project-picker-menu" class="picker-menu hidden" role="listbox">
+            <div class="picker-search-wrap">
+              <svg class="search-icon" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 10.5L13.75 13.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+              <input id="project-filter-input" type="text" class="picker-search" placeholder="筛选项目名..." autocomplete="off" />
+            </div>
+            <div id="project-picker-list" class="picker-list"></div>
+          </div>
+        </div>
+
+        <!-- Full-text FTS5 Search -->
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 10.5L13.75 13.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          <input
+            id="search-input"
+            type="search"
+            class="search-field"
+            placeholder="搜索编号、标题或全文..."
+            autocomplete="off"
+          />
+        </div>
+      </div>
+
+      <div id="spec-groups" class="spec-groups"></div>
+
+      <footer class="sidebar-footer">
+        <div class="footer-left">
+          <span id="active-sessions-dot" class="status-dot dot-none"></span>
+          <span id="active-sessions-text" class="footer-label">0 个活跃会话</span>
+        </div>
+        <div class="footer-right">
+          <button id="btn-manage-plugins" class="icon-btn" title="插件管理（安装 / 启停 / 卸载）">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M6.25 2.5a1.5 1.5 0 0 1 3 0v1h2.25a1 1 0 0 1 1 1v2.25h1a1.5 1.5 0 0 1 0 3h-1V12a1 1 0 0 1-1 1H9.25v-1a1.5 1.5 0 0 0-3 0v1H4a1 1 0 0 1-1-1V9.75h1a1.5 1.5 0 0 0 0-3H3V4.5a1 1 0 0 1 1-1h2.25v-1Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="btn-manage-projects" class="icon-btn" title="项目管理（添加 / 导入 / 删除项目）">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M6.6 2.2h2.8l.4 1.65a4.9 4.9 0 0 1 1.28.74l1.62-.5 1.4 2.42-1.22 1.16c.06.27.1.55.1.83s-.04.56-.1.83l1.22 1.16-1.4 2.42-1.62-.5a4.9 4.9 0 0 1-1.28.74l-.4 1.65H6.6l-.4-1.65a4.9 4.9 0 0 1-1.28-.74l-1.62.5-1.4-2.42 1.22-1.16A4.7 4.7 0 0 1 3 8.5c0-.28.04-.56.1-.83L1.88 6.51l1.4-2.42 1.62.5c.39-.3.82-.55 1.28-.74l.42-1.65Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/><circle cx="8" cy="8.5" r="2" stroke="currentColor" stroke-width="1.25"/></svg>
+          </button>
+          <button id="btn-refresh-all" class="icon-btn" title="刷新列表">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M13.25 8a5.25 5.25 0 1 1-1.3-3.45M13.25 2.75v2.75H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </div>
+      </footer>
+    </aside>
+
+    <!-- Draggable Splitter -->
+    <div id="sidebar-resizer" class="resizer" title="拖拽调整侧栏宽度"></div>
+
+    <!-- Right Column: Workspace -->
+    <main class="workspace">
+      <div id="empty-state" class="empty-state">
+        <div class="empty-card">
+          <div class="empty-logo">
+            <svg viewBox="0 0 24 24" fill="none">
+              <rect x="2" y="2" width="20" height="20" rx="5.5" fill="#151925" stroke="rgba(122,162,255,0.35)" stroke-width="1.2"/>
+              <rect x="6" y="7" width="12" height="2.2" rx="1.1" fill="#7aa2ff"/>
+              <rect x="6" y="11" width="9" height="2.2" rx="1.1" fill="#e5e9f4"/>
+              <rect x="6" y="15" width="6.5" height="2.2" rx="1.1" fill="#3fd18b"/>
+              <circle cx="16.5" cy="16.1" r="1.7" fill="#3fd18b"/>
+            </svg>
+          </div>
+          <h2>Spec Hub</h2>
+          <p>左侧选择一条 Spec 阅读或继续开发，按 Ctrl+K 快速检索。</p>
+          <div class="empty-actions">
+            <button id="btn-empty-create" class="btn btn-primary">+ 创建 Spec</button>
+            <button id="btn-empty-projects" class="btn btn-ghost">项目管理</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="spec-workspace" class="spec-workspace hidden">
+        <!-- Clean Topbar: Open Project Dir + State Primary Action + View Switcher -->
+        <header class="topbar">
+          <div class="topbar-left">
+            <button id="btn-open-dir" class="icon-btn icon-btn-lg" title="打开项目目录">
+              <svg viewBox="0 0 16 16" fill="none"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.4 1.5h4.8A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+            </button>
+            <span id="ws-code" class="ws-code"></span>
+            <div id="ws-ext-links" class="ext-links"></div>
+          </div>
+
+          <div class="topbar-right">
+            <button id="btn-stage-action" class="btn btn-primary hidden"></button>
+            <div class="segmented" role="tablist">
+              <button class="seg-btn" data-view="doc">文档</button>
+              <button class="seg-btn" data-view="split">分屏</button>
+              <button class="seg-btn" data-view="terminal">终端</button>
+            </div>
+          </div>
+        </header>
+
+        <!-- Minimal Phase Stepper: shows total phases & current active phase -->
+        <section id="phases-bar" class="phases-bar hidden">
+          <div id="phases-stepper" class="phases-stepper"></div>
+        </section>
+
+        <!-- Hook / Action Toast Banner -->
+        <div id="feedback-banner" class="feedback-banner hidden"></div>
+
+        <!-- Adaptive Body: Doc-Only / Split / Terminal-Only -->
+        <section id="workspace-body" class="workspace-body view-doc">
+          <div id="terminal-pane" class="pane terminal-pane">
+            <div class="pane-header">
+              <div class="session-pill">
+                <span id="term-status-dot" class="status-dot dot-none"></span>
+                <span id="term-status-text" class="session-label">Claude 未启动</span>
+              </div>
+              <div class="pane-tools">
+                <button id="btn-start-implement" class="btn btn-primary btn-sm" title="启动或恢复 Claude 执行此 Spec">开始执行</button>
+                <button id="btn-start-discuss" class="btn btn-ghost btn-sm" title="启动 Claude 讨论或修改文档">讨论</button>
+                <button id="btn-stop-session" class="btn btn-danger btn-sm hidden">结束会话</button>
+              </div>
+            </div>
+            <div id="xterm-container" class="xterm-container"></div>
+          </div>
+
+          <div id="doc-pane" class="pane doc-pane">
+            <div class="pane-header">
+              <div class="pane-title-group">
+                <div class="mini-seg">
+                  <button id="btn-doc-rendered" class="mini-seg-btn active">排版</button>
+                  <button id="btn-doc-raw" class="mini-seg-btn">源码</button>
+                </div>
+              </div>
+              <div class="pane-tools">
+                <button id="btn-doc-start-discuss" class="btn btn-ghost btn-sm">讨论</button>
+                <button id="btn-refresh-doc" class="icon-btn" title="刷新文档">
+                  <svg viewBox="0 0 16 16" fill="none"><path d="M13.25 8a5.25 5.25 0 1 1-1.3-3.45M13.25 2.75v2.75H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </button>
+              </div>
+            </div>
+            <article id="doc-rendered" class="markdown-body"></article>
+            <pre id="doc-raw" class="doc-raw hidden"></pre>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Plugin Management Modal -->
+  <div id="plugins-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <header class="modal-header">
+        <h3>插件管理</h3>
+        <button id="btn-close-plugins" class="icon-btn" title="关闭 (Esc)">
+          <svg viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <div class="plugin-add-row">
+          <input id="new-plugin-source" type="text" class="field" placeholder="插件本地目录或 Git URL" />
+          <input id="new-plugin-projects" type="text" class="field" placeholder="生效项目（留空全部）" />
+          <button id="btn-install-plugin" class="btn btn-primary">安装</button>
+        </div>
+        <div id="plugins-manage-list" class="proj-manage-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Project Management Modal -->
+  <div id="projects-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <header class="modal-header">
+        <h3>项目管理</h3>
+        <button id="btn-close-projects" class="icon-btn" title="关闭 (Esc)">
+          <svg viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <div class="proj-add-row">
+          <input id="new-proj-name" type="text" class="field" placeholder="项目名称" />
+          <input id="new-proj-path" type="text" class="field" placeholder="项目根目录，如 E:\my-project" />
+          <button id="btn-add-project" class="btn btn-primary">添加</button>
+        </div>
+        <div id="projects-manage-list" class="proj-manage-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Spec Modal (Search-First Workflow) -->
+  <div id="create-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <header class="modal-header">
+        <div>
+          <h3>创建 Spec</h3>
+          <p class="modal-sub">先检索历史 Spec 延续上下文，再在目标项目目录启动创建专用 Claude</p>
+        </div>
+        <button id="btn-close-modal" class="icon-btn" title="关闭 (Esc)">
+          <svg viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <div class="form-row">
+          <label for="create-project">目标项目</label>
+          <select id="create-project" class="field"></select>
+        </div>
+        <div class="form-row">
+          <label for="create-idea">初步想法 / 需求关键词</label>
+          <textarea
+            id="create-idea"
+            class="field"
+            rows="3"
+            placeholder="例如：为全文检索增加增量索引与多维度过滤..."
+          ></textarea>
+        </div>
+        <div class="form-row">
+          <div class="related-header">
+            <label>相关历史 Spec（勾选后作为参考上下文注入）</label>
+            <span id="related-count" class="muted">0 条命中</span>
+          </div>
+          <div id="related-list" class="related-list">
+            <div class="muted">输入想法后自动触发 FTS5 跨项目检索...</div>
+          </div>
+        </div>
+      </div>
+      <footer class="modal-footer">
+        <button id="btn-cancel-create" class="btn btn-ghost">取消</button>
+        <button id="btn-launch-create" class="btn btn-primary">启动创建专用 Claude</button>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Ctrl+K Quick Search Palette -->
+  <div id="palette-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="palette-card">
+      <div class="palette-input-row">
+        <svg class="search-icon" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 10.5L13.75 13.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        <input id="palette-input" type="text" class="palette-input" placeholder="搜索 SPEC 编号、标题或正文..." autocomplete="off" />
+      </div>
+      <div id="palette-results" class="palette-results"></div>
+    </div>
+  </div>
+
+  <script src="/static/vendor/marked/marked.min.js"></script>
+  <script src="/static/vendor/xterm/xterm.js"></script>
+  <script src="/static/vendor/xterm/addon-fit.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

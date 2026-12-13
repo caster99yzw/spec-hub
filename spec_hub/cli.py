@@ -1,0 +1,572 @@
+"""Global CLI entrypoint (`spechub`) — thin command router over business domains."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+from spec_hub import __version__
+from spec_hub.plugins import HookBlockedError, HookDispatcher, PluginRegistry
+from spec_hub.specs import SpecService
+from spec_hub.storage import resolve_paths
+from spec_hub.workbench.prompts import (
+    render_create_spec_prompt,
+    render_implement_phase_prompt,
+)
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _print_error(
+    message: str,
+    *,
+    as_json: bool,
+    code: int = 1,
+    extra: dict[str, Any] | None = None,
+) -> int:
+    if as_json:
+        payload: dict[str, Any] = {"ok": False, "error": message}
+        if extra:
+            payload.update(extra)
+        _print_json(payload)
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+    return code
+
+
+def _launch_claude_cli(cwd: str, initial_prompt: str | None = None) -> int:
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        raise FileNotFoundError("claude CLI not found in PATH")
+    cmd = [claude_bin] + ([initial_prompt] if initial_prompt else [])
+    return subprocess.run(cmd, cwd=cwd).returncode
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="spechub",
+        description="Spec Hub — CLI-First vertical Spec lifecycle manager",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="Override Spec Hub data directory (default: SPECHUB_DATA_DIR or <repo>/data)",
+    )
+    parser.add_argument("--version", action="version", version=f"spechub {__version__}")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # ── project ───────────────────────────────────────────────────────────
+    p_proj = sub.add_parser("project", help="Manage registered projects")
+    p_proj_sub = p_proj.add_subparsers(dest="project_cmd", required=True)
+
+    p_proj_add = p_proj_sub.add_parser("add", help="Register a project")
+    p_proj_add.add_argument("name")
+    p_proj_add.add_argument("root_path")
+    p_proj_add.add_argument("--json", action="store_true", dest="as_json")
+
+    p_proj_list = p_proj_sub.add_parser("list", help="List registered projects")
+    p_proj_list.add_argument("--json", action="store_true", dest="as_json")
+
+    p_proj_rm = p_proj_sub.add_parser("remove", help="Remove a registered project from Spec Hub")
+    p_proj_rm.add_argument("name")
+    p_proj_rm.add_argument("--json", action="store_true", dest="as_json")
+
+    p_proj_imp = p_proj_sub.add_parser(
+        "import-specs", help="Read-only import existing .claude/spec/ into linked mode"
+    )
+    p_proj_imp.add_argument("name")
+    p_proj_imp.add_argument("--json", action="store_true", dest="as_json")
+
+    # ── search / list / show ──────────────────────────────────────────────
+    p_search = sub.add_parser("search", help="Full-text FTS5 search across specs")
+    p_search.add_argument("query")
+    p_search.add_argument("--project", default=None)
+    p_search.add_argument("--status", default=None)
+    p_search.add_argument("--limit", type=int, default=20)
+    p_search.add_argument("--json", action="store_true", dest="as_json")
+
+    p_list = sub.add_parser("list", help="List specs")
+    p_list.add_argument("--project", default=None)
+    p_list.add_argument("--status", default=None)
+    p_list.add_argument("--json", action="store_true", dest="as_json")
+
+    p_show = sub.add_parser("show", help="Show spec details and content")
+    p_show.add_argument("slug")
+    p_show.add_argument("--no-content", action="store_true")
+    p_show.add_argument("--json", action="store_true", dest="as_json")
+
+    # ── phases / todo ─────────────────────────────────────────────────────
+    p_phases = sub.add_parser("phases", help="Show P1/P2/P3 phases and TODO counts")
+    p_phases.add_argument("slug")
+    p_phases.add_argument("--json", action="store_true", dest="as_json")
+
+    p_todo = sub.add_parser("todo", help="Check or uncheck a TODO item in a spec")
+    p_todo_sub = p_todo.add_subparsers(dest="todo_cmd", required=True)
+    for action_name in ("check", "uncheck"):
+        pt = p_todo_sub.add_parser(action_name, help=f"{action_name.title()} a TODO item")
+        pt.add_argument("slug")
+        pt.add_argument("phase")
+        pt.add_argument("index", type=int)
+        pt.add_argument("--no-hooks", action="store_true")
+        pt.add_argument("--json", action="store_true", dest="as_json")
+
+    # ── new / register / status / archive ─────────────────────────────────
+    p_new = sub.add_parser("new", help="Create a new centralized spec draft")
+    p_new.add_argument("slug")
+    p_new.add_argument("--project", required=True)
+    p_new.add_argument("--title", default=None)
+    p_new.add_argument("--no-hooks", action="store_true")
+    p_new.add_argument("--json", action="store_true", dest="as_json")
+
+    p_reg = sub.add_parser("register", help="Register an existing spec file (linked mode)")
+    p_reg.add_argument("file")
+    p_reg.add_argument("--project", required=True)
+    p_reg.add_argument("--slug", default=None)
+    p_reg.add_argument("--status", default=None)
+    p_reg.add_argument("--no-hooks", action="store_true")
+    p_reg.add_argument("--json", action="store_true", dest="as_json")
+
+    p_status = sub.add_parser("status", help="Transition spec status (draft|saved|in_progress|done)")
+    p_status.add_argument("slug")
+    p_status.add_argument("new_status", choices=["draft", "saved", "in_progress", "done"])
+    p_status.add_argument("--no-hooks", action="store_true")
+    p_status.add_argument("--json", action="store_true", dest="as_json")
+
+    p_archive = sub.add_parser("archive", help="Archive a spec to central archive/<project>/")
+    p_archive.add_argument("slug")
+    p_archive.add_argument("--no-hooks", action="store_true")
+    p_archive.add_argument("--json", action="store_true", dest="as_json")
+
+    # ── open-dir / open-doc ───────────────────────────────────────────────
+    p_odir = sub.add_parser("open-dir", help="Open project directory in file explorer")
+    p_odir.add_argument("slug")
+    p_odir.add_argument("--json", action="store_true", dest="as_json")
+
+    p_odoc = sub.add_parser("open-doc", help="Open spec file in default editor")
+    p_odoc.add_argument("slug")
+    p_odoc.add_argument("--json", action="store_true", dest="as_json")
+
+    # ── claude / create-session / ui ──────────────────────────────────────
+    p_claude = sub.add_parser("claude", help="Launch Claude CLI for a spec in its project cwd")
+    p_claude.add_argument("slug")
+    p_claude.add_argument("--phase", default=None)
+    p_claude.add_argument("--print-prompt", action="store_true")
+    p_claude.add_argument("--json", action="store_true", dest="as_json")
+
+    p_cs = sub.add_parser(
+        "create-session",
+        help="Search related specs then launch a create-spec Claude session",
+    )
+    p_cs.add_argument("--project", required=True)
+    p_cs.add_argument("--query", default="")
+    p_cs.add_argument("--limit", type=int, default=5)
+    p_cs.add_argument("--print-prompt", action="store_true")
+    p_cs.add_argument("--json", action="store_true", dest="as_json")
+
+    p_ui = sub.add_parser("ui", help="Start the local 127.0.0.1 Spec Hub Web workbench")
+    p_ui.add_argument("--port", type=int, default=8770)
+    p_ui.add_argument("--no-browser", action="store_true")
+
+    p_desk = sub.add_parser("desktop", help="Launch Spec Hub as a native desktop window (pywebview)")
+    p_desk.add_argument("--port", type=int, default=8770)
+
+    p_sc = sub.add_parser("install-shortcut", help="Create a Spec Hub desktop shortcut icon (Windows)")
+    p_sc.add_argument("--json", action="store_true", dest="as_json")
+
+    # ── plugin ────────────────────────────────────────────────────────────
+    p_plg = sub.add_parser("plugin", help="Manage lifecycle hook plugins")
+    p_plg_sub = p_plg.add_subparsers(dest="plugin_cmd", required=True)
+
+    p_plg_inst = p_plg_sub.add_parser("install", help="Install a plugin from local path or git URL")
+    p_plg_inst.add_argument("source")
+    p_plg_inst.add_argument("--ref", default=None)
+    p_plg_inst.add_argument("--projects", default=None, help="Comma-separated project whitelist")
+    p_plg_inst.add_argument("--json", action="store_true", dest="as_json")
+
+    p_plg_uninst = p_plg_sub.add_parser("uninstall", help="Uninstall a plugin")
+    p_plg_uninst.add_argument("name")
+    p_plg_uninst.add_argument("--json", action="store_true", dest="as_json")
+
+    p_plg_en = p_plg_sub.add_parser("enable", help="Enable a plugin")
+    p_plg_en.add_argument("name")
+    p_plg_en.add_argument("--json", action="store_true", dest="as_json")
+
+    p_plg_dis = p_plg_sub.add_parser("disable", help="Disable a plugin")
+    p_plg_dis.add_argument("name")
+    p_plg_dis.add_argument("--json", action="store_true", dest="as_json")
+
+    p_plg_scope = p_plg_sub.add_parser("scope", help="Configure plugin project whitelist")
+    p_plg_scope.add_argument("name")
+    scope_grp = p_plg_scope.add_mutually_exclusive_group(required=True)
+    scope_grp.add_argument("--projects", default=None, help="Comma-separated project names")
+    scope_grp.add_argument("--all", action="store_true", dest="all_projects")
+    p_plg_scope.add_argument("--json", action="store_true", dest="as_json")
+
+    p_plg_list = p_plg_sub.add_parser("list", help="List installed plugins")
+    p_plg_list.add_argument("--json", action="store_true", dest="as_json")
+
+    p_plg_test = p_plg_sub.add_parser("test", help="Test a plugin hook against a spec")
+    p_plg_test.add_argument("name")
+    p_plg_test.add_argument("event")
+    p_plg_test.add_argument("slug")
+    p_plg_test.add_argument("--json", action="store_true", dest="as_json")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    as_json = bool(getattr(args, "as_json", False))
+
+    try:
+        paths = resolve_paths(args.data_dir)
+        service = SpecService(paths)
+        cmd = args.command
+
+        if cmd == "project":
+            pc = args.project_cmd
+            if pc == "add":
+                res = service.add_project(args.name, args.root_path)
+                if as_json:
+                    _print_json(res)
+                else:
+                    print(f"Registered project '{res['name']}' -> {res['root_path']}")
+                return 0
+            if pc == "list":
+                res = service.list_projects()
+                if as_json:
+                    _print_json(res)
+                else:
+                    if not res:
+                        print("No projects registered.")
+                    for p in res:
+                        print(f"- {p['name']} ({p['spec_count']} specs) -> {p['root_path']}")
+                return 0
+            if pc == "remove":
+                res = service.remove_project(args.name)
+                if as_json:
+                    _print_json(res)
+                else:
+                    print(f"Removed project '{res['name']}' ({res['removed_specs']} indexed specs removed)")
+                return 0
+            if pc == "import-specs":
+                res = service.import_project_specs(args.name)
+                if as_json:
+                    _print_json(res)
+                else:
+                    print(f"Imported {res['count']} specs for '{res['project']}':")
+                    for item in res["imported"]:
+                        print(f"  [{item['status']}] {item['slug']} — {item['title']}")
+                return 0
+
+        elif cmd == "search":
+            res = service.search_specs(
+                args.query, project=args.project, status=args.status, limit=args.limit
+            )
+            if as_json:
+                _print_json(res)
+            else:
+                if not res:
+                    print("No matching specs.")
+                for r in res:
+                    print(f"[{r['project']}][{r['status']}] {r['slug']} — {r['title']}")
+                    if r.get("snippet"):
+                        print(f"    {r['snippet']}")
+            return 0
+
+        elif cmd == "list":
+            res = service.list_specs(project=args.project, status=args.status)
+            if as_json:
+                _print_json(res)
+            else:
+                if not res:
+                    print("No specs found.")
+                for r in res:
+                    p_summary = " ".join(
+                        f"{ph['id']}:{ph['done']}/{ph['total']}" for ph in r["phases"]
+                    )
+                    suffix = f" ({p_summary})" if p_summary else ""
+                    print(f"[{r['status']:11}] [{r['project']}] {r['slug']} — {r['title']}{suffix}")
+            return 0
+
+        elif cmd == "show":
+            res = service.show_spec(args.slug, include_content=not args.no_content)
+            if as_json:
+                _print_json(res)
+            else:
+                print(f"# {res['title']} ({res['slug']})")
+                print(f"Project: {res['project']} | Status: {res['status']} | Mode: {res['storage_mode']}")
+                print(f"File: {res['file_path']}")
+                if res.get("ext_links"):
+                    links = ", ".join(f"{l['label']}: {l['url']}" for l in res["ext_links"])
+                    print(f"Links: {links}")
+                if not args.no_content and res.get("content"):
+                    print("\n" + res["content"])
+            return 0
+
+        elif cmd == "phases":
+            res = service.get_phases(args.slug)
+            if as_json:
+                _print_json(res)
+            else:
+                print(f"{res['slug']} ({res['done']}/{res['total']} TODOs)")
+                for ph in res["phases"]:
+                    print(f"  {ph['id']} ({ph['done']}/{ph['total']}) {ph['title']}")
+                    for t in ph["todos"]:
+                        mark = "x" if t["checked"] else " "
+                        print(f"    [{mark}] {t['index']}. {t['text']}")
+            return 0
+
+        elif cmd == "todo":
+            res = service.set_todo(
+                args.slug,
+                args.phase,
+                args.index,
+                checked=(args.todo_cmd == "check"),
+                no_hooks=args.no_hooks,
+            )
+            if as_json:
+                _print_json(res)
+            else:
+                t = res["todo"]
+                mark = "x" if t["checked"] else " "
+                print(f"[{mark}] {res['slug']} {t['phase_id']} #{t['index']}: {t['text']}")
+            return 0
+
+        elif cmd == "new":
+            res = service.new_spec(
+                args.slug,
+                project_name=args.project,
+                title=args.title,
+                no_hooks=args.no_hooks,
+            )
+            if as_json:
+                _print_json(res)
+            else:
+                print(f"Created spec '{res['slug']}' -> {res['file_path']}")
+            return 0
+
+        elif cmd == "register":
+            res = service.register_spec(
+                args.file,
+                project_name=args.project,
+                slug=args.slug,
+                status=args.status,
+                no_hooks=args.no_hooks,
+            )
+            if as_json:
+                _print_json(res)
+            else:
+                print(f"Registered spec '{res['slug']}' [{res['status']}] -> {res['file_path']}")
+            return 0
+
+        elif cmd == "status":
+            res = service.set_status(args.slug, args.new_status, no_hooks=args.no_hooks)
+            if as_json:
+                _print_json(res)
+            else:
+                print(f"Updated '{res['slug']}' status -> {res['status']}")
+            return 0
+
+        elif cmd == "archive":
+            res = service.archive_spec(args.slug, no_hooks=args.no_hooks)
+            if as_json:
+                _print_json(res)
+            else:
+                print(f"Archived '{res['slug']}' -> {res['file_path']}")
+            return 0
+
+        elif cmd == "open-dir":
+            res = service.open_dir(args.slug)
+            if as_json:
+                _print_json(res)
+            else:
+                print(f"Opened directory: {res['opened']}")
+            return 0
+
+        elif cmd == "open-doc":
+            res = service.open_doc(args.slug)
+            if as_json:
+                _print_json(res)
+            else:
+                print(f"Opened document: {res['opened']}")
+            return 0
+
+        elif cmd == "claude":
+            spec = service.show_spec(args.slug, include_content=False)
+            prompt = render_implement_phase_prompt(spec=spec, phase_id=args.phase)
+            if args.print_prompt or as_json:
+                payload = {
+                    "slug": spec["slug"],
+                    "cwd": spec["project_root_path"],
+                    "phase": args.phase,
+                    "prompt": prompt,
+                }
+                _print_json(payload) if as_json else print(prompt)
+                return 0
+            return _launch_claude_cli(spec["project_root_path"], prompt)
+
+        elif cmd == "create-session":
+            proj = service.projects.require(args.project)
+            related = (
+                service.search_specs(args.query, limit=args.limit)
+                if args.query.strip()
+                else []
+            )
+            prompt = render_create_spec_prompt(
+                project_name=proj["name"],
+                project_root=proj["root_path"],
+                idea=args.query,
+                reference_specs=related,
+            )
+            if args.print_prompt or as_json:
+                payload = {
+                    "project": proj["name"],
+                    "cwd": proj["root_path"],
+                    "query": args.query,
+                    "related_specs": [
+                        {"slug": r["slug"], "title": r["title"], "project": r["project"]}
+                        for r in related
+                    ],
+                    "prompt": prompt,
+                }
+                _print_json(payload) if as_json else print(prompt)
+                return 0
+            return _launch_claude_cli(proj["root_path"], prompt)
+
+        elif cmd == "ui":
+            import webbrowser
+            import uvicorn
+            from spec_hub.workbench import create_app
+
+            app = create_app(paths)
+            url = f"http://127.0.0.1:{args.port}"
+            if not args.no_browser:
+                webbrowser.open(url)
+            uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info")
+            return 0
+
+        elif cmd == "desktop":
+            from spec_hub.workbench.desktop import launch_desktop
+
+            return launch_desktop(paths, port=args.port)
+
+        elif cmd == "install-shortcut":
+            from spec_hub.workbench.desktop import install_desktop_shortcut
+
+            res = install_desktop_shortcut(paths)
+            if as_json:
+                _print_json(res)
+            else:
+                print(f"Created desktop shortcut: {res['shortcut']}")
+            return 0
+
+        elif cmd == "plugin":
+            reg = PluginRegistry(paths)
+            pc = args.plugin_cmd
+            if pc == "install":
+                projects = (
+                    [p.strip() for p in args.projects.split(",") if p.strip()]
+                    if args.projects
+                    else None
+                )
+                res = reg.install(args.source, ref=args.ref, projects=projects)
+                if as_json:
+                    _print_json(res)
+                else:
+                    p = res["plugin"]
+                    print(f"Installed plugin '{p['name']}' v{p['version']} ({p['source_type']}) -> {p['path']}")
+                    if res["missing_env"]:
+                        print(f"  Warning: missing required_env: {', '.join(res['missing_env'])}")
+                return 0
+            if pc == "uninstall":
+                res = reg.uninstall(args.name)
+                if as_json:
+                    _print_json(res)
+                else:
+                    print(f"Uninstalled plugin '{res['name']}' (removed_dir={res['removed_dir']})")
+                return 0
+            if pc == "enable":
+                res = reg.set_enabled(args.name, True)
+                _print_json(res) if as_json else print(f"Enabled plugin '{res['name']}'")
+                return 0
+            if pc == "disable":
+                res = reg.set_enabled(args.name, False)
+                _print_json(res) if as_json else print(f"Disabled plugin '{res['name']}'")
+                return 0
+            if pc == "scope":
+                projects = (
+                    [p.strip() for p in args.projects.split(",") if p.strip()]
+                    if args.projects
+                    else []
+                )
+                res = reg.set_scope(
+                    args.name, projects=projects, all_projects=bool(args.all_projects)
+                )
+                if as_json:
+                    _print_json(res)
+                else:
+                    scope_str = ", ".join(res["projects"]) if res["projects"] else "ALL"
+                    print(f"Plugin '{res['name']}' scope -> {scope_str}")
+                return 0
+            if pc == "list":
+                res = reg.list_all()
+                if as_json:
+                    _print_json(res)
+                else:
+                    if not res:
+                        print("No plugins installed.")
+                    for p in res:
+                        state = "enabled" if p["enabled"] else "disabled"
+                        scope = ",".join(p["projects"]) if p["projects"] else "*"
+                        print(f"- {p['name']} v{p['version']} [{state}] scope={scope} ({p['source_type']})")
+                return 0
+            if pc == "test":
+                spec = service.show_spec(args.slug, include_content=False)
+                proj = service.projects.require(spec["project"])
+                dispatcher = HookDispatcher(paths, reg)
+                res = dispatcher.test_plugin(
+                    name=args.name,
+                    event=args.event,
+                    spec=spec,
+                    project=proj,
+                    specs_repo=service.specs,
+                )
+                if as_json:
+                    _print_json(res)
+                else:
+                    print(
+                        f"Tested plugin '{res['plugin']}' on event '{res['event']}' "
+                        f"({res['matched_hooks']} hooks)"
+                    )
+                    for r in res["results"]:
+                        print(f"  [{'OK' if r['ok'] else 'FAIL'}] {r['message']}")
+                return 0
+
+    except HookBlockedError as exc:
+        return _print_error(
+            str(exc),
+            as_json=as_json,
+            code=2,
+            extra={
+                "blocked_by": exc.plugin_name,
+                "event": exc.event,
+                "hook_results": exc.results,
+            },
+        )
+    except (KeyError, ValueError, FileNotFoundError, FileExistsError, RuntimeError) as exc:
+        return _print_error(str(exc), as_json=as_json, code=1)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

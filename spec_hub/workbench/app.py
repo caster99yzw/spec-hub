@@ -1,0 +1,556 @@
+"""FastAPI 127.0.0.1 Web workbench — 1:1 HTTP/WebSocket surface over business services."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from spec_hub import __version__
+from spec_hub.plugins import HookBlockedError, PluginRegistry
+from spec_hub.specs import SpecService
+from spec_hub.storage import HubPaths, resolve_paths
+from spec_hub.workbench.prompts import (
+    render_create_spec_prompt,
+    render_implement_phase_prompt,
+)
+from spec_hub.workbench.sessions import SessionManager
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class ProjectAddReq(BaseModel):
+    name: str
+    root_path: str
+
+
+class SpecNewReq(BaseModel):
+    slug: str
+    project: str
+    title: str | None = None
+    no_hooks: bool = False
+
+
+class SpecRegisterReq(BaseModel):
+    file_path: str
+    project: str
+    slug: str | None = None
+    status: str | None = None
+    no_hooks: bool = False
+
+
+class StatusUpdateReq(BaseModel):
+    status: str
+    no_hooks: bool = False
+
+
+class TodoUpdateReq(BaseModel):
+    checked: bool
+    no_hooks: bool = False
+
+
+class ArchiveReq(BaseModel):
+    no_hooks: bool = False
+
+
+class StartSpecSessionReq(BaseModel):
+    phase: str | None = None
+    command: str | None = None
+    cols: int = 120
+    rows: int = 32
+    reuse_existing: bool = True
+    resume: bool = True
+
+
+class CreateSessionReq(BaseModel):
+    project: str
+    title: str = ""
+    idea: str = ""
+    reference_slugs: list[str] = []
+    command: str | None = None
+    cols: int = 120
+    rows: int = 32
+
+
+class DispatchPhaseReq(BaseModel):
+    phase: str
+
+
+class PluginInstallReq(BaseModel):
+    source: str
+    ref: str | None = None
+    projects: list[str] | None = None
+
+
+class PluginScopeReq(BaseModel):
+    projects: list[str] = []
+    all_projects: bool = False
+
+
+def create_app(paths: HubPaths | None = None) -> FastAPI:
+    cfg = paths or resolve_paths()
+    service = SpecService(cfg)
+    plugins = PluginRegistry(cfg)
+    sessions = SessionManager(service.store)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            sessions.close_all()
+
+    app = FastAPI(title="Spec Hub", version=__version__, lifespan=lifespan)
+    app.state.paths = cfg
+    app.state.service = service
+    app.state.plugins = plugins
+    app.state.sessions = sessions
+
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    def _with_session(sp: dict[str, Any]) -> dict[str, Any]:
+        sess = sessions.get_session_for_spec(sp["slug"])
+        sp["session"] = sess.to_summary() if sess else None
+        return sp
+
+    @app.exception_handler(HookBlockedError)
+    async def _hook_blocked_handler(_req, exc: HookBlockedError):
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "error": str(exc),
+                "blocked_by": exc.plugin_name,
+                "event": exc.event,
+                "reason": exc.reason,
+                "hook_results": exc.results,
+            },
+        )
+
+    @app.get("/")
+    def index():
+        index_html = STATIC_DIR / "index.html"
+        if not index_html.is_file():
+            raise HTTPException(status_code=404, detail="index.html not found")
+        return FileResponse(str(index_html))
+
+    @app.get("/api/health")
+    def health():
+        return {"ok": True, "data_dir": str(cfg.data_dir)}
+
+    # ── Projects ──────────────────────────────────────────────────────────
+
+    @app.get("/api/projects")
+    def list_projects():
+        return service.list_projects()
+
+    @app.post("/api/projects")
+    def add_project(req: ProjectAddReq):
+        try:
+            return service.add_project(req.name, req.root_path)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/projects/{name}")
+    def remove_project(name: str):
+        # Stop any active sessions belonging to this project first
+        for s in sessions.list_sessions():
+            if s.get("project") == name and s.get("status") != "exited":
+                sessions.stop_session(s["session_id"])
+        try:
+            return service.remove_project(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/projects/{name}/open-dir")
+    def open_project_dir(name: str):
+        proj = service.projects.get(name)
+        if not proj:
+            raise HTTPException(status_code=404, detail=f"Project '{name}' not found")
+        target = Path(proj["root_path"])
+        if not target.exists():
+            raise HTTPException(status_code=404, detail=f"Directory not found: {target}")
+        service._open_os_path(target)
+        return {"project": name, "opened": str(target)}
+
+    @app.post("/api/projects/{name}/import-specs")
+    def import_project_specs(name: str):
+        try:
+            return service.import_project_specs(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    # ── Specs ─────────────────────────────────────────────────────────────
+
+    @app.get("/api/specs")
+    def list_specs(
+        project: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ):
+        try:
+            rows = (
+                service.search_specs(q.strip(), project=project, status=status, limit=limit)
+                if q and q.strip()
+                else service.list_specs(project=project, status=status)
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return [_with_session(r) for r in rows]
+
+    @app.post("/api/specs")
+    def new_spec(req: SpecNewReq):
+        try:
+            return _with_session(
+                service.new_spec(
+                    req.slug,
+                    project_name=req.project,
+                    title=req.title,
+                    no_hooks=req.no_hooks,
+                )
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (ValueError, FileExistsError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/specs/register")
+    def register_spec(req: SpecRegisterReq):
+        try:
+            return _with_session(
+                service.register_spec(
+                    req.file_path,
+                    project_name=req.project,
+                    slug=req.slug,
+                    status=req.status,
+                    no_hooks=req.no_hooks,
+                )
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/specs/{slug}")
+    def show_spec(slug: str):
+        try:
+            return _with_session(service.show_spec(slug, include_content=True))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/specs/{slug}/phases")
+    def get_phases(slug: str):
+        try:
+            return service.get_phases(slug)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/specs/{slug}/todos/{phase_id}/{index}")
+    def update_todo(slug: str, phase_id: str, index: int, req: TodoUpdateReq):
+        try:
+            return service.set_todo(
+                slug, phase_id, index, checked=req.checked, no_hooks=req.no_hooks
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/specs/{slug}/status")
+    def update_status(slug: str, req: StatusUpdateReq):
+        try:
+            return _with_session(
+                service.set_status(slug, req.status, no_hooks=req.no_hooks)
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/specs/{slug}/archive")
+    def archive_spec(slug: str, req: ArchiveReq | None = None):
+        try:
+            return _with_session(
+                service.archive_spec(slug, no_hooks=req.no_hooks if req else False)
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/specs/{slug}/open-dir")
+    def open_dir(slug: str):
+        try:
+            return service.open_dir(slug)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/specs/{slug}/open-doc")
+    def open_doc(slug: str):
+        try:
+            return service.open_doc(slug)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    # ── Claude Sessions ───────────────────────────────────────────────────
+
+    @app.get("/api/sessions")
+    def list_sessions():
+        return sessions.list_sessions()
+
+    @app.post("/api/specs/{slug}/session")
+    def start_spec_session(slug: str, req: StartSpecSessionReq | None = None):
+        body = req or StartSpecSessionReq()
+        try:
+            spec = service.show_spec(slug, include_content=False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        saved_csid = spec.get("claude_session_id")
+        should_resume = bool(body.resume and saved_csid)
+
+        initial_prompt = None
+        if body.phase and not should_resume:
+            initial_prompt = (
+                render_implement_phase_prompt(spec=spec, phase_id=body.phase).replace("\n", " ")
+                + "\r"
+            )
+
+        try:
+            sess = sessions.start_session(
+                project_id=spec["project_id"],
+                project_name=spec["project"],
+                cwd=spec["project_root_path"],
+                mode="implement",
+                spec_id=spec["id"],
+                spec_slug=spec["slug"],
+                command=body.command,
+                claude_session_id=saved_csid if should_resume else None,
+                resume=should_resume,
+                initial_input=initial_prompt,
+                cols=body.cols,
+                rows=body.rows,
+                reuse_existing=body.reuse_existing,
+            )
+            if sess.claude_session_id and sess.claude_session_id != saved_csid:
+                service.specs.set_claude_session_id(slug, sess.claude_session_id)
+            return sess.to_summary()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/specs/{slug}/dispatch-phase")
+    def dispatch_phase(slug: str, req: DispatchPhaseReq):
+        try:
+            spec = service.show_spec(slug, include_content=False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        # Auto-advance draft/saved spec to in_progress when dispatching a phase for execution
+        if spec["status"] in ("draft", "saved"):
+            spec = service.set_status(slug, "in_progress")
+
+        prompt = render_implement_phase_prompt(spec=spec, phase_id=req.phase)
+        one_line = (
+            f"请开始实现 {spec['slug']} 的 {req.phase.upper()} 阶段"
+            f"（Spec 路径：{spec['file_path']}），完成后用 spechub todo check 更新进度。\r"
+        )
+        sess = sessions.get_session_for_spec(slug)
+        if not sess or sess.compute_live_status() == "exited":
+            saved_csid = spec.get("claude_session_id")
+            sess = sessions.start_session(
+                project_id=spec["project_id"],
+                project_name=spec["project"],
+                cwd=spec["project_root_path"],
+                mode="implement",
+                spec_id=spec["id"],
+                spec_slug=spec["slug"],
+                claude_session_id=saved_csid,
+                resume=bool(saved_csid),
+                initial_input=one_line,
+                reuse_existing=False,
+            )
+            if sess.claude_session_id and sess.claude_session_id != saved_csid:
+                service.specs.set_claude_session_id(slug, sess.claude_session_id)
+        else:
+            sessions.write_input(sess.session_id, one_line)
+        return {
+            "session": sess.to_summary(),
+            "phase": req.phase.upper(),
+            "status": spec["status"],
+            "prompt_preview": prompt,
+        }
+
+    @app.post("/api/sessions/create-spec")
+    def start_create_spec_session(req: CreateSessionReq):
+        import uuid as _uuid
+
+        proj = service.projects.get(req.project)
+        if not proj:
+            raise HTTPException(status_code=404, detail=f"Project '{req.project}' not found")
+
+        refs = [rec for s in req.reference_slugs if (rec := service.specs.get(s))]
+
+        # Immediately materialize a draft Spec record so it appears under "草稿" in the sidebar
+        draft_title = (req.title or req.idea or f"{proj['name']} 新草稿").strip().splitlines()[0][:60]
+        base_slug = f"{proj['name'].lower()}-draft-{_uuid.uuid4().hex[:6]}"
+        draft_spec = service.new_spec(
+            base_slug,
+            project_name=proj["name"],
+            title=draft_title,
+        )
+
+        prompt = render_create_spec_prompt(
+            project_name=proj["name"],
+            project_root=proj["root_path"],
+            idea=req.idea,
+            reference_specs=refs,
+        )
+        ref_hint = (
+            "；参考历史 Spec：" + ", ".join(r["file_path"] for r in refs)
+            if refs
+            else ""
+        )
+        kickstart = (
+            f"请帮我起草并完善 Spec「{draft_spec['code']}」（文件路径：{draft_spec['file_path']}），"
+            f"初步想法：{req.idea or '待讨论'}{ref_hint}。\r"
+        )
+        try:
+            sess = sessions.start_session(
+                project_id=proj["id"],
+                project_name=proj["name"],
+                cwd=proj["root_path"],
+                mode="create",
+                spec_id=draft_spec["id"],
+                spec_slug=draft_spec["slug"],
+                command=req.command,
+                initial_input=kickstart,
+                cols=req.cols,
+                rows=req.rows,
+                reuse_existing=False,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        draft_spec["session"] = sess.to_summary()
+        return {
+            "spec": draft_spec,
+            "session": sess.to_summary(),
+            "reference_specs": [
+                {"slug": r["slug"], "title": r["title"], "file_path": r["file_path"]}
+                for r in refs
+            ],
+            "prompt": prompt,
+        }
+
+    @app.delete("/api/sessions/{session_id}")
+    def stop_session(session_id: str):
+        if not sessions.stop_session(session_id):
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+        return {"ok": True, "session_id": session_id}
+
+    @app.websocket("/ws/terminal/{session_id}")
+    async def ws_terminal(websocket: WebSocket, session_id: str):
+        session = sessions.get_session(session_id)
+        if not session:
+            await websocket.close(code=4404, reason="Session not found")
+            return
+
+        await websocket.accept()
+        queue = session.subscribe(asyncio.get_running_loop())
+
+        snapshot = session.snapshot_buffer()
+        if snapshot:
+            await websocket.send_text(json.dumps({"type": "output", "data": snapshot}))
+
+        async def _sender() -> None:
+            try:
+                while True:
+                    chunk = await queue.get()
+                    if chunk is None:
+                        await websocket.send_text(
+                            json.dumps({"type": "exit", "status": "exited"})
+                        )
+                        break
+                    await websocket.send_text(
+                        json.dumps({"type": "output", "data": chunk})
+                    )
+            except Exception:
+                pass
+
+        sender_task = asyncio.create_task(_sender())
+        try:
+            while True:
+                raw = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    sessions.write_input(session_id, raw)
+                    continue
+                mtype = msg.get("type")
+                if mtype == "input" and msg.get("data"):
+                    sessions.write_input(session_id, str(msg["data"]))
+                elif mtype == "resize":
+                    sessions.resize(
+                        session_id, int(msg.get("cols") or 120), int(msg.get("rows") or 32)
+                    )
+                elif mtype == "ping":
+                    await websocket.send_text(
+                        json.dumps({"type": "pong", "status": session.compute_live_status()})
+                    )
+        except (WebSocketDisconnect, Exception):
+            pass
+        finally:
+            session.unsubscribe(queue)
+            sender_task.cancel()
+
+    # ── Plugins ───────────────────────────────────────────────────────────
+
+    @app.get("/api/plugins")
+    def list_plugins():
+        return plugins.list_all()
+
+    @app.post("/api/plugins/install")
+    def install_plugin(req: PluginInstallReq):
+        try:
+            return plugins.install(req.source, ref=req.ref, projects=req.projects)
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/plugins/{name}")
+    def uninstall_plugin(name: str):
+        try:
+            return plugins.uninstall(name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/plugins/{name}/enable")
+    def enable_plugin(name: str):
+        try:
+            return plugins.set_enabled(name, True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/plugins/{name}/disable")
+    def disable_plugin(name: str):
+        try:
+            return plugins.set_enabled(name, False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/plugins/{name}/scope")
+    def scope_plugin(name: str, req: PluginScopeReq):
+        try:
+            return plugins.set_scope(
+                name, projects=req.projects, all_projects=req.all_projects
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    return app

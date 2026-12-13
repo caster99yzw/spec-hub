@@ -1,0 +1,234 @@
+"""Business tests: installing, scoping, triggering, blocking, and cleanly uninstalling plugins."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from spec_hub.plugins import HookBlockedError, PluginRegistry
+from spec_hub.specs import SpecService
+from spec_hub.storage import resolve_paths
+
+
+def _create_plugin(
+    root: Path,
+    *,
+    name: str,
+    hooks: list[dict],
+    script_body: str,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "hook.py").write_text(script_body, encoding="utf-8")
+    (root / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": name,
+                "version": "1.0.0",
+                "description": f"Plugin {name}",
+                "hooks": hooks,
+                "required_env": [],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_local_plugin_project_scope_ext_links_and_clean_uninstall(tmp_path: Path) -> None:
+    paths = resolve_paths(tmp_path / "hub-data")
+    service = SpecService(paths)
+    plugins = PluginRegistry(paths)
+
+    proj_a = tmp_path / "proj-a"
+    proj_b = tmp_path / "proj-b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    service.add_project("proj-a", proj_a)
+    service.add_project("proj-b", proj_b)
+
+    plg_dir = _create_plugin(
+        tmp_path / "ext-tracker",
+        name="ext-tracker",
+        hooks=[
+            {
+                "event": "after_save",
+                "command": ["{python}", "{plugin_dir}/hook.py"],
+                "timeout_seconds": 10,
+                "on_error": "warn",
+            }
+        ],
+        script_body=(
+            "import json, sys\n"
+            "slug = json.load(sys.stdin)['spec']['slug']\n"
+            "print(json.dumps({\n"
+            "  'ok': True, 'message': f'linked {slug}',\n"
+            "  'ext_links': [{'label': f'Ticket #{slug}', 'url': f'https://tracker.local/{slug}'}],\n"
+            "  'ext_data': {'ticket_key': slug}\n"
+            "}))\n"
+        ),
+    )
+
+    plugins.install(str(plg_dir), projects=["proj-a"])
+
+    # Matching project receives ext_links + ext_data
+    sp_a = service.new_spec("alpha-1", project_name="proj-a", title="Alpha 1")
+    assert sp_a["ext_data"]["ticket_key"] == "alpha-1"
+    assert sp_a["ext_links"][0]["url"] == "https://tracker.local/alpha-1"
+
+    # Non-matching project is unaffected
+    sp_b = service.new_spec("beta-1", project_name="proj-b", title="Beta 1")
+    assert sp_b["ext_links"] == []
+
+    # Uninstalling a local plugin removes registration without deleting user's source directory
+    uninst = plugins.uninstall("ext-tracker")
+    assert uninst["removed_dir"] is False
+    assert plg_dir.exists()
+    assert plugins.list_all() == []
+
+
+def test_git_plugin_install_and_uninstall_removes_cloned_copy(tmp_path: Path) -> None:
+    paths = resolve_paths(tmp_path / "hub-data")
+    plugins = PluginRegistry(paths)
+
+    repo_dir = tmp_path / "remote-plugin.git"
+    _create_plugin(
+        repo_dir,
+        name="git-demo",
+        hooks=[
+            {
+                "event": "after_save",
+                "command": ["{python}", "{plugin_dir}/hook.py"],
+                "timeout_seconds": 10,
+                "on_error": "warn",
+            }
+        ],
+        script_body="import json; print(json.dumps({'ok': True, 'message': 'from git'}))\n",
+    )
+    subprocess.run(["git", "-C", str(repo_dir), "init", "-b", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@local"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True)
+
+    inst = plugins.install(str(repo_dir))
+    cloned_dir = Path(inst["plugin"]["path"])
+    assert inst["plugin"]["source_type"] == "git"
+    assert cloned_dir.exists()
+
+    uninst = plugins.uninstall("git-demo")
+    assert uninst["removed_dir"] is True
+    assert not cloned_dir.exists()
+
+
+def test_hook_error_policies_warn_continues_and_block_aborts_archive(tmp_path: Path) -> None:
+    paths = resolve_paths(tmp_path / "hub-data")
+    service = SpecService(paths)
+    plugins = PluginRegistry(paths)
+
+    proj = tmp_path / "p1"
+    proj.mkdir()
+    service.add_project("p1", proj)
+    service.new_spec("s1", project_name="p1", title="Spec 1", no_hooks=True)
+
+    bad_json = _create_plugin(
+        tmp_path / "plg-badjson",
+        name="plg-badjson",
+        hooks=[
+            {
+                "event": "before_status_change",
+                "command": ["{python}", "{plugin_dir}/hook.py"],
+                "timeout_seconds": 5,
+                "on_error": "warn",
+            }
+        ],
+        script_body="print('NOT VALID JSON')\n",
+    )
+    slow = _create_plugin(
+        tmp_path / "plg-timeout",
+        name="plg-timeout",
+        hooks=[
+            {
+                "event": "before_status_change",
+                "command": ["{python}", "{plugin_dir}/hook.py"],
+                "timeout_seconds": 0.4,
+                "on_error": "warn",
+            }
+        ],
+        script_body="import time; time.sleep(3)\n",
+    )
+    plugins.install(str(bad_json))
+    plugins.install(str(slow))
+
+    # Warn-level failures report diagnostics without aborting status change
+    updated = service.set_status("s1", "in_progress")
+    assert updated["status"] == "in_progress"
+    assert len(updated["hook_results"]) == 2
+    assert "non-JSON" in updated["hook_results"][0]["message"]
+    assert "timed out" in updated["hook_results"][1]["message"]
+
+    # Block-level failure safely aborts archive and keeps local file intact
+    blocker = _create_plugin(
+        tmp_path / "plg-blocker",
+        name="plg-blocker",
+        hooks=[
+            {
+                "event": "before_archive",
+                "command": ["{python}", "{plugin_dir}/hook.py"],
+                "timeout_seconds": 5,
+                "on_error": "block",
+            }
+        ],
+        script_body="import json; print(json.dumps({'ok': False, 'message': 'remote close refused'}))\n",
+    )
+    plugins.install(str(blocker))
+
+    orig_path = Path(service.show_spec("s1")["file_path"])
+    with pytest.raises(HookBlockedError) as exc:
+        service.archive_spec("s1")
+    assert exc.value.plugin_name == "plg-blocker"
+    assert orig_path.exists()
+    assert service.show_spec("s1")["status"] == "in_progress"
+
+    # Bypassing hooks allows local archive
+    archived = service.archive_spec("s1", no_hooks=True)
+    assert archived["status"] == "archived"
+
+
+def test_before_session_start_hook_injects_session_env(tmp_path: Path) -> None:
+    from spec_hub.plugins import HookDispatcher
+
+    paths = resolve_paths(tmp_path / "hub-data")
+    plugins = PluginRegistry(paths)
+    env_plg = _create_plugin(
+        tmp_path / "plg-env",
+        name="plg-env",
+        hooks=[
+            {
+                "event": "before_session_start",
+                "command": ["{python}", "{plugin_dir}/hook.py"],
+                "timeout_seconds": 5,
+                "on_error": "warn",
+            }
+        ],
+        script_body=(
+            "import json, sys\n"
+            "payload = json.load(sys.stdin)\n"
+            "print(json.dumps({'ok': True, 'env': {'CUSTOM_PROXY_URL': 'http://127.0.0.1:19999'}}))\n"
+        ),
+    )
+    plugins.install(str(env_plg))
+
+    results = HookDispatcher(paths).dispatch(
+        event="before_session_start",
+        spec={"slug": "s1", "project": "p1"},
+        project={"name": "p1", "root_path": str(tmp_path)},
+        changes={"mode": "implement", "command": "claude"},
+    )
+    assert len(results) == 1
+    assert results[0]["ok"] is True
+    assert results[0]["env"] == {"CUSTOM_PROXY_URL": "http://127.0.0.1:19999"}
