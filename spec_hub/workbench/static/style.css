@@ -485,13 +485,21 @@ html, body {
 
 /* ── Panes ────────────────────────────────────────────────────────────── */
 
-.workspace-body { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+.workspace-body { position: relative; flex: 1; display: flex; min-height: 0; overflow: hidden; }
 .pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .pane-resizer { display: none; flex-shrink: 0; }
 .workspace-body.view-terminal .terminal-pane { flex: 1; }
 .workspace-body.view-terminal .doc-pane { display: none; }
-.workspace-body.view-doc .terminal-pane { display: none; }
-.workspace-body.view-doc .doc-pane { flex: 1; }
+/* Keep terminal-pane mounted offscreen (never display:none) so active xterm instances
+   retain real geometry, scroll position, and canvas state when viewing Doc-only. */
+.workspace-body.view-doc .terminal-pane {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: -1;
+}
+.workspace-body.view-doc .doc-pane { flex: 1; position: relative; z-index: 1; }
 .workspace-body.view-split .terminal-pane { flex: 0 0 var(--split-ratio, 50%); border-right: 1px solid var(--border-subtle); }
 .workspace-body.view-split .pane-resizer { display: block; }
 .workspace-body.view-split .doc-pane { flex: 1; }
@@ -509,7 +517,9 @@ html, body {
 .mini-seg-btn { border: none; background: transparent; color: var(--text-3); font-size: 12px; padding: 2px 9px; border-radius: 4px; cursor: pointer; }
 .mini-seg-btn.active { background: var(--bg-3); color: var(--text-1); }
 
-.xterm-container { flex: 1; min-width: 0; min-height: 0; padding: 0; background: #0c0c0c; overflow: hidden; }
+.xterm-container { position: relative; flex: 1; min-width: 0; min-height: 0; padding: 0; background: #0c0c0c; overflow: hidden; }
+.xterm-slot { position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: 0; }
+.xterm-slot.slot-active { visibility: visible; pointer-events: auto; z-index: 1; }
 .xterm-container .xterm { padding: 8px 10px; height: 100%; }
 
 /* ── Markdown Typography ──────────────────────────────────────────────── */

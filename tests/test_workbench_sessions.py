@@ -90,3 +90,133 @@ def test_multi_project_concurrent_sessions_and_search_first_creation(tmp_path: P
     # Server teardown leaves zero zombie child processes
     for sess in app.state.sessions.list_sessions():
         assert sess["status"] == "exited"
+
+
+def test_claude_hook_state_machine_and_authoritative_session_id_sync(tmp_path: Path) -> None:
+    proj = tmp_path / "hook-proj"
+    proj.mkdir()
+    app = create_app(resolve_paths(tmp_path / "hub-data"))
+
+    with TestClient(app) as client:
+        assert client.post("/api/projects", json={"name": "hook-proj", "root_path": str(proj)}).status_code == 200
+        assert client.post("/api/specs", json={"slug": "hook-spec", "project": "hook-proj", "title": "Hook 状态机"}).status_code == 200
+
+        sess = client.post("/api/specs/hook-spec/session", json={"command": _shell_cmd()}).json()
+        sid = sess["session_id"]
+
+        # 1. SessionStart reports authoritative Claude session_id + transcript_path -> status becomes idle
+        real_uuid = "11111111-2222-3333-4444-555555555555"
+        r1 = client.post(
+            f"/api/sessions/{sid}/hook",
+            json={
+                "hook_event_name": "SessionStart",
+                "session_id": real_uuid,
+                "transcript_path": str(tmp_path / f"{real_uuid}.jsonl"),
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json()["status"] == "idle"
+        assert r1.json()["claude_session_id"] == real_uuid
+
+        # Verify DB spec record synced to authoritative Claude session_id
+        spec_after = client.get("/api/specs/hook-spec").json()
+        assert spec_after["claude_session_id"] == real_uuid
+        assert spec_after["session"]["status"] == "idle"
+        assert spec_after["session"]["hook_driven"] is True
+
+        # 2. PreToolUse -> running with active_tool
+        r2 = client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "PreToolUse", "tool_name": "Bash"},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["status"] == "running"
+        assert r2.json()["active_tool"] == "Bash"
+
+        # 3. PermissionRequest -> waiting (deterministic, not heuristic)
+        r3 = client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "PermissionRequest", "tool_name": "Bash"},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["status"] == "waiting"
+
+        # 4. Stop -> idle and clears active_tool
+        r4 = client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "Stop"},
+        )
+        assert r4.status_code == 200
+        assert r4.json()["status"] == "idle"
+        assert r4.json()["active_tool"] is None
+
+        # 5. Interactive `/resume` switches sessionId in ~/.claude/sessions/<pid>.json -> snapshot syncs DB
+        switched_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        sess_obj = app.state.sessions.get_session(sid)
+        assert sess_obj is not None
+        fake_pid = getattr(sess_obj.pty, "pid", None)
+        assert fake_pid is not None
+        from unittest.mock import patch
+
+        with patch(
+            "spec_hub.workbench.sessions._read_claude_pid_session_file",
+            return_value={"pid": fake_pid, "sessionId": switched_uuid},
+        ):
+            synced = app.state.sessions.sync_session_from_pid_file(sess_obj)
+            assert synced == switched_uuid
+
+        spec_switched = client.get("/api/specs/hook-spec").json()
+        assert spec_switched["claude_session_id"] == switched_uuid
+
+
+def test_hook_bridge_handles_utf8_chinese_stdin_without_pythonutf8() -> None:
+    import http.server
+    import os
+    import subprocess
+    import threading
+
+    received: list[dict] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length).decode("utf-8")
+            received.append(json.loads(body))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    bridge = Path(__file__).resolve().parent.parent / "spec_hub" / "workbench" / "hook_bridge.py"
+    env = os.environ.copy()
+    env.pop("PYTHONUTF8", None)
+    env.pop("PYTHONIOENCODING", None)
+    env["SPECHUB_HOOK_URL"] = f"http://127.0.0.1:{port}/api/sessions/s1/hook"
+
+    # Odd-byte UTF-8 Chinese text ("中" = 3 bytes) used to trigger Windows GBK surrogate errors.
+    payload = json.dumps(
+        {"hook_event_name": "UserPromptSubmit", "prompt": "中"}, ensure_ascii=False
+    ).encode("utf-8")
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(bridge)],
+            input=payload,
+            capture_output=True,
+            env=env,
+            timeout=10,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert proc.returncode == 0
+    assert proc.stderr == b""
+    assert len(received) == 1
+    assert received[0]["hook_event_name"] == "UserPromptSubmit"
+    assert received[0]["prompt"] == "中"

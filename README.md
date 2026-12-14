@@ -1,8 +1,8 @@
-# Spec Hub (`v0.1.9`)
+# Spec Hub (`v0.2.0`)
 
 CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工作台与声明式生命周期插件系统。
 
-> 当前版本：**v0.1.9**
+> 当前版本：**v0.2.0**
 
 ## 设计边界与脱敏约束
 
@@ -56,6 +56,7 @@ spec-hub/
 - **生命周期（草稿 → 创建 → 开发中 → 归档）**
   - `spechub new <slug> --project <P> [--title "..."]`
   - `spechub register <file> --project <P>`
+  - `spechub move <slug> --project <P> [--no-hooks]`
   - `spechub status <slug> <draft|saved|in_progress|done>`
   - `spechub archive <slug> [--no-hooks]`
 - **快捷操作与桌面工作台**
@@ -96,3 +97,12 @@ spec-hub/
 - 通信协议：通过子进程 `stdin` 传入 JSON（`event`, `spec`, `project`, `changes`, `ext_data`），读取 `stdout` JSON（`ok`, `message`, `ext_links: [{label, url}]`, `ext_data: {...}`, `env: {...}` — 其中 `env` 在 `before_session_start` 时注入会话环境，不覆盖已有环境变量）。
 - 失败策略：`on_error: "block"` 阻断操作并如实报错；`on_error: "warn"` 记录诊断信息继续执行。
 - 隔离性：所有插件登记在 `data/plugins.json`（Git URL 克隆在 `data/plugins/<name>/`），按 `mtime` 热重载，只读 CLI 命令零插件加载开销。
+
+## 版本规范（SemVer）
+
+本项目遵循 [Semantic Versioning](https://semver.org/)（`MAJOR.MINOR.PATCH`）：
+
+- **MAJOR（主版本）**：不兼容的 CLI、数据格式或插件协议破坏性变更。
+- **MINOR（次版本）**：向后兼容的新功能、新 CLI 子命令、新 Hook 事件或重要架构升级（如 `0.1.x -> 0.2.0`）。
+- **PATCH（修订号）**：向后兼容的 Bug 修复、UI/体验微调与文档优化（如 `0.2.0 -> 0.2.1`）。
+- 每次提交同步更新 `pyproject.toml`、`spec_hub/__init__.py` 与本 `README.md` 顶部的版本号保持一致；变更历史以 Git commit 为准，不在 README 中重复维护。

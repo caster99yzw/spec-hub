@@ -139,6 +139,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--no-hooks", action="store_true")
     p_status.add_argument("--json", action="store_true", dest="as_json")
 
+    p_move = sub.add_parser("move", help="Move a spec to another registered project")
+    p_move.add_argument("slug")
+    p_move.add_argument("--project", required=True)
+    p_move.add_argument("--no-hooks", action="store_true")
+    p_move.add_argument("--json", action="store_true", dest="as_json")
+
     p_archive = sub.add_parser("archive", help="Archive a spec to central archive/<project>/")
     p_archive.add_argument("slug")
     p_archive.add_argument("--no-hooks", action="store_true")
@@ -374,6 +380,18 @@ def main(argv: list[str] | None = None) -> int:
                 _print_json(res)
             else:
                 print(f"Updated '{res['slug']}' status -> {res['status']}")
+            return 0
+
+        elif cmd == "move":
+            res = service.move_spec(
+                args.slug,
+                project_name=args.project,
+                no_hooks=args.no_hooks,
+            )
+            if as_json:
+                _print_json(res)
+            else:
+                print(f"Moved spec '{res['slug']}' -> {res['project']} ({res['file_path']})")
             return 0
 
         elif cmd == "archive":

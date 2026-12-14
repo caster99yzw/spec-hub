@@ -18,9 +18,8 @@ const state = {
   showDoc: true,
   docMode: "rendered",
   collapsedGroups: { archived: true },
-  term: null,
-  fitAddon: null,
-  ws: null,
+  termPool: {},
+  termResizeObserver: null,
   activeSessionId: null,
   paletteItems: [],
   paletteIndex: 0,
@@ -421,7 +420,23 @@ function renderProjectsManageList() {
         return;
       }
       try {
+        const projectSessionIds = new Set(
+          state.specs
+            .filter((s) => s.project === p.name && s.session && s.session.session_id)
+            .map((s) => s.session.session_id)
+        );
+        if (
+          state.selectedSpec &&
+          state.selectedSpec.project === p.name &&
+          state.selectedSpec.session &&
+          state.selectedSpec.session.session_id
+        ) {
+          projectSessionIds.add(state.selectedSpec.session.session_id);
+        }
         await api(`/api/projects/${encodeURIComponent(p.name)}`, { method: "DELETE" });
+        for (const sid of projectSessionIds) {
+          disposeTerminal(sid);
+        }
         if (state.selectedSpec && state.selectedSpec.project === p.name) {
           state.selectedSlug = null;
           state.selectedSpec = null;
@@ -621,18 +636,22 @@ async function selectSpec(slug) {
   const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
   if (hasLiveSession) return;
 
-  // Draft stage: no need to remember past session — start a fresh Claude for drafting automatically
+  // Draft stage: auto-resume prior drafting conversation if one exists, otherwise start fresh
   if (sp.status === "draft") {
     try {
+      const dims = estimateTerminalDims();
       const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
         method: "POST",
-        body: JSON.stringify({ resume: false }),
+        body: JSON.stringify({ resume: true, ...dims }),
       });
       if (state.selectedSlug === sp.slug) {
         state.selectedSpec.session = sess;
         updateSessionToolbar(sess);
         applyPaneVisibility({ showAgent: true, showDoc: true });
         attachTerminal(sess.session_id);
+        if (sess.resumed) {
+          showBanner(`已自动恢复 ${sp.code} 的草稿 Claude 会话`, "info");
+        }
         await loadSpecs();
       }
     } catch (err) {
@@ -644,9 +663,10 @@ async function selectSpec(slug) {
   // In-progress stage: auto-resume the remembered Claude session in Agent-focused primary view
   if (sp.status === "in_progress" && sp.claude_session_id) {
     try {
+      const dims = estimateTerminalDims();
       const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
         method: "POST",
-        body: JSON.stringify({ resume: true }),
+        body: JSON.stringify({ resume: true, ...dims }),
       });
       if (state.selectedSlug === sp.slug) {
         state.selectedSpec.session = sess;
@@ -841,12 +861,14 @@ async function startClaudeSession({ markInProgress, preserveLayout = false }) {
         ? (sp.phases || []).find((p) => !p.completed)
         : null;
 
-    const shouldResume = sp.status === "in_progress" && !!sp.claude_session_id;
+    const shouldResume = sp.status !== "archived" && sp.status !== "done";
+    const dims = estimateTerminalDims();
     const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
       method: "POST",
       body: JSON.stringify({
         phase: firstPending ? firstPending.id : null,
         resume: shouldResume,
+        ...dims,
       }),
     });
     sp.session = sess;
@@ -880,8 +902,9 @@ async function archiveSelectedSpec() {
     });
     reportHookResults(res.hook_results);
     if (state.activeSessionId) {
-      await api(`/api/sessions/${encodeURIComponent(state.activeSessionId)}`, { method: "DELETE" }).catch(() => {});
-      detachTerminal();
+      const sid = state.activeSessionId;
+      await api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" }).catch(() => {});
+      disposeTerminal(sid);
     }
     showBanner(`${sp.code} 已归档`, "info");
     await selectSpec(sp.slug);
@@ -919,9 +942,10 @@ async function handleStageAction() {
 async function dispatchPhaseToClaude(phaseId) {
   if (!state.selectedSpec) return;
   try {
+    const dims = estimateTerminalDims();
     const res = await api(
       `/api/specs/${encodeURIComponent(state.selectedSpec.slug)}/dispatch-phase`,
-      { method: "POST", body: JSON.stringify({ phase: phaseId }) }
+      { method: "POST", body: JSON.stringify({ phase: phaseId, ...dims }) }
     );
     state.selectedSpec.session = res.session;
     if (res.session.claude_session_id) {
@@ -949,14 +973,45 @@ async function openCurrentProjectDir() {
   }
 }
 
-// ── Terminal (xterm.js + WebSocket) ──────────────────────────────────────
+// ── Terminal (per-session xterm.js pool + keep-alive WebSockets) ──────────
 
-function ensureXterm() {
-  if (state.term) return;
+function ensureTerminalResizeObserver() {
+  if (state.termResizeObserver) return;
   const container = document.getElementById("xterm-container");
+  if (!container) return;
+  window.addEventListener("resize", scheduleFitTerminal);
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => scheduleFitTerminal());
+    ro.observe(container);
+    state.termResizeObserver = ro;
+  }
+}
+
+function estimateTerminalDims() {
+  const container = document.getElementById("xterm-container");
+  if (!container || container.clientWidth <= 0 || container.clientHeight <= 0) {
+    return { cols: 120, rows: 32 };
+  }
+  // Matches fontSize: 15, lineHeight: 1.15, padding: 8px 10px
+  const usableW = Math.max(200, container.clientWidth - 36);
+  const usableH = Math.max(120, container.clientHeight - 20);
+  const cols = Math.max(40, Math.min(300, Math.floor(usableW / 9)));
+  const rows = Math.max(10, Math.min(120, Math.floor(usableH / 17.5)));
+  return { cols, rows };
+}
+
+function createTerminalEntry(sessionId) {
+  ensureTerminalResizeObserver();
+  const container = document.getElementById("xterm-container");
+  const slot = document.createElement("div");
+  slot.className = "xterm-slot";
+  slot.dataset.sessionId = sessionId;
+  container.appendChild(slot);
+
   const term = new window.Terminal({
     cursorBlink: true,
     cursorStyle: "bar",
+    scrollback: 10000,
     fontSize: 15,
     lineHeight: 1.15,
     fontWeight: "400",
@@ -991,12 +1046,22 @@ function ensureXterm() {
   });
   const fitAddon = new window.FitAddon.FitAddon();
   term.loadAddon(fitAddon);
-  term.open(container);
-  fitAddon.fit();
+  term.open(slot);
+
+  const entry = {
+    sessionId,
+    slot,
+    term,
+    fitAddon,
+    ws: null,
+    lastSentCols: 0,
+    lastSentRows: 0,
+    exited: false,
+  };
 
   term.onData((data) => {
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      state.ws.send(JSON.stringify({ type: "input", data }));
+    if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+      entry.ws.send(JSON.stringify({ type: "input", data }));
     }
   });
 
@@ -1046,7 +1111,7 @@ function ensureXterm() {
     return true;
   });
 
-  container.addEventListener("contextmenu", (e) => {
+  slot.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     if (term.hasSelection()) {
       copyTextToClipboard(term.getSelection());
@@ -1058,14 +1123,54 @@ function ensureXterm() {
     }
   });
 
-  window.addEventListener("resize", scheduleFitTerminal);
-  if (typeof ResizeObserver !== "undefined") {
-    const ro = new ResizeObserver(() => scheduleFitTerminal());
-    ro.observe(container);
-    state.termResizeObserver = ro;
-  }
-  state.term = term;
-  state.fitAddon = fitAddon;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/ws/terminal/${sessionId}`);
+  entry.ws = ws;
+
+  ws.onopen = () => {
+    if (state.activeSessionId === sessionId) {
+      fitTerminal();
+      term.focus();
+    }
+  };
+
+  ws.onmessage = (evt) => {
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.type === "output" && msg.data) {
+        term.write(msg.data);
+      } else if (msg.type === "status") {
+        // Real-time deterministic status push from Claude Code hooks
+        if (state.selectedSpec && state.selectedSpec.session && state.selectedSpec.session.session_id === sessionId) {
+          state.selectedSpec.session.status = msg.status;
+          state.selectedSpec.session.active_tool = msg.active_tool || null;
+          if (msg.claude_session_id) {
+            state.selectedSpec.session.claude_session_id = msg.claude_session_id;
+            state.selectedSpec.claude_session_id = msg.claude_session_id;
+          }
+          updateSessionToolbar(state.selectedSpec.session);
+        }
+        // Sync sidebar dot immediately without waiting for 5s poll
+        const specItem = state.specs.find((s) => s.session && s.session.session_id === sessionId);
+        if (specItem && specItem.session) {
+          specItem.session.status = msg.status;
+          renderSpecGroups();
+        }
+      } else if (msg.type === "exit") {
+        entry.exited = true;
+        term.write("\r\n\x1b[90m[会话已退出]\x1b[0m\r\n");
+        if (state.activeSessionId === sessionId) {
+          updateSessionToolbar(null);
+        }
+        loadSpecs();
+      }
+    } catch {
+      term.write(evt.data);
+    }
+  };
+
+  state.termPool[sessionId] = entry;
+  return entry;
 }
 
 let fitTimer = null;
@@ -1078,70 +1183,71 @@ function scheduleFitTerminal() {
 }
 
 function fitTerminal() {
-  if (!state.fitAddon || !state.term) return;
+  const entry = state.activeSessionId ? state.termPool[state.activeSessionId] : null;
+  if (!entry) return;
   const container = document.getElementById("xterm-container");
   if (!container || container.clientWidth <= 0 || container.clientHeight <= 0) return;
   try {
-    state.fitAddon.fit();
-    const cols = state.term.cols;
-    const rows = state.term.rows;
+    entry.fitAddon.fit();
+    const cols = entry.term.cols;
+    const rows = entry.term.rows;
+    entry.term.refresh(0, Math.max(0, rows - 1));
     if (
-      state.ws &&
-      state.ws.readyState === WebSocket.OPEN &&
-      (state.lastSentCols !== cols || state.lastSentRows !== rows)
+      entry.ws &&
+      entry.ws.readyState === WebSocket.OPEN &&
+      (entry.lastSentCols !== cols || entry.lastSentRows !== rows)
     ) {
-      state.lastSentCols = cols;
-      state.lastSentRows = rows;
-      state.ws.send(JSON.stringify({ type: "resize", cols, rows }));
+      entry.lastSentCols = cols;
+      entry.lastSentRows = rows;
+      entry.ws.send(JSON.stringify({ type: "resize", cols, rows }));
     }
   } catch {}
 }
 
+function disposeTerminal(sessionId) {
+  const entry = state.termPool[sessionId];
+  if (!entry) return;
+  try {
+    if (entry.ws) entry.ws.close();
+  } catch {}
+  try {
+    entry.term.dispose();
+  } catch {}
+  if (entry.slot && entry.slot.parentElement) {
+    entry.slot.parentElement.removeChild(entry.slot);
+  }
+  delete state.termPool[sessionId];
+  if (state.activeSessionId === sessionId) {
+    state.activeSessionId = null;
+  }
+}
+
 function detachTerminal() {
-  if (state.ws) {
-    state.ws.close();
-    state.ws = null;
+  for (const entry of Object.values(state.termPool)) {
+    entry.slot.classList.remove("slot-active");
   }
   state.activeSessionId = null;
-  state.lastSentCols = 0;
-  state.lastSentRows = 0;
-  if (state.term) state.term.reset();
 }
 
 function attachTerminal(sessionId) {
-  ensureXterm();
-  if (state.activeSessionId === sessionId && state.ws && state.ws.readyState === WebSocket.OPEN) {
-    fitTerminal();
-    state.term.focus();
-    return;
+  let entry = state.termPool[sessionId];
+  if (!entry || (!entry.exited && entry.ws && entry.ws.readyState === WebSocket.CLOSED)) {
+    if (entry) disposeTerminal(sessionId);
+    entry = createTerminalEntry(sessionId);
   }
-  detachTerminal();
+
+  for (const [sid, item] of Object.entries(state.termPool)) {
+    item.slot.classList.toggle("slot-active", sid === sessionId);
+  }
   state.activeSessionId = sessionId;
-  state.term.reset();
-
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws/terminal/${sessionId}`);
-  state.ws = ws;
-
-  ws.onopen = () => {
+  requestAnimationFrame(() => {
+    if (state.activeSessionId !== sessionId) return;
     fitTerminal();
-    state.term.focus();
-  };
-
-  ws.onmessage = (evt) => {
     try {
-      const msg = JSON.parse(evt.data);
-      if (msg.type === "output" && msg.data) {
-        state.term.write(msg.data);
-      } else if (msg.type === "exit") {
-        state.term.write("\r\n\x1b[90m[会话已退出]\x1b[0m\r\n");
-        updateSessionToolbar(null);
-        loadSpecs();
-      }
-    } catch {
-      state.term.write(evt.data);
-    }
-  };
+      entry.term.refresh(0, Math.max(0, entry.term.rows - 1));
+      entry.term.focus();
+    } catch {}
+  });
 }
 
 function updateSessionToolbar(session) {
@@ -1166,8 +1272,17 @@ function updateSessionToolbar(session) {
 
   if (active) {
     dot.className = `status-dot dot-${session.status}`;
-    const modeText = status === "draft" ? "起草中" : session.resumed ? "已恢复" : "运行中";
-    text.textContent = `Claude ${modeText}`;
+    let statusLabel;
+    if (session.status === "waiting") {
+      statusLabel = session.active_tool ? `等待确认 (${session.active_tool})` : "等待确认";
+    } else if (session.status === "idle") {
+      statusLabel = "待命";
+    } else if (session.active_tool) {
+      statusLabel = `执行中 · ${session.active_tool}`;
+    } else {
+      statusLabel = status === "draft" ? "起草中" : session.resumed ? "已恢复" : "运行中";
+    }
+    text.textContent = `Claude ${statusLabel}`;
     text.title = session.cwd || "";
     startBtn.classList.add("hidden");
     stopBtn.classList.remove("hidden");
@@ -1525,9 +1640,10 @@ function wireEvents() {
 
   document.getElementById("btn-stop-session").addEventListener("click", async () => {
     if (!state.activeSessionId) return;
+    const sid = state.activeSessionId;
     try {
-      await api(`/api/sessions/${encodeURIComponent(state.activeSessionId)}`, { method: "DELETE" });
-      detachTerminal();
+      await api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
+      disposeTerminal(sid);
       updateSessionToolbar(null);
       if (state.selectedSpec) {
         state.selectedSpec.session = null;

@@ -156,3 +156,45 @@ def test_archive_from_draft_marks_header_and_excludes_from_search(tmp_path: Path
     assert hits_title == []
     _, hits_slug = _run_json(hub_data, "search", "abandoned-idea", capsys=capsys)
     assert hits_slug == []
+
+
+def test_move_central_spec_between_projects(tmp_path: Path, capsys) -> None:
+    hub_data = tmp_path / "hub-data"
+    proj_a = tmp_path / "proj-a"
+    proj_b = tmp_path / "proj-b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    assert _run_json(hub_data, "project", "add", "proj-a", str(proj_a), capsys=capsys)[0] == 0
+    assert _run_json(hub_data, "project", "add", "proj-b", str(proj_b), capsys=capsys)[0] == 0
+
+    code, created = _run_json(
+        hub_data, "new", "verify-proto", "--project", "proj-a", "--title", "通用校验协议", capsys=capsys
+    )
+    assert code == 0
+    old_path = Path(created["file_path"])
+    assert old_path.exists()
+
+    code, moved = _run_json(
+        hub_data, "move", "verify-proto", "--project", "proj-b", capsys=capsys
+    )
+    assert code == 0
+    assert moved["project"] == "proj-b"
+    assert moved["code"] == created["code"]
+    new_path = Path(moved["file_path"])
+    assert new_path.parent == (hub_data / "specs" / "proj-b").resolve()
+    assert new_path.exists()
+    assert not old_path.exists()
+    assert f"> 项目：proj-b (`{proj_b.resolve()}`)" in new_path.read_text(encoding="utf-8")
+
+    # Search index updated to new project
+    _, hits_old = _run_json(hub_data, "search", "通用校验协议", "--project", "proj-a", capsys=capsys)
+    assert hits_old == []
+    _, hits_new = _run_json(hub_data, "search", "通用校验协议", "--project", "proj-b", capsys=capsys)
+    assert [h["slug"] for h in hits_new] == ["verify-proto"]
+
+    # Moving to the same project is a no-op
+    code, same = _run_json(
+        hub_data, "move", "verify-proto", "--project", "proj-b", capsys=capsys
+    )
+    assert code == 0 and same["project"] == "proj-b"

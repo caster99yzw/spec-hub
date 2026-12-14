@@ -15,6 +15,7 @@ from spec_hub.specs.document import (
     default_spec_template,
     normalize_archived_spec_header,
     parse_spec_file,
+    update_project_in_file,
     update_status_in_file,
     update_todo_in_file,
 )
@@ -395,6 +396,98 @@ class SpecService:
             no_hooks=no_hooks,
         )
         updated = self.specs.get(slug) or updated
+        updated["hook_results"] = before + after
+        return updated
+
+    def move_spec(
+        self,
+        slug: str,
+        *,
+        project_name: str,
+        no_hooks: bool = False,
+    ) -> dict[str, Any]:
+        rec = self.sync_spec(slug)
+        target_project = self.projects.require(project_name)
+        old_project_name = rec["project"]
+        if old_project_name == target_project["name"]:
+            rec["hook_results"] = []
+            return rec
+
+        src_path = Path(rec["file_path"])
+        if rec["storage_mode"] == "central":
+            base_dir = (
+                self.paths.archive_dir
+                if rec["status"] == "archived"
+                else self.paths.specs_dir
+            )
+            dest_dir = base_dir / target_project["name"]
+            dest_path = dest_dir / src_path.name
+            if dest_path.exists() and dest_path.resolve() != src_path.resolve():
+                raise FileExistsError(f"Target spec file already exists: {dest_path}")
+        else:
+            dest_path = src_path
+
+        changes = {
+            "action": "move",
+            "from_project": old_project_name,
+            "to_project": target_project["name"],
+            "from_file_path": str(src_path),
+            "to_file_path": str(dest_path.resolve()),
+        }
+        before = self._dispatch_hooks(
+            "before_save",
+            spec=rec,
+            project=target_project,
+            changes=changes,
+            no_hooks=no_hooks,
+        )
+
+        if rec["storage_mode"] == "central" and src_path.exists() and src_path.resolve() != dest_path.resolve():
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src_path), str(dest_path))
+
+        if dest_path.exists():
+            update_project_in_file(
+                dest_path,
+                project_name=target_project["name"],
+                project_root=target_project["root_path"],
+            )
+            parsed = parse_spec_file(dest_path)
+            content = dest_path.read_text(encoding="utf-8")
+            mtime_ns = dest_path.stat().st_mtime_ns
+        else:
+            parsed = None
+            content = ""
+            mtime_ns = rec["file_mtime_ns"]
+
+        updated = self.specs.save(
+            slug=rec["slug"],
+            title=parsed.title if parsed else rec["title"],
+            project_id=target_project["id"],
+            project_name=target_project["name"],
+            status=rec["status"],
+            storage_mode=rec["storage_mode"],
+            file_path=str(dest_path.resolve()),
+            phases=parsed.phases_as_dicts() if parsed else rec["phases"],
+            content=content,
+            file_mtime_ns=mtime_ns,
+            archived_at=rec["archived_at"],
+            doc_date=(parsed.doc_date if parsed and parsed.doc_date else rec["doc_date"]) or None,
+        )
+        with self.store.connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET project_id = ? WHERE spec_id = ?",
+                (target_project["id"], rec["id"]),
+            )
+
+        after = self._dispatch_hooks(
+            "after_save",
+            spec=updated,
+            project=target_project,
+            changes=changes,
+            no_hooks=no_hooks,
+        )
+        updated = self.specs.get(rec["slug"]) or updated
         updated["hook_results"] = before + after
         return updated
 

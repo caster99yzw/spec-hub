@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -24,6 +24,13 @@ from spec_hub.workbench.prompts import (
 from spec_hub.workbench.sessions import SessionManager
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+DRAFT_SYSTEM_GUARD = (
+    "【Spec Hub 草稿阶段硬性约束】当前 Spec 处于草稿（draft）阶段："
+    "禁止编写、修改或落地任何正式业务代码、工程配置或正式测试；"
+    "仅允许只读勘探代码、完善 Spec 文档，以及在确实需要验证可行性时做隔离的临时原型验证（PoC），"
+    "严禁把业务功能直接实现进项目源码。"
+)
 
 
 class ProjectAddReq(BaseModel):
@@ -85,6 +92,8 @@ class CreateSessionReq(BaseModel):
 
 class DispatchPhaseReq(BaseModel):
     phase: str
+    cols: int = 120
+    rows: int = 32
 
 
 class PluginInstallReq(BaseModel):
@@ -347,12 +356,35 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
 
     # ── Claude Sessions ───────────────────────────────────────────────────
 
+    def _request_hook_base(request: Request) -> str | None:
+        if sessions.server_base_url:
+            return sessions.server_base_url
+        host = request.url.hostname or ""
+        if host in ("127.0.0.1", "localhost") and request.url.port:
+            return f"{request.url.scheme}://{host}:{request.url.port}"
+        return None
+
     @app.get("/api/sessions")
     def list_sessions():
         return sessions.list_sessions()
 
+    @app.post("/api/sessions/{session_id}/hook")
+    async def receive_session_hook(session_id: str, request: Request):
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                payload = {}
+        except Exception:
+            payload = {}
+        res = sessions.handle_claude_hook(session_id, payload)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+        return res
+
     @app.post("/api/specs/{slug}/session")
-    def start_spec_session(slug: str, req: StartSpecSessionReq | None = None):
+    def start_spec_session(
+        slug: str, request: Request, req: StartSpecSessionReq | None = None
+    ):
         body = req or StartSpecSessionReq()
         try:
             spec = service.show_spec(slug, include_content=False)
@@ -360,7 +392,16 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc))
 
         saved_csid = spec.get("claude_session_id")
-        should_resume = bool(body.resume and saved_csid)
+        resumable_csid = (
+            sessions.resolve_resumable_claude_session_id(
+                spec_id=spec["id"],
+                saved_csid=saved_csid,
+                cwd=spec["project_root_path"],
+            )
+            if body.resume
+            else None
+        )
+        should_resume = bool(resumable_csid)
 
         initial_prompt = None
         if body.phase and not should_resume:
@@ -369,30 +410,33 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 + "\r"
             )
 
+        is_draft = spec.get("status") == "draft"
         try:
             sess = sessions.start_session(
                 project_id=spec["project_id"],
                 project_name=spec["project"],
                 cwd=spec["project_root_path"],
-                mode="implement",
+                mode="create" if is_draft else "implement",
                 spec_id=spec["id"],
                 spec_slug=spec["slug"],
                 command=body.command,
-                claude_session_id=saved_csid if should_resume else None,
+                claude_session_id=resumable_csid,
                 resume=should_resume,
                 initial_input=initial_prompt,
                 cols=body.cols,
                 rows=body.rows,
                 reuse_existing=body.reuse_existing,
+                hook_base_url=_request_hook_base(request),
+                append_system_prompt=DRAFT_SYSTEM_GUARD if is_draft else None,
             )
-            if sess.claude_session_id and sess.claude_session_id != saved_csid:
+            if sess.resumed and sess.claude_session_id and sess.claude_session_id != saved_csid:
                 service.specs.set_claude_session_id(slug, sess.claude_session_id)
             return sess.to_summary()
         except FileNotFoundError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/specs/{slug}/dispatch-phase")
-    def dispatch_phase(slug: str, req: DispatchPhaseReq):
+    def dispatch_phase(slug: str, req: DispatchPhaseReq, request: Request):
         try:
             spec = service.show_spec(slug, include_content=False)
         except KeyError as exc:
@@ -411,6 +455,11 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         sess = sessions.get_session_for_spec(slug)
         if not sess or sess.compute_live_status() == "exited":
             saved_csid = spec.get("claude_session_id")
+            resumable_csid = sessions.resolve_resumable_claude_session_id(
+                spec_id=spec["id"],
+                saved_csid=saved_csid,
+                cwd=spec["project_root_path"],
+            )
             sess = sessions.start_session(
                 project_id=spec["project_id"],
                 project_name=spec["project"],
@@ -418,12 +467,15 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 mode="implement",
                 spec_id=spec["id"],
                 spec_slug=spec["slug"],
-                claude_session_id=saved_csid,
-                resume=bool(saved_csid),
+                claude_session_id=resumable_csid,
+                resume=bool(resumable_csid),
                 initial_input=one_line,
+                cols=req.cols,
+                rows=req.rows,
                 reuse_existing=False,
+                hook_base_url=_request_hook_base(request),
             )
-            if sess.claude_session_id and sess.claude_session_id != saved_csid:
+            if sess.resumed and sess.claude_session_id and sess.claude_session_id != saved_csid:
                 service.specs.set_claude_session_id(slug, sess.claude_session_id)
         else:
             sessions.submit_line(sess.session_id, one_line)
@@ -435,7 +487,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         }
 
     @app.post("/api/sessions/create-spec")
-    def start_create_spec_session(req: CreateSessionReq):
+    def start_create_spec_session(req: CreateSessionReq, request: Request):
         import uuid as _uuid
 
         proj = service.projects.get(req.project)
@@ -466,7 +518,8 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         )
         kickstart = (
             f"请帮我起草并完善 Spec「{draft_spec['code']}」（文件路径：{draft_spec['file_path']}），"
-            f"初步想法：{req.idea or '待讨论'}{ref_hint}。\r"
+            f"初步想法：{req.idea or '待讨论'}{ref_hint}。"
+            f"注意：当前为草稿阶段，不要实现正式业务代码，仅限需求澄清、完善文档与必要的临时原型验证。\r"
         )
         try:
             sess = sessions.start_session(
@@ -481,6 +534,8 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 cols=req.cols,
                 rows=req.rows,
                 reuse_existing=False,
+                hook_base_url=_request_hook_base(request),
+                append_system_prompt=DRAFT_SYSTEM_GUARD,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -519,15 +574,13 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         async def _sender() -> None:
             try:
                 while True:
-                    chunk = await queue.get()
-                    if chunk is None:
+                    event = await queue.get()
+                    if event is None:
                         await websocket.send_text(
                             json.dumps({"type": "exit", "status": "exited"})
                         )
                         break
-                    await websocket.send_text(
-                        json.dumps({"type": "output", "data": chunk})
-                    )
+                    await websocket.send_text(json.dumps(event))
             except Exception:
                 pass
 

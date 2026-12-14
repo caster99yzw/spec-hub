@@ -434,3 +434,47 @@ def update_status_in_file(path: str | Path, status: str, date_str: str) -> None:
         newline.join(lines) + (newline if trailing_newline else ""),
         encoding="utf-8",
     )
+
+
+def update_project_in_file(
+    path: str | Path,
+    project_name: str,
+    project_root: str = "",
+) -> None:
+    p = Path(path)
+    raw = p.read_text(encoding="utf-8")
+    newline = "\r\n" if "\r\n" in raw else "\n"
+    trailing_newline = raw.endswith("\n")
+    lines = raw.splitlines()
+    root_part = f" (`{project_root}`)" if project_root else ""
+    project_line = f"> 项目：{project_name}{root_part}"
+
+    project_re = re.compile(r"^>\s*项目\s*[:：]")
+    updated = False
+    for idx in range(min(len(lines), 30)):
+        if project_re.match(lines[idx]):
+            lines[idx] = project_line
+            updated = True
+            break
+
+    if not updated:
+        insert_at = None
+        for idx in range(min(len(lines), 30)):
+            if STATUS_QUOTE_RE.match(lines[idx]):
+                insert_at = idx + 1
+                break
+        if insert_at is None:
+            for idx, line in enumerate(lines[:20]):
+                if H1_RE.match(line):
+                    insert_at = idx + 1
+                    lines.insert(insert_at, "")
+                    insert_at += 1
+                    break
+        if insert_at is None:
+            insert_at = 0
+        lines.insert(insert_at, project_line)
+
+    p.write_text(
+        newline.join(lines) + (newline if trailing_newline else ""),
+        encoding="utf-8",
+    )
