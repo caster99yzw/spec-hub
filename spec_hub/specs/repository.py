@@ -143,11 +143,13 @@ class SpecRepository:
                 spec_id = cur.lastrowid
 
             conn.execute("DELETE FROM specs_fts WHERE spec_id = ?", (spec_id,))
-            conn.execute(
-                "INSERT INTO specs_fts(spec_id, slug, title, project_name, content) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (spec_id, f"{eff_code} {slug}", title, project_name, content),
-            )
+            effective_ext = merged_ext if existing else (ext_data or {})
+            if not effective_ext.get("exclude_from_search"):
+                conn.execute(
+                    "INSERT INTO specs_fts(spec_id, slug, title, project_name, content) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (spec_id, f"{eff_code} {slug}", title, project_name, content),
+                )
             row = self._fetch_one(conn, "s.id = ?", (spec_id,))
         return self._to_dict(row)
 

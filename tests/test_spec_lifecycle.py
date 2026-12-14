@@ -125,3 +125,34 @@ def test_archive_recovers_file_already_moved_to_project_archive(tmp_path: Path, 
     assert dest.exists()
     assert "外部已完成方案" in dest.read_text(encoding="utf-8")
     assert not moved.exists()
+
+
+def test_archive_from_draft_marks_header_and_excludes_from_search(tmp_path: Path, capsys) -> None:
+    hub_data = tmp_path / "hub-data"
+    proj_dir = tmp_path / "draft-proj"
+    proj_dir.mkdir()
+
+    assert _run_json(hub_data, "project", "add", "draftp", str(proj_dir), capsys=capsys)[0] == 0
+    code, created = _run_json(
+        hub_data, "new", "abandoned-idea", "--project", "draftp", "--title", "废弃的探索草稿唯一词", capsys=capsys
+    )
+    assert code == 0 and created["status"] == "draft"
+
+    code, archived = _run_json(hub_data, "archive", "abandoned-idea", capsys=capsys)
+    assert code == 0
+    assert archived["status"] == "archived"
+    assert archived["ext_data"].get("archived_from") == "draft"
+    assert archived["ext_data"].get("exclude_from_search") is True
+
+    dest = Path(archived["file_path"])
+    text = dest.read_text(encoding="utf-8")
+    assert "草稿直接归档" in text
+    assert "不参与搜索检索" in text
+    # Checkboxes from draft are not falsely marked completed
+    assert "  - [ ] <具体动作与预期产物>" in text
+
+    # Completely excluded from full-text search (both title and slug)
+    _, hits_title = _run_json(hub_data, "search", "废弃的探索草稿唯一词", capsys=capsys)
+    assert hits_title == []
+    _, hits_slug = _run_json(hub_data, "search", "abandoned-idea", capsys=capsys)
+    assert hits_slug == []

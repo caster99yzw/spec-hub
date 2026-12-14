@@ -439,6 +439,7 @@ class SpecService:
         if src_path.exists() and src_path.resolve() != dest_path.resolve():
             shutil.move(str(src_path), str(dest_path))
 
+        from_draft = old_status == "draft"
         if dest_path.exists():
             normalize_archived_spec_header(
                 dest_path,
@@ -446,6 +447,7 @@ class SpecService:
                 project_name=project["name"],
                 project_root=project["root_path"],
                 date_str=date_str,
+                from_draft=from_draft,
             )
             parsed = parse_spec_file(dest_path)
             content = dest_path.read_text(encoding="utf-8")
@@ -454,6 +456,11 @@ class SpecService:
             parsed = None
             content = ""
             mtime_ns = rec["file_mtime_ns"]
+
+        ext_data = dict(rec.get("ext_data") or {})
+        if from_draft:
+            ext_data["archived_from"] = "draft"
+            ext_data["exclude_from_search"] = True
 
         updated = self.specs.save(
             slug=rec["slug"],
@@ -466,6 +473,7 @@ class SpecService:
             phases=parsed.phases_as_dicts() if parsed else rec["phases"],
             content=content,
             file_mtime_ns=mtime_ns,
+            ext_data=ext_data,
             archived_at=utc_now_iso(),
             doc_date=date_str,
         )

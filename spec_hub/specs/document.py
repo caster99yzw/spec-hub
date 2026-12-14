@@ -317,6 +317,7 @@ def normalize_archived_spec_header(
     project_name: str,
     project_root: str,
     date_str: str,
+    from_draft: bool = False,
 ) -> None:
     """Normalize an archived Spec's top metadata blockquote so it is self-contained and consistent.
 
@@ -324,7 +325,9 @@ def normalize_archived_spec_header(
       > 编号：SPEC-NNN
       > 状态：已归档（archived） · 归档于 YYYY-MM-DD
       > 项目：<project_name> (`<project_root>`)
-    while preserving any extra metadata lines (e.g. external ticket IDs).
+    When `from_draft=True`, marks status as `已归档（archived · 草稿直接归档）`,
+    appends `> 归档来源：草稿直接归档（未定稿，不参与搜索检索）`, and leaves `- [ ]`
+    checkboxes untouched. Preserves any extra metadata lines (e.g. external ticket IDs).
     """
     p = Path(path)
     raw = p.read_text(encoding="utf-8")
@@ -350,6 +353,7 @@ def normalize_archived_spec_header(
             STATUS_QUOTE_RE.match(ln)
             or re.match(r"^>\s*编号\s*[:：]", ln)
             or re.match(r"^>\s*项目\s*[:：]", ln)
+            or re.match(r"^>\s*归档来源\s*[:：]", ln)
         )
         if not is_managed:
             extra_meta.append(ln)
@@ -357,31 +361,42 @@ def normalize_archived_spec_header(
     meta_end = i
 
     root_part = f" (`{project_root}`)" if project_root else ""
+    status_line = (
+        f"> 状态：已归档（archived · 草稿直接归档） · 归档于 {date_str}"
+        if from_draft
+        else f"> 状态：已归档（archived） · 归档于 {date_str}"
+    )
     new_meta = [
         f"> 编号：{code}",
-        f"> 状态：已归档（archived） · 归档于 {date_str}",
+        status_line,
         f"> 项目：{project_name}{root_part}",
-        *extra_meta,
     ]
+    if from_draft:
+        new_meta.append("> 归档来源：草稿直接归档（未定稿，不参与搜索检索）")
+    new_meta.extend(extra_meta)
 
     before = lines[: h1_idx + 1]
     after = lines[meta_end:]
     while after and after[0].strip() == "":
         after.pop(0)
 
-    # Mark all remaining `- [ ]` checkboxes outside code fences as `- [x]` for archived specs
-    in_fence = False
-    cleaned_after: list[str] = []
-    for ln in after:
-        if CODE_FENCE_RE.match(ln):
-            in_fence = not in_fence
+    # Mark remaining `- [ ]` checkboxes as `- [x]` for normal archived specs;
+    # keep checkboxes untouched when archived directly from draft.
+    if from_draft:
+        cleaned_after = list(after)
+    else:
+        in_fence = False
+        cleaned_after = []
+        for ln in after:
+            if CODE_FENCE_RE.match(ln):
+                in_fence = not in_fence
+                cleaned_after.append(ln)
+                continue
+            if not in_fence:
+                m_todo = TODO_LINE_RE.match(ln)
+                if m_todo and m_todo.group(2) == " ":
+                    ln = f"{m_todo.group(1)}x{m_todo.group(3)}{m_todo.group(4)}"
             cleaned_after.append(ln)
-            continue
-        if not in_fence:
-            m_todo = TODO_LINE_RE.match(ln)
-            if m_todo and m_todo.group(2) == " ":
-                ln = f"{m_todo.group(1)}x{m_todo.group(3)}{m_todo.group(4)}"
-        cleaned_after.append(ln)
 
     out_lines = [*before, "", *new_meta, "", *cleaned_after]
     p.write_text(
