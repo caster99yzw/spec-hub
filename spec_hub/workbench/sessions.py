@@ -233,7 +233,7 @@ class SessionManager:
             existing = self.get_session_for_spec(spec_slug)
             if existing and existing.compute_live_status() != "exited":
                 if initial_input:
-                    self.write_input(existing.session_id, initial_input)
+                    self.submit_line(existing.session_id, initial_input)
                 return existing
 
         from winpty import PtyProcess
@@ -322,7 +322,7 @@ class SessionManager:
                 time.sleep(0.35)
                 if session.compute_live_status() != "exited":
                     try:
-                        self.write_input(session_id, initial_input)
+                        self.submit_line(session_id, initial_input)
                     except Exception:
                         pass
 
@@ -376,6 +376,21 @@ class SessionManager:
             session.last_output_ts = time.monotonic()
             if session.status != "exited":
                 session.status = "running"
+
+    def submit_line(self, session_id: str, text: str, *, enter_delay: float = 0.15) -> None:
+        """Write text to PTY then send CR separately so TUI apps (e.g. Claude Ink) submit it."""
+        body = text.rstrip("\r\n")
+        if body:
+            self.write_input(session_id, body)
+        if text.endswith(("\r", "\n")):
+            def _press_enter() -> None:
+                time.sleep(enter_delay)
+                try:
+                    self.write_input(session_id, "\r")
+                except Exception:
+                    pass
+
+            threading.Thread(target=_press_enter, daemon=True).start()
 
     def resize(self, session_id: str, cols: int, rows: int) -> None:
         session = self.get_session(session_id)

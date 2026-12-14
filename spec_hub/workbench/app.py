@@ -383,7 +383,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             if sess.claude_session_id and sess.claude_session_id != saved_csid:
                 service.specs.set_claude_session_id(slug, sess.claude_session_id)
         else:
-            sessions.write_input(sess.session_id, one_line)
+            sessions.submit_line(sess.session_id, one_line)
         return {
             "session": sess.to_summary(),
             "phase": req.phase.upper(),

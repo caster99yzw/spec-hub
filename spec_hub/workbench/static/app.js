@@ -683,9 +683,13 @@ function renderPhasesBar(sp) {
   // When in_progress, provide a clean button on the right to dispatch the marked current phase
   if (sp.status === "in_progress" && !allDone) {
     const goBtn = document.createElement("button");
+    goBtn.type = "button";
     goBtn.className = "btn btn-ghost btn-sm";
     goBtn.textContent = `执行 ${currentPhase.id}`;
-    goBtn.addEventListener("click", () => dispatchPhaseToClaude(currentPhase.id));
+    goBtn.addEventListener("click", () => {
+      goBtn.blur();
+      dispatchPhaseToClaude(currentPhase.id);
+    });
     stepperEl.appendChild(goBtn);
   }
 }
@@ -969,6 +973,7 @@ function attachTerminal(sessionId) {
   ensureXterm();
   if (state.activeSessionId === sessionId && state.ws && state.ws.readyState === WebSocket.OPEN) {
     fitTerminal();
+    state.term.focus();
     return;
   }
   detachTerminal();
