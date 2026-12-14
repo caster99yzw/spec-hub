@@ -14,7 +14,8 @@ const state = {
   selectedSlug: null,
   selectedSpec: null,
   selectedPhaseId: null,
-  viewMode: "doc",
+  showAgent: false,
+  showDoc: true,
   docMode: "rendered",
   collapsedGroups: { archived: true },
   term: null,
@@ -82,14 +83,70 @@ function reportHookResults(hookResults) {
   }
 }
 
-function setViewMode(mode) {
-  state.viewMode = mode;
-  for (const b of document.querySelectorAll(".seg-btn")) {
-    b.classList.toggle("active", b.dataset.view === mode);
+function applyPaneVisibility({ showAgent, showDoc }) {
+  // Always keep at least one pane visible
+  if (!showAgent && !showDoc) {
+    showDoc = true;
   }
+  state.showAgent = !!showAgent;
+  state.showDoc = !!showDoc;
+
+  const mode =
+    state.showAgent && state.showDoc
+      ? "split"
+      : state.showAgent
+        ? "terminal"
+        : "doc";
   document.getElementById("workspace-body").className = `workspace-body view-${mode}`;
-  if (mode !== "doc") {
+
+  const agentBtn = document.getElementById("btn-toggle-agent");
+  const docBtn = document.getElementById("btn-toggle-doc");
+  if (agentBtn) {
+    agentBtn.classList.toggle("active", state.showAgent);
+    agentBtn.setAttribute("aria-pressed", String(state.showAgent));
+  }
+  if (docBtn) {
+    docBtn.classList.toggle("active", state.showDoc);
+    docBtn.setAttribute("aria-pressed", String(state.showDoc));
+  }
+  if (state.showAgent) {
     setTimeout(fitTerminal, 30);
+  }
+}
+
+async function toggleAgentPane() {
+  if (!state.selectedSpec) return;
+  const sp = state.selectedSpec;
+  if (sp.status === "archived" || sp.status === "done") return;
+
+  if (state.showAgent) {
+    // Closing Agent falls back to Doc-only
+    applyPaneVisibility({ showAgent: false, showDoc: true });
+    return;
+  }
+
+  // Opening Agent: keep current Doc visibility (split if Doc is open, terminal-only otherwise)
+  applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
+  const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
+  if (!hasLiveSession) {
+    await startClaudeSession({ markInProgress: false, preserveLayout: true });
+  } else {
+    attachTerminal(sp.session.session_id);
+  }
+}
+
+function toggleDocPane() {
+  if (!state.selectedSpec) return;
+  const sp = state.selectedSpec;
+  const isArchived = sp.status === "archived" || sp.status === "done";
+  if (isArchived) return;
+
+  if (state.showDoc) {
+    // Closing Doc requires Agent to stay visible
+    if (!state.showAgent) return;
+    applyPaneVisibility({ showAgent: true, showDoc: false });
+  } else {
+    applyPaneVisibility({ showAgent: state.showAgent, showDoc: true });
   }
 }
 
@@ -574,7 +631,7 @@ async function selectSpec(slug) {
       if (state.selectedSlug === sp.slug) {
         state.selectedSpec.session = sess;
         updateSessionToolbar(sess);
-        setViewMode("split");
+        applyPaneVisibility({ showAgent: true, showDoc: true });
         attachTerminal(sess.session_id);
         await loadSpecs();
       }
@@ -584,7 +641,7 @@ async function selectSpec(slug) {
     return;
   }
 
-  // In-progress stage: auto-resume the remembered Claude session
+  // In-progress stage: auto-resume the remembered Claude session in Agent-focused primary view
   if (sp.status === "in_progress" && sp.claude_session_id) {
     try {
       const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
@@ -594,7 +651,7 @@ async function selectSpec(slug) {
       if (state.selectedSlug === sp.slug) {
         state.selectedSpec.session = sess;
         updateSessionToolbar(sess);
-        setViewMode("split");
+        applyPaneVisibility({ showAgent: true, showDoc: false });
         attachTerminal(sess.session_id);
         showBanner(`已自动恢复 ${sp.code} 的 Claude 会话`, "info");
         await loadSpecs();
@@ -684,15 +741,20 @@ function renderWorkspace() {
   renderMarkdown(sp.content || "");
   renderPhasesBar(sp);
 
+  const isArchived = sp.status === "archived" || sp.status === "done";
+  const agentToggleBtn = document.getElementById("btn-toggle-agent");
+  if (agentToggleBtn) agentToggleBtn.classList.toggle("hidden", isArchived);
+
   const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
   if (hasLiveSession) {
     updateSessionToolbar(sp.session);
-    setViewMode("split");
+    // in_progress defaults to Agent-only primary viewport; draft/saved with live discussion show split
+    applyPaneVisibility({ showAgent: true, showDoc: sp.status !== "in_progress" });
     attachTerminal(sp.session.session_id);
   } else {
     updateSessionToolbar(null);
     detachTerminal();
-    setViewMode("doc");
+    applyPaneVisibility({ showAgent: false, showDoc: true });
   }
 }
 
@@ -761,7 +823,7 @@ function renderPhasesBar(sp) {
 
 // ── Claude Execution & Resume ────────────────────────────────────────────
 
-async function startClaudeSession({ markInProgress }) {
+async function startClaudeSession({ markInProgress, preserveLayout = false }) {
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
   try {
@@ -789,7 +851,13 @@ async function startClaudeSession({ markInProgress }) {
     });
     sp.session = sess;
     if (sess.claude_session_id) sp.claude_session_id = sess.claude_session_id;
-    renderWorkspace();
+    if (preserveLayout) {
+      updateSessionToolbar(sess);
+      applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
+      attachTerminal(sess.session_id);
+    } else {
+      renderWorkspace();
+    }
     if (sess.resumed) {
       showBanner(`已恢复 ${sp.code} 上次的 Claude 会话`, "info");
     } else if (markInProgress) {
@@ -861,7 +929,7 @@ async function dispatchPhaseToClaude(phaseId) {
     }
     if (res.status) state.selectedSpec.status = res.status;
     updateSessionToolbar(res.session);
-    setViewMode("split");
+    applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
     attachTerminal(res.session.session_id);
     showBanner(`已派发 ${phaseId} 给 Claude 执行`, "info");
     await loadSpecs();
@@ -1079,24 +1147,20 @@ function attachTerminal(sessionId) {
 function updateSessionToolbar(session) {
   const dot = document.getElementById("term-status-dot");
   const text = document.getElementById("term-status-text");
-  const startImpl = document.getElementById("btn-start-implement");
-  const startDisc = document.getElementById("btn-start-discuss");
+  const startBtn = document.getElementById("btn-start-session");
   const stopBtn = document.getElementById("btn-stop-session");
-  const docDisc = document.getElementById("btn-doc-start-discuss");
 
   const status = state.selectedSpec ? state.selectedSpec.status : "";
   const isArchived = status === "archived" || status === "done";
   const active = !!(session && session.status !== "exited");
   const canResume = !!(status === "in_progress" && state.selectedSpec && state.selectedSpec.claude_session_id);
-  startImpl.textContent = canResume ? "继续执行" : "开始执行";
+  startBtn.textContent = canResume ? "恢复会话" : "启动 Claude";
 
   if (isArchived) {
     dot.className = "status-dot dot-none";
     text.textContent = "已归档";
-    startImpl.classList.add("hidden");
-    startDisc.classList.add("hidden");
+    startBtn.classList.add("hidden");
     stopBtn.classList.add("hidden");
-    docDisc.classList.add("hidden");
     return;
   }
 
@@ -1105,19 +1169,14 @@ function updateSessionToolbar(session) {
     const modeText = status === "draft" ? "起草中" : session.resumed ? "已恢复" : "运行中";
     text.textContent = `Claude ${modeText}`;
     text.title = session.cwd || "";
-    startImpl.classList.add("hidden");
-    startDisc.classList.add("hidden");
+    startBtn.classList.add("hidden");
     stopBtn.classList.remove("hidden");
-    docDisc.classList.add("hidden");
   } else {
     dot.className = "status-dot dot-none";
     text.textContent = "Claude 未启动";
     text.title = "";
-    // In 'saved' stage, show 讨论 in doc pane (开始执行 is in topbar); in 'in_progress' show 继续执行
-    startImpl.classList.toggle("hidden", status === "draft");
-    startDisc.classList.remove("hidden");
+    startBtn.classList.remove("hidden");
     stopBtn.classList.add("hidden");
-    docDisc.classList.toggle("hidden", status !== "saved");
   }
 }
 
@@ -1457,15 +1516,11 @@ function wireEvents() {
   document.getElementById("btn-open-dir").addEventListener("click", openCurrentProjectDir);
   document.getElementById("btn-stage-action").addEventListener("click", handleStageAction);
   document.getElementById("btn-quick-archive").addEventListener("click", archiveSelectedSpec);
+  document.getElementById("btn-toggle-agent").addEventListener("click", toggleAgentPane);
+  document.getElementById("btn-toggle-doc").addEventListener("click", toggleDocPane);
 
-  document.getElementById("btn-start-implement").addEventListener("click", () =>
-    startClaudeSession({ markInProgress: true })
-  );
-  document.getElementById("btn-start-discuss").addEventListener("click", () =>
-    startClaudeSession({ markInProgress: false })
-  );
-  document.getElementById("btn-doc-start-discuss").addEventListener("click", () =>
-    startClaudeSession({ markInProgress: false })
+  document.getElementById("btn-start-session").addEventListener("click", () =>
+    startClaudeSession({ markInProgress: false, preserveLayout: true })
   );
 
   document.getElementById("btn-stop-session").addEventListener("click", async () => {
@@ -1476,7 +1531,7 @@ function wireEvents() {
       updateSessionToolbar(null);
       if (state.selectedSpec) {
         state.selectedSpec.session = null;
-        setViewMode("doc");
+        applyPaneVisibility({ showAgent: false, showDoc: true });
       }
       await loadSpecs();
     } catch (err) {
@@ -1497,10 +1552,6 @@ function wireEvents() {
     state.docMode = "raw";
     applyDocMode();
   });
-
-  for (const btn of document.querySelectorAll(".seg-btn")) {
-    btn.addEventListener("click", () => setViewMode(btn.dataset.view));
-  }
 }
 
 async function boot() {

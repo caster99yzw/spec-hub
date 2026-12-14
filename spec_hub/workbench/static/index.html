@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Spec Hub</title>
   <link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
-  <link rel="stylesheet" href="/static/style.css?v=9" />
+  <link rel="stylesheet" href="/static/style.css?v=10" />
 </head>
 <body>
   <div id="app" class="shell">
@@ -130,10 +130,14 @@
           <div class="topbar-right">
             <button id="btn-stage-action" class="btn btn-primary hidden"></button>
             <button id="btn-quick-archive" class="btn btn-ghost hidden" title="直接归档此 Spec">归档</button>
-            <div class="segmented" role="tablist">
-              <button class="seg-btn" data-view="doc">文档</button>
-              <button class="seg-btn" data-view="split">分屏</button>
-              <button class="seg-btn" data-view="terminal">终端</button>
+            <span class="topbar-divider" aria-hidden="true"></span>
+            <div class="layout-toggles" role="group" aria-label="视口布局开关">
+              <button id="btn-toggle-agent" type="button" class="layout-toggle-btn" title="显示 / 隐藏 Agent 终端（左侧）" aria-pressed="false">
+                <svg viewBox="0 0 16 16" fill="none"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/><path d="M4.5 6.25L6.75 8L4.5 9.75M8.25 10H11.25" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <button id="btn-toggle-doc" type="button" class="layout-toggle-btn active" title="显示 / 隐藏 Spec 文档（右侧）" aria-pressed="true">
+                <svg viewBox="0 0 16 16" fill="none"><rect x="2.5" y="1.75" width="11" height="12.5" rx="1.8" stroke="currentColor" stroke-width="1.3"/><path d="M5.25 5.5h5.5M5.25 8.25h5.5M5.25 11h3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+              </button>
             </div>
           </div>
         </header>
@@ -146,7 +150,7 @@
         <!-- Hook / Action Toast Banner -->
         <div id="feedback-banner" class="feedback-banner hidden"></div>
 
-        <!-- Adaptive Body: Doc-Only / Split / Terminal-Only -->
+        <!-- Adaptive Body: Agent (left) + Doc (right), toggled independently -->
         <section id="workspace-body" class="workspace-body view-doc">
           <div id="terminal-pane" class="pane terminal-pane">
             <div class="pane-header">
@@ -155,8 +159,7 @@
                 <span id="term-status-text" class="session-label">Claude 未启动</span>
               </div>
               <div class="pane-tools">
-                <button id="btn-start-implement" class="btn btn-primary btn-sm" title="启动或恢复 Claude 执行此 Spec">开始执行</button>
-                <button id="btn-start-discuss" class="btn btn-ghost btn-sm" title="启动 Claude 讨论或修改文档">讨论</button>
+                <button id="btn-start-session" class="btn btn-primary btn-sm hidden">启动 Claude</button>
                 <button id="btn-stop-session" class="btn btn-danger btn-sm hidden">结束会话</button>
               </div>
             </div>
@@ -174,7 +177,6 @@
                 </div>
               </div>
               <div class="pane-tools">
-                <button id="btn-doc-start-discuss" class="btn btn-ghost btn-sm">讨论</button>
                 <button id="btn-refresh-doc" class="icon-btn" title="刷新文档">
                   <svg viewBox="0 0 16 16" fill="none"><path d="M13.25 8a5.25 5.25 0 1 1-1.3-3.45M13.25 2.75v2.75H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </button>
@@ -290,6 +292,6 @@
   <script src="/static/vendor/marked/marked.min.js"></script>
   <script src="/static/vendor/xterm/xterm.js"></script>
   <script src="/static/vendor/xterm/addon-fit.js"></script>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>
