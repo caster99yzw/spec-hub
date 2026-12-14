@@ -452,6 +452,7 @@ function renderSpecGroups() {
       for (const sp of items) {
         const card = document.createElement("div");
         card.className = "spec-card" + (sp.slug === state.selectedSlug ? " active" : "");
+        card.dataset.slug = sp.slug;
         card.title = `${sp.code} ${sp.title}`;
         card.addEventListener("click", () => selectSpec(sp.slug));
 
@@ -856,6 +857,64 @@ function ensureXterm() {
     }
   });
 
+  function copyTextToClipboard(text) {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(() => fallbackCopyText(text));
+    } else {
+      fallbackCopyText(text);
+    }
+  }
+
+  function fallbackCopyText(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+    } catch {}
+    document.body.removeChild(ta);
+    term.focus();
+  }
+
+  // Align copy/paste shortcuts with Windows Terminal:
+  // - Ctrl+C copies when text is selected, otherwise sends SIGINT (\x03)
+  // - Ctrl+V / Ctrl+Shift+V lets the browser fire native `paste` onto xterm's textarea (no permission prompt)
+  // - Right-click pastes when nothing is selected, or copies active selection
+  term.attachCustomKeyEventHandler((e) => {
+    if (e.type !== "keydown") return true;
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+
+    if (mod && key === "c" && term.hasSelection()) {
+      e.preventDefault();
+      copyTextToClipboard(term.getSelection());
+      term.clearSelection();
+      return false;
+    }
+
+    if (mod && key === "v") {
+      return false;
+    }
+
+    return true;
+  });
+
+  container.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    if (term.hasSelection()) {
+      copyTextToClipboard(term.getSelection());
+      term.clearSelection();
+    } else if (navigator.clipboard && navigator.clipboard.readText) {
+      navigator.clipboard.readText().then((text) => {
+        if (text) term.paste(text);
+      }).catch(() => {});
+    }
+  });
+
   window.addEventListener("resize", fitTerminal);
   state.term = term;
   state.fitAddon = fitAddon;
@@ -1109,8 +1168,65 @@ function wireSidebarResizer() {
 
 // ── Event Wiring ─────────────────────────────────────────────────────────
 
+function wirePaneResizer() {
+  const resizer = document.getElementById("pane-resizer");
+  const bodyEl = document.getElementById("workspace-body");
+  if (!resizer || !bodyEl) return;
+
+  const STORAGE_KEY = "spechub.splitRatio";
+  const applyRatio = (pct) => {
+    const clamped = Math.max(20, Math.min(80, pct));
+    bodyEl.style.setProperty("--split-ratio", `${clamped.toFixed(2)}%`);
+    return clamped;
+  };
+
+  let lastRatio = 50;
+  try {
+    const saved = parseFloat(localStorage.getItem(STORAGE_KEY) || "");
+    if (Number.isFinite(saved)) lastRatio = applyRatio(saved);
+  } catch {}
+
+  let dragging = false;
+
+  resizer.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    dragging = true;
+    resizer.classList.add("dragging");
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const rect = bodyEl.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    lastRatio = applyRatio(((e.clientX - rect.left) / rect.width) * 100);
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove("dragging");
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    try {
+      localStorage.setItem(STORAGE_KEY, String(lastRatio));
+    } catch {}
+    fitTerminal();
+  });
+
+  resizer.addEventListener("dblclick", () => {
+    lastRatio = applyRatio(50);
+    try {
+      localStorage.setItem(STORAGE_KEY, "50");
+    } catch {}
+    fitTerminal();
+  });
+}
+
 function wireEvents() {
   wireSidebarResizer();
+  wirePaneResizer();
 
   document.getElementById("project-picker-trigger").addEventListener("click", (e) => {
     e.stopPropagation();
@@ -1195,6 +1311,41 @@ function wireEvents() {
       closeProjectsModal();
       closePalette();
       closeCreateModal();
+    } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // Allow Up/Down arrow navigation across visible sidebar spec cards unless
+      // focus is inside an input/textarea/select, xterm terminal, or an open modal/picker.
+      const active = document.activeElement;
+      const inInput =
+        active &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable ||
+          (active.closest && active.closest(".xterm")));
+      const modalOpen = !!document.querySelector(".modal:not(.hidden)");
+      const pickerOpen = !document.getElementById("project-picker-menu").classList.contains("hidden");
+      if (inInput || modalOpen || pickerOpen) return;
+
+      const cards = Array.from(document.querySelectorAll("#spec-groups .spec-card"));
+      if (cards.length === 0) return;
+      e.preventDefault();
+      const idx = cards.findIndex((c) => c.dataset.slug === state.selectedSlug);
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      const nextIdx =
+        idx < 0
+          ? delta > 0
+            ? 0
+            : cards.length - 1
+          : Math.max(0, Math.min(cards.length - 1, idx + delta));
+      if (nextIdx === idx) return;
+      const targetSlug = cards[nextIdx].dataset.slug;
+      if (!targetSlug) return;
+      selectSpec(targetSlug).then(() => {
+        const el = document.querySelector(
+          `#spec-groups .spec-card[data-slug="${CSS.escape(targetSlug)}"]`
+        );
+        if (el) el.scrollIntoView({ block: "nearest" });
+      });
     }
   });
 

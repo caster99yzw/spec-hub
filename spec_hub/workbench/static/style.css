@@ -480,11 +480,13 @@ html, body {
 
 .workspace-body { flex: 1; display: flex; min-height: 0; overflow: hidden; }
 .pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.pane-resizer { display: none; flex-shrink: 0; }
 .workspace-body.view-terminal .terminal-pane { flex: 1; }
 .workspace-body.view-terminal .doc-pane { display: none; }
 .workspace-body.view-doc .terminal-pane { display: none; }
 .workspace-body.view-doc .doc-pane { flex: 1; }
-.workspace-body.view-split .terminal-pane { flex: 1; border-right: 1px solid var(--border-subtle); }
+.workspace-body.view-split .terminal-pane { flex: 0 0 var(--split-ratio, 50%); border-right: 1px solid var(--border-subtle); }
+.workspace-body.view-split .pane-resizer { display: block; }
 .workspace-body.view-split .doc-pane { flex: 1; }
 
 .pane-header {
@@ -504,7 +506,7 @@ html, body {
 
 /* ── Markdown Typography ──────────────────────────────────────────────── */
 
-.markdown-body { flex: 1; overflow-y: auto; padding: 24px 32px 48px; line-height: 1.75; color: #e2e6f3; font-size: 15px; }
+.markdown-body { flex: 1; overflow-y: auto; padding: 24px 32px 48px; line-height: 1.75; color: #e2e6f3; font-size: 15px; user-select: text; -webkit-user-select: text; }
 .markdown-body h1 { font-size: 23px; font-weight: 650; margin: 0 0 14px; padding-bottom: 10px; border-bottom: 1px solid var(--border-subtle); letter-spacing: -0.015em; }
 .markdown-body h2 { font-size: 17.5px; font-weight: 600; margin: 28px 0 12px; color: #f5f7fd; }
 .markdown-body h3 { font-size: 15.5px; font-weight: 600; margin: 20px 0 8px; color: var(--accent-bright); }
@@ -520,7 +522,7 @@ html, body {
 .markdown-body th { background: var(--bg-2); color: var(--text-1); font-weight: 600; }
 .markdown-body a { color: var(--accent-bright); }
 
-.doc-raw { flex: 1; margin: 0; padding: 20px 24px; overflow: auto; font-family: var(--mono); font-size: 13px; line-height: 1.7; color: var(--text-2); white-space: pre-wrap; word-break: break-word; }
+.doc-raw { flex: 1; margin: 0; padding: 20px 24px; overflow: auto; font-family: var(--mono); font-size: 13px; line-height: 1.7; color: var(--text-2); white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
 
 /* ── Modals & Project Manager ─────────────────────────────────────────── */
 

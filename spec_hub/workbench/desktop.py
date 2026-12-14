@@ -79,6 +79,7 @@ def launch_desktop(paths: HubPaths | None = None, *, port: int = 8770) -> int:
         height=900,
         min_size=(1020, 660),
         background_color="#0a0b0f",
+        text_select=True,
     )
     window.events.closed += _on_closed
     webview.start(gui="edgechromium" if sys.platform == "win32" else None)
