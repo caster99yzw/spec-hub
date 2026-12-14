@@ -381,8 +381,12 @@ class SessionManager:
         session = self.get_session(session_id)
         if not session or session.compute_live_status() == "exited":
             return
-        session.cols = max(20, min(cols, 400))
-        session.rows = max(5, min(rows, 150))
+        new_cols = max(20, min(cols, 400))
+        new_rows = max(5, min(rows, 150))
+        if session.cols == new_cols and session.rows == new_rows:
+            return
+        session.cols = new_cols
+        session.rows = new_rows
         try:
             session.pty.setwinsize(session.rows, session.cols)
         except Exception:

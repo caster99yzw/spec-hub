@@ -140,7 +140,10 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         index_html = STATIC_DIR / "index.html"
         if not index_html.is_file():
             raise HTTPException(status_code=404, detail="index.html not found")
-        return FileResponse(str(index_html))
+        return FileResponse(
+            str(index_html),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/health")
     def health():
@@ -359,7 +362,8 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         prompt = render_implement_phase_prompt(spec=spec, phase_id=req.phase)
         one_line = (
             f"请开始实现 {spec['slug']} 的 {req.phase.upper()} 阶段"
-            f"（Spec 路径：{spec['file_path']}），完成后用 spechub todo check 更新进度。\r"
+            f"（Spec 路径：{spec['file_path']}），完成后用 spechub todo check 更新进度；"
+            f"不要自动执行 git commit 或 git push，等人工 review 后再由用户发起提交。\r"
         )
         sess = sessions.get_session_for_spec(slug)
         if not sess or sess.compute_live_status() == "exited":

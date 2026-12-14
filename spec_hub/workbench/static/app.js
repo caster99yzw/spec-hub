@@ -915,19 +915,41 @@ function ensureXterm() {
     }
   });
 
-  window.addEventListener("resize", fitTerminal);
+  window.addEventListener("resize", scheduleFitTerminal);
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => scheduleFitTerminal());
+    ro.observe(container);
+    state.termResizeObserver = ro;
+  }
   state.term = term;
   state.fitAddon = fitAddon;
 }
 
+let fitTimer = null;
+function scheduleFitTerminal() {
+  if (fitTimer) clearTimeout(fitTimer);
+  fitTimer = setTimeout(() => {
+    fitTimer = null;
+    fitTerminal();
+  }, 80);
+}
+
 function fitTerminal() {
   if (!state.fitAddon || !state.term) return;
+  const container = document.getElementById("xterm-container");
+  if (!container || container.clientWidth <= 0 || container.clientHeight <= 0) return;
   try {
     state.fitAddon.fit();
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-      state.ws.send(
-        JSON.stringify({ type: "resize", cols: state.term.cols, rows: state.term.rows })
-      );
+    const cols = state.term.cols;
+    const rows = state.term.rows;
+    if (
+      state.ws &&
+      state.ws.readyState === WebSocket.OPEN &&
+      (state.lastSentCols !== cols || state.lastSentRows !== rows)
+    ) {
+      state.lastSentCols = cols;
+      state.lastSentRows = rows;
+      state.ws.send(JSON.stringify({ type: "resize", cols, rows }));
     }
   } catch {}
 }
@@ -938,6 +960,8 @@ function detachTerminal() {
     state.ws = null;
   }
   state.activeSessionId = null;
+  state.lastSentCols = 0;
+  state.lastSentRows = 0;
   if (state.term) state.term.reset();
 }
 
