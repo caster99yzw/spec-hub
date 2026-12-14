@@ -1,8 +1,8 @@
-# Spec Hub (`v0.1.2`)
+# Spec Hub (`v0.1.3`)
 
 CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工作台与声明式生命周期插件系统。
 
-> 当前版本：**v0.1.2**
+> 当前版本：**v0.1.3**
 
 ## 设计边界与脱敏约束
 
@@ -96,7 +96,3 @@ spec-hub/
 - 通信协议：通过子进程 `stdin` 传入 JSON（`event`, `spec`, `project`, `changes`, `ext_data`），读取 `stdout` JSON（`ok`, `message`, `ext_links: [{label, url}]`, `ext_data: {...}`, `env: {...}` — 其中 `env` 在 `before_session_start` 时注入会话环境，不覆盖已有环境变量）。
 - 失败策略：`on_error: "block"` 阻断操作并如实报错；`on_error: "warn"` 记录诊断信息继续执行。
 - 隔离性：所有插件登记在 `data/plugins.json`（Git URL 克隆在 `data/plugins/<name>/`），按 `mtime` 热重载，只读 CLI 命令零插件加载开销。
-
-## 版本历史
-
-- **v0.1.2**（2026-12-13）：首发合并版本 — CLI-First Spec 生命周期管理（SQLite + FTS5 trigram、SPEC-NNN 编号、中心化归档）、原生桌面工作台（pywebview + 离线 xterm.js / marked.js + 多并发 Claude CLI 与 `--resume` 自动续接）、声明式生命周期 Plugin / Hook 机制（含 `before_session_start` 会话环境注入）。

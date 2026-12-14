@@ -500,7 +500,7 @@ html, body {
 .mini-seg-btn { border: none; background: transparent; color: var(--text-3); font-size: 12px; padding: 2px 9px; border-radius: 4px; cursor: pointer; }
 .mini-seg-btn.active { background: var(--bg-3); color: var(--text-1); }
 
-.xterm-container { flex: 1; padding: 10px 12px; background: #08090e; overflow: hidden; }
+.xterm-container { flex: 1; padding: 8px 10px; background: #0c0c0c; overflow: hidden; }
 
 /* ── Markdown Typography ──────────────────────────────────────────────── */
 
