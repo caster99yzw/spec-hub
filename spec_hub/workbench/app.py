@@ -27,8 +27,12 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 class ProjectAddReq(BaseModel):
-    name: str
+    name: str | None = None
     root_path: str
+
+
+class ProjectRenameReq(BaseModel):
+    name: str
 
 
 class SpecNewReq(BaseModel):
@@ -157,10 +161,49 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
 
     @app.post("/api/projects")
     def add_project(req: ProjectAddReq):
+        root_str = req.root_path.strip()
+        derived_name = (req.name or "").strip() or Path(root_str).expanduser().name
+        if not derived_name:
+            raise HTTPException(status_code=400, detail="Project name cannot be empty")
         try:
-            return service.add_project(req.name, req.root_path)
+            return service.add_project(derived_name, root_str)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.patch("/api/projects/{name}")
+    def rename_project(name: str, req: ProjectRenameReq):
+        try:
+            updated = service.rename_project(name, req.name)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        # Keep in-memory session summaries aligned with the new project name
+        with sessions._lock:
+            for s in sessions._sessions.values():
+                if s.project_name == name:
+                    s.project_name = updated["name"]
+        return updated
+
+    @app.post("/api/pick-directory")
+    def pick_directory():
+        picker = getattr(app.state, "pick_directory", None)
+        if callable(picker):
+            selected = picker()
+            return {"path": selected or ""}
+        # Fallback for browser-only (`spechub ui`) mode on Windows/desktop
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            selected = filedialog.askdirectory(title="选择项目根目录")
+            root.destroy()
+            return {"path": selected or ""}
+        except Exception as exc:
+            raise HTTPException(status_code=501, detail=f"系统目录选择器不可用: {exc}")
 
     @app.delete("/api/projects/{name}")
     def remove_project(name: str):

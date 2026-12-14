@@ -80,6 +80,41 @@ class ProjectRegistry:
             out.append(d)
         return out
 
+    def rename(self, old_name: str, new_name: str) -> dict[str, Any]:
+        """Rename a registered project and update its FTS index entries."""
+        cleaned = new_name.strip()
+        if not cleaned:
+            raise ValueError("Project name cannot be empty")
+        proj = self.require(old_name)
+        if cleaned == old_name:
+            return proj
+        with self.store.connect() as conn:
+            conflict = conn.execute(
+                "SELECT id FROM projects WHERE name = ? AND id != ?",
+                (cleaned, proj["id"]),
+            ).fetchone()
+            if conflict:
+                raise ValueError(f"Project '{cleaned}' already exists")
+            conn.execute(
+                "UPDATE projects SET name = ? WHERE id = ?",
+                (cleaned, proj["id"]),
+            )
+            spec_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM specs WHERE project_id = ?", (proj["id"],)
+                ).fetchall()
+            ]
+            for sid in spec_ids:
+                conn.execute(
+                    "UPDATE specs_fts SET project_name = ? WHERE spec_id = ?",
+                    (cleaned, sid),
+                )
+            row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (proj["id"],)
+            ).fetchone()
+        return self._to_dict(row)
+
     def remove(self, name: str) -> dict[str, Any]:
         """Remove a project and its indexed specs/sessions from DB (never deletes user source files)."""
         proj = self.require(name)

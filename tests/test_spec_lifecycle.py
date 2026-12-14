@@ -97,3 +97,31 @@ def test_cross_project_chinese_and_english_search_with_filters(tmp_path: Path, c
         hub_data, "search", "缓存", "--project", "proj-a", "--status", "in_progress", capsys=capsys
     )
     assert [r["slug"] for r in res_filtered] == ["fast-scan"]
+
+
+def test_archive_recovers_file_already_moved_to_project_archive(tmp_path: Path, capsys) -> None:
+    hub_data = tmp_path / "hub-data"
+    proj_dir = tmp_path / "ext-proj"
+    req_dir = proj_dir / ".claude" / "spec" / "requirements"
+    arc_dir = proj_dir / ".claude" / "spec" / "archive"
+    req_dir.mkdir(parents=True)
+    arc_dir.mkdir(parents=True)
+
+    doc = req_dir / "ext-done.md"
+    doc.write_text("# 外部已完成方案\n\n> 状态：已保存\n", encoding="utf-8")
+
+    assert _run_json(hub_data, "project", "add", "ext", str(proj_dir), capsys=capsys)[0] == 0
+    assert _run_json(hub_data, "register", str(doc), "--project", "ext", "--status", "saved", capsys=capsys)[0] == 0
+
+    # Simulate legacy spec:archive moving file out of requirements/ into project archive/
+    moved = arc_dir / "ext-done.md"
+    doc.rename(moved)
+
+    code, archived = _run_json(hub_data, "archive", "ext-done", capsys=capsys)
+    assert code == 0
+    assert archived["status"] == "archived"
+    dest = Path(archived["file_path"])
+    assert dest.parent == (hub_data / "archive" / "ext").resolve()
+    assert dest.exists()
+    assert "外部已完成方案" in dest.read_text(encoding="utf-8")
+    assert not moved.exists()

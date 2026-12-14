@@ -81,6 +81,14 @@ def launch_desktop(paths: HubPaths | None = None, *, port: int = 8770) -> int:
         background_color="#0a0b0f",
         text_select=True,
     )
+
+    def _pick_directory() -> str | None:
+        result = window.create_file_dialog(webview.FileDialog.FOLDER)
+        if not result:
+            return None
+        return str(result[0]) if isinstance(result, (list, tuple)) else str(result)
+
+    app.state.pick_directory = _pick_directory
     window.events.closed += _on_closed
     webview.start(gui="edgechromium" if sys.platform == "win32" else None)
 

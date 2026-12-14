@@ -329,17 +329,28 @@ function renderProjectsManageList() {
     const actions = document.createElement("div");
     actions.className = "proj-manage-actions";
 
-    const impBtn = document.createElement("button");
-    impBtn.className = "btn btn-ghost btn-sm";
-    impBtn.textContent = "导入 Spec";
-    impBtn.addEventListener("click", async () => {
+    const renameBtn = document.createElement("button");
+    renameBtn.className = "btn btn-ghost btn-sm";
+    renameBtn.textContent = "重命名";
+    renameBtn.addEventListener("click", async () => {
+      const nextName = prompt(`修改项目名称（原名：${p.name}）：`, p.name);
+      if (nextName === null) return;
+      const trimmed = nextName.trim();
+      if (!trimmed || trimmed === p.name) return;
       try {
-        const res = await api(`/api/projects/${encodeURIComponent(p.name)}/import-specs`, {
-          method: "POST",
+        await api(`/api/projects/${encodeURIComponent(p.name)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ name: trimmed }),
         });
+        if (state.selectedProject === p.name) {
+          state.selectedProject = trimmed;
+        }
+        if (state.selectedSpec && state.selectedSpec.project === p.name) {
+          state.selectedSpec.project = trimmed;
+        }
         await loadProjects();
         await loadSpecs();
-        showBanner(`已从 ${p.name} 导入 ${res.count} 条 Spec`, "info");
+        showBanner(`项目已重命名为「${trimmed}」`, "info");
       } catch (err) {
         showBanner(err.message, "error");
       }
@@ -367,7 +378,7 @@ function renderProjectsManageList() {
       }
     });
 
-    actions.appendChild(impBtn);
+    actions.appendChild(renameBtn);
     actions.appendChild(delBtn);
     row.appendChild(info);
     row.appendChild(actions);
@@ -375,24 +386,73 @@ function renderProjectsManageList() {
   }
 }
 
+function deriveProjectNameFromPath(rawPath) {
+  const cleaned = String(rawPath || "").trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : "";
+}
+
+function syncDerivedProjectName() {
+  const pathEl = document.getElementById("new-proj-path");
+  const nameEl = document.getElementById("new-proj-name");
+  if (!pathEl || !nameEl) return;
+  const derived = deriveProjectNameFromPath(pathEl.value);
+  if (!nameEl.value.trim() || nameEl.dataset.autoDerived === "1") {
+    nameEl.value = derived;
+    nameEl.dataset.autoDerived = derived ? "1" : "";
+  }
+}
+
+async function handlePickProjectDir() {
+  const pathEl = document.getElementById("new-proj-path");
+  const nameEl = document.getElementById("new-proj-name");
+  try {
+    const res = await api("/api/pick-directory", { method: "POST" });
+    if (res && res.path) {
+      pathEl.value = res.path;
+      syncDerivedProjectName();
+      nameEl.focus();
+      nameEl.select();
+    }
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
 async function handleAddProject() {
   const nameEl = document.getElementById("new-proj-name");
   const pathEl = document.getElementById("new-proj-path");
-  const name = nameEl.value.trim();
   const rootPath = pathEl.value.trim();
-  if (!name || !rootPath) {
-    showBanner("请输入项目名称和根目录路径", "warn");
+  const name = nameEl.value.trim() || deriveProjectNameFromPath(rootPath);
+  if (!rootPath || !name) {
+    showBanner("请选择或输入项目根目录路径", "warn");
     return;
   }
   try {
-    await api("/api/projects", {
+    const created = await api("/api/projects", {
       method: "POST",
       body: JSON.stringify({ name, root_path: rootPath }),
     });
+    const projName = (created && created.name) || name;
+    let importedCount = 0;
+    try {
+      const imp = await api(`/api/projects/${encodeURIComponent(projName)}/import-specs`, {
+        method: "POST",
+      });
+      importedCount = (imp && imp.count) || 0;
+    } catch {}
     nameEl.value = "";
+    nameEl.dataset.autoDerived = "";
     pathEl.value = "";
     await loadProjects();
     await loadSpecs();
+    showBanner(
+      importedCount > 0
+        ? `已添加项目「${projName}」并自动导入 ${importedCount} 条 Spec`
+        : `已添加项目「${projName}」`,
+      "info"
+    );
   } catch (err) {
     showBanner(err.message, "error");
   }
@@ -585,23 +645,28 @@ function renderWorkspace() {
   document.getElementById("btn-open-dir").title = `打开项目目录：${sp.project_root_path}`;
 
   // Stage-specific primary button in topbar:
-  //   draft -> 保存 | saved -> 开始执行 | in_progress -> 归档 | archived -> none
+  //   draft -> 保存 (+ 直接归档) | saved -> 开始执行 (+ 直接归档) | in_progress -> 归档 | archived -> none
   const stageBtn = document.getElementById("btn-stage-action");
+  const quickArchiveBtn = document.getElementById("btn-quick-archive");
   if (sp.status === "draft") {
     stageBtn.textContent = "保存";
     stageBtn.className = "btn btn-primary";
     stageBtn.dataset.action = "save";
+    quickArchiveBtn.classList.remove("hidden");
   } else if (sp.status === "saved") {
     stageBtn.textContent = "开始执行";
     stageBtn.className = "btn btn-primary";
     stageBtn.dataset.action = "implement";
+    quickArchiveBtn.classList.remove("hidden");
   } else if (sp.status === "in_progress") {
     stageBtn.textContent = "归档";
     stageBtn.className = "btn btn-primary";
     stageBtn.dataset.action = "archive";
+    quickArchiveBtn.classList.add("hidden");
   } else {
     stageBtn.className = "btn btn-primary hidden";
     stageBtn.dataset.action = "";
+    quickArchiveBtn.classList.add("hidden");
   }
 
   const linksEl = document.getElementById("ws-ext-links");
@@ -736,6 +801,28 @@ async function startClaudeSession({ markInProgress }) {
   }
 }
 
+async function archiveSelectedSpec() {
+  if (!state.selectedSpec) return;
+  const sp = state.selectedSpec;
+  if (!confirm(`确认归档 ${sp.code}「${sp.title}」？`)) return;
+  try {
+    const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/archive`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    reportHookResults(res.hook_results);
+    if (state.activeSessionId) {
+      await api(`/api/sessions/${encodeURIComponent(state.activeSessionId)}`, { method: "DELETE" }).catch(() => {});
+      detachTerminal();
+    }
+    showBanner(`${sp.code} 已归档`, "info");
+    await selectSpec(sp.slug);
+    await loadSpecs();
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
 async function handleStageAction() {
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
@@ -757,23 +844,7 @@ async function handleStageAction() {
   } else if (action === "implement") {
     await startClaudeSession({ markInProgress: true });
   } else if (action === "archive") {
-    if (!confirm(`确认归档 ${sp.code}「${sp.title}」？`)) return;
-    try {
-      const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/archive`, {
-        method: "POST",
-        body: JSON.stringify({}),
-      });
-      reportHookResults(res.hook_results);
-      if (state.activeSessionId) {
-        await api(`/api/sessions/${encodeURIComponent(state.activeSessionId)}`, { method: "DELETE" }).catch(() => {});
-        detachTerminal();
-      }
-      showBanner(`${sp.code} 已归档`, "info");
-      await selectSpec(sp.slug);
-      await loadSpecs();
-    } catch (err) {
-      showBanner(err.message, "error");
-    }
+    await archiveSelectedSpec();
   }
 }
 
@@ -1288,6 +1359,11 @@ function wireEvents() {
   document.getElementById("btn-manage-projects").addEventListener("click", openProjectsModal);
   document.getElementById("btn-empty-projects").addEventListener("click", openProjectsModal);
   document.getElementById("btn-close-projects").addEventListener("click", closeProjectsModal);
+  document.getElementById("btn-pick-project-dir").addEventListener("click", handlePickProjectDir);
+  document.getElementById("new-proj-path").addEventListener("input", syncDerivedProjectName);
+  document.getElementById("new-proj-name").addEventListener("input", (e) => {
+    e.target.dataset.autoDerived = e.target.value.trim() ? "0" : "";
+  });
   document.getElementById("btn-add-project").addEventListener("click", handleAddProject);
   document.querySelector("#projects-modal .modal-backdrop").addEventListener("click", closeProjectsModal);
 
@@ -1380,6 +1456,7 @@ function wireEvents() {
 
   document.getElementById("btn-open-dir").addEventListener("click", openCurrentProjectDir);
   document.getElementById("btn-stage-action").addEventListener("click", handleStageAction);
+  document.getElementById("btn-quick-archive").addEventListener("click", archiveSelectedSpec);
 
   document.getElementById("btn-start-implement").addEventListener("click", () =>
     startClaudeSession({ markInProgress: true })

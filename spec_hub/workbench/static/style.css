@@ -544,7 +544,7 @@ html, body {
 .field { background: var(--bg-0); color: var(--text-1); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); padding: 8px 12px; font-size: 13.5px; font-family: inherit; width: 100%; outline: none; }
 .field:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(94, 139, 255, 0.16); }
 
-.proj-add-row { display: grid; grid-template-columns: 150px 1fr auto; gap: 8px; }
+.proj-add-row { display: grid; grid-template-columns: 1fr 150px auto auto; gap: 8px; }
 .proj-manage-list { display: flex; flex-direction: column; gap: 8px; }
 .proj-manage-item {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;

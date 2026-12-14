@@ -65,3 +65,40 @@ def test_import_existing_project_specs_is_readonly_and_skips_index(tmp_path: Pat
     assert code == 0
     assert removed["removed_specs"] == 2
     assert active_md.exists()
+
+
+def test_project_default_name_derivation_and_rename_updates_fts(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from spec_hub.storage import resolve_paths
+    from spec_hub.workbench import create_app
+
+    proj_dir = tmp_path / "my-workspace"
+    proj_dir.mkdir()
+    app = create_app(resolve_paths(tmp_path / "hub-data"))
+
+    with TestClient(app) as client:
+        # Omitting `name` derives it from the folder basename
+        res = client.post("/api/projects", json={"root_path": str(proj_dir)})
+        assert res.status_code == 200
+        assert res.json()["name"] == "my-workspace"
+
+        assert (
+            client.post(
+                "/api/specs",
+                json={"slug": "demo-spec", "project": "my-workspace", "title": "重命名索引测试"},
+            ).status_code
+            == 200
+        )
+
+        # Rename project and verify both listing and FTS project filter/search update
+        renamed = client.patch("/api/projects/my-workspace", json={"name": "renamed-app"})
+        assert renamed.status_code == 200
+        assert renamed.json()["name"] == "renamed-app"
+
+        specs = client.get("/api/specs", params={"project": "renamed-app"}).json()
+        assert [s["slug"] for s in specs] == ["demo-spec"]
+        assert specs[0]["project"] == "renamed-app"
+
+        fts_hits = client.get("/api/specs", params={"q": "renamed-app"}).json()
+        assert [s["slug"] for s in fts_hits] == ["demo-spec"]

@@ -65,6 +65,9 @@ class SpecService:
     def add_project(self, name: str, root_path: str | Path) -> dict[str, Any]:
         return self.projects.register(name, root_path)
 
+    def rename_project(self, old_name: str, new_name: str) -> dict[str, Any]:
+        return self.projects.rename(old_name, new_name)
+
     def remove_project(self, name: str) -> dict[str, Any]:
         return self.projects.remove(name)
 
@@ -420,6 +423,18 @@ class SpecService:
             while dest_path.exists():
                 dest_path = archive_dir / f"{rec['slug']}-{date_str}-{idx}.md"
                 idx += 1
+
+        if not src_path.exists():
+            # Fallback: if an external tool/skill already moved the file into
+            # `<project>/.claude/spec/archive/<filename>`, recover it into central archive.
+            fallback_candidates = [
+                Path(project["root_path"]) / ".claude" / "spec" / "archive" / src_path.name,
+                Path(project["root_path"]) / ".claude" / "spec" / "archive" / f"{rec['slug']}.md",
+            ]
+            for cand in fallback_candidates:
+                if cand.is_file():
+                    src_path = cand
+                    break
 
         if src_path.exists() and src_path.resolve() != dest_path.resolve():
             shutil.move(str(src_path), str(dest_path))
