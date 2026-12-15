@@ -202,6 +202,7 @@ class ClaudeSession:
         transcript = str(payload.get("transcript_path") or "").strip() or None
         tool_name = str(payload.get("tool_name") or "").strip() or None
         notif_type = str(payload.get("notification_type") or "").strip().lower()
+        end_reason = str(payload.get("reason") or "").strip().lower()
 
         sid_changed = False
         with self.lock:
@@ -241,7 +242,18 @@ class ClaudeSession:
                 self.status = "idle"
                 self.active_tool = None
             elif event_name == "SessionEnd":
-                self.status = "exited"
+                # Interactive `/clear` or `/resume` fires SessionEnd while the PTY
+                # process stays alive and immediately follows with SessionStart.
+                # Only treat SessionEnd as exited when the PTY process is actually gone.
+                pty_alive = False
+                try:
+                    pty_alive = bool(self.pty and self.pty.isalive())
+                except Exception:
+                    pty_alive = False
+                if pty_alive or end_reason in ("clear", "resume", "compact"):
+                    self.status = "idle"
+                else:
+                    self.status = "exited"
                 self.active_tool = None
 
             new_status = self.status

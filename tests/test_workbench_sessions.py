@@ -220,3 +220,48 @@ def test_hook_bridge_handles_utf8_chinese_stdin_without_pythonutf8() -> None:
     assert len(received) == 1
     assert received[0]["hook_event_name"] == "UserPromptSubmit"
     assert received[0]["prompt"] == "中"
+
+
+def test_session_end_clear_keeps_live_pty_and_dispatch_phase_reuses_session(tmp_path: Path) -> None:
+    proj = tmp_path / "clear-proj"
+    proj.mkdir()
+    app = create_app(resolve_paths(tmp_path / "hub-data"))
+
+    with TestClient(app) as client:
+        assert client.post("/api/projects", json={"name": "clear-proj", "root_path": str(proj)}).status_code == 200
+        assert client.post("/api/specs", json={"slug": "clear-spec", "project": "clear-proj", "title": "Clear 会话复用"}).status_code == 200
+
+        sess = client.post("/api/specs/clear-spec/session", json={"command": _shell_cmd()}).json()
+        sid = sess["session_id"]
+
+        # Simulate `/clear`: Claude emits SessionEnd followed immediately by SessionStart on the same live PTY
+        old_uuid = "11111111-1111-1111-1111-111111111111"
+        new_uuid = "22222222-2222-2222-2222-222222222222"
+        r_start = client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "SessionStart", "session_id": old_uuid},
+        )
+        assert r_start.status_code == 200
+
+        r_end = client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "SessionEnd", "reason": "clear", "session_id": old_uuid},
+        )
+        assert r_end.status_code == 200
+        assert r_end.json()["status"] == "idle"
+
+        r_restart = client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "SessionStart", "source": "clear", "session_id": new_uuid},
+        )
+        assert r_restart.status_code == 200
+        assert r_restart.json()["status"] == "idle"
+        assert r_restart.json()["claude_session_id"] == new_uuid
+
+        # Dispatching P1 must reuse the live PTY session rather than spawning a second process/session
+        dispatched = client.post("/api/specs/clear-spec/dispatch-phase", json={"phase": "P1"})
+        assert dispatched.status_code == 200
+        body = dispatched.json()
+        assert body["session"]["session_id"] == sid
+        assert body["session"]["claude_session_id"] == new_uuid
+        assert body["status"] == "in_progress"

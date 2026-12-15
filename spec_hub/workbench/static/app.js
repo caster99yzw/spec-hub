@@ -151,8 +151,12 @@ function toggleDocPane() {
 
 // ── Projects & Searchable Picker ─────────────────────────────────────────
 
-async function loadProjects() {
-  state.projects = await api("/api/projects");
+async function loadProjects({ background = false } = {}) {
+  const nextProjects = await api("/api/projects");
+  const changed = JSON.stringify(nextProjects) !== JSON.stringify(state.projects);
+  if (background && !changed) return;
+
+  state.projects = nextProjects;
   if (
     state.selectedProject &&
     !state.projects.some((p) => p.name === state.selectedProject)
@@ -160,16 +164,27 @@ async function loadProjects() {
     state.selectedProject = "";
   }
   updateProjectPickerTrigger();
-  renderProjectPickerList("");
-  renderProjectsManageList();
+
+  const pickerOpen = !document.getElementById("project-picker-menu").classList.contains("hidden");
+  if (!background || !pickerOpen) {
+    renderProjectPickerList("");
+  }
+  const projModalOpen = !document.getElementById("projects-modal").classList.contains("hidden");
+  if (!background || !projModalOpen) {
+    renderProjectsManageList();
+  }
 
   const createSel = document.getElementById("create-project");
+  const prevVal = createSel.value;
   createSel.innerHTML = "";
   for (const p of state.projects) {
     const opt = document.createElement("option");
     opt.value = p.name;
     opt.textContent = `${p.name} — ${p.root_path}`;
     createSel.appendChild(opt);
+  }
+  if (prevVal && state.projects.some((p) => p.name === prevVal)) {
+    createSel.value = prevVal;
   }
 }
 
@@ -532,7 +547,7 @@ async function handleAddProject() {
 
 // ── Specs List (Neat 2-Line Cards: [SPEC-NNN] Title / Project · Date) ────
 
-async function loadSpecs() {
+async function loadSpecs({ syncSelected = false } = {}) {
   const q = document.getElementById("search-input").value.trim();
   const params = new URLSearchParams();
   if (state.selectedProject) params.set("project", state.selectedProject);
@@ -547,6 +562,35 @@ async function loadSpecs() {
   document.getElementById("active-sessions-text").textContent = `${activeCount} 个活跃会话`;
 
   renderSpecGroups();
+  if (syncSelected) {
+    await refreshSelectedSpec();
+  }
+}
+
+let isSyncingAll = false;
+let idleSyncTimer = null;
+
+async function syncAllData({ refreshProjects = false } = {}) {
+  if (isSyncingAll) return;
+  isSyncingAll = true;
+  try {
+    if (refreshProjects) {
+      await loadProjects({ background: true });
+    }
+    await loadSpecs({ syncSelected: true });
+  } catch {
+    // Background polling failures are silent so active work is never interrupted
+  } finally {
+    isSyncingAll = false;
+  }
+}
+
+function scheduleIdleSync() {
+  if (idleSyncTimer) clearTimeout(idleSyncTimer);
+  idleSyncTimer = setTimeout(() => {
+    idleSyncTimer = null;
+    syncAllData();
+  }, 250);
 }
 
 function renderSpecGroups() {
@@ -682,16 +726,35 @@ async function selectSpec(slug) {
   }
 }
 
-function renderMarkdown(mdText) {
+let lastRenderedDocSlug = null;
+let lastRenderedDocContent = null;
+
+function renderMarkdown(mdText, { preserveScroll = false, slug = null } = {}) {
   const renderedEl = document.getElementById("doc-rendered");
   const rawEl = document.getElementById("doc-raw");
-  rawEl.textContent = mdText || "";
-  if (window.marked && typeof window.marked.parse === "function") {
-    renderedEl.innerHTML = window.marked.parse(mdText || "", { gfm: true, breaks: false });
-  } else {
-    renderedEl.textContent = mdText || "";
+  const text = mdText || "";
+  if (preserveScroll && slug === lastRenderedDocSlug && text === lastRenderedDocContent) {
+    applyDocMode();
+    return;
   }
+
+  const prevRenderedScroll = preserveScroll ? renderedEl.scrollTop : 0;
+  const prevRawScroll = preserveScroll ? rawEl.scrollTop : 0;
+
+  rawEl.textContent = text;
+  if (window.marked && typeof window.marked.parse === "function") {
+    renderedEl.innerHTML = window.marked.parse(text, { gfm: true, breaks: false });
+  } else {
+    renderedEl.textContent = text;
+  }
+  lastRenderedDocSlug = slug;
+  lastRenderedDocContent = text;
   applyDocMode();
+
+  if (preserveScroll) {
+    renderedEl.scrollTop = prevRenderedScroll;
+    rawEl.scrollTop = prevRawScroll;
+  }
 }
 
 function applyDocMode() {
@@ -704,20 +767,7 @@ function applyDocMode() {
   document.getElementById("btn-doc-raw").classList.toggle("active", !isRendered);
 }
 
-function renderWorkspace() {
-  const emptyEl = document.getElementById("empty-state");
-  const wsEl = document.getElementById("spec-workspace");
-
-  if (!state.selectedSpec) {
-    emptyEl.classList.remove("hidden");
-    wsEl.classList.add("hidden");
-    return;
-  }
-
-  emptyEl.classList.add("hidden");
-  wsEl.classList.remove("hidden");
-
-  const sp = state.selectedSpec;
+function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
   document.getElementById("ws-code").textContent = sp.code;
   document.getElementById("btn-open-dir").title = `打开项目目录：${sp.project_root_path}`;
 
@@ -758,12 +808,87 @@ function renderWorkspace() {
     linksEl.appendChild(a);
   }
 
-  renderMarkdown(sp.content || "");
+  renderMarkdown(sp.content || "", { preserveScroll, slug: sp.slug });
   renderPhasesBar(sp);
 
   const isArchived = sp.status === "archived" || sp.status === "done";
   const agentToggleBtn = document.getElementById("btn-toggle-agent");
   if (agentToggleBtn) agentToggleBtn.classList.toggle("hidden", isArchived);
+}
+
+function specSummaryChanged(cur, summary) {
+  if (!cur || !summary) return true;
+  if (
+    cur.file_mtime_ns !== summary.file_mtime_ns ||
+    cur.updated_at !== summary.updated_at ||
+    cur.status !== summary.status ||
+    cur.title !== summary.title ||
+    cur.claude_session_id !== summary.claude_session_id
+  ) {
+    return true;
+  }
+  if (JSON.stringify(cur.ext_links || []) !== JSON.stringify(summary.ext_links || [])) {
+    return true;
+  }
+  if (JSON.stringify(cur.phases || []) !== JSON.stringify(summary.phases || [])) {
+    return true;
+  }
+  return false;
+}
+
+async function refreshSelectedSpec() {
+  const slug = state.selectedSlug;
+  const cur = state.selectedSpec;
+  if (!slug || !cur || cur.slug !== slug) return;
+
+  const summary = state.specs.find((s) => s.slug === slug);
+  if (!summary) return;
+  if (!specSummaryChanged(cur, summary)) {
+    // Still keep toolbar session summary aligned if session metadata drifted
+    const prevSess = cur.session;
+    const nextSess = summary.session || null;
+    if (JSON.stringify(prevSess || null) !== JSON.stringify(nextSess)) {
+      cur.session = nextSess;
+      updateSessionToolbar(nextSess && nextSess.status !== "exited" ? nextSess : null);
+    }
+    return;
+  }
+
+  const fresh = await api(`/api/specs/${encodeURIComponent(slug)}`);
+  if (state.selectedSlug !== slug) return;
+
+  // Auto-advance the marked phase once the previously marked phase completes
+  const prevPhases = cur.phases || [];
+  const nextPhases = fresh.phases || [];
+  if (state.selectedPhaseId) {
+    const prevTarget = prevPhases.find((p) => p.id === state.selectedPhaseId);
+    const nextTarget = nextPhases.find((p) => p.id === state.selectedPhaseId);
+    if (!nextTarget || (nextTarget.completed && (!prevTarget || !prevTarget.completed))) {
+      state.selectedPhaseId = null;
+    }
+  }
+
+  state.selectedSpec = fresh;
+  renderWorkspaceMetadataAndDoc(fresh, { preserveScroll: true });
+  const hasLiveSession = !!(fresh.session && fresh.session.status !== "exited");
+  updateSessionToolbar(hasLiveSession ? fresh.session : null);
+}
+
+function renderWorkspace() {
+  const emptyEl = document.getElementById("empty-state");
+  const wsEl = document.getElementById("spec-workspace");
+
+  if (!state.selectedSpec) {
+    emptyEl.classList.remove("hidden");
+    wsEl.classList.add("hidden");
+    return;
+  }
+
+  emptyEl.classList.add("hidden");
+  wsEl.classList.remove("hidden");
+
+  const sp = state.selectedSpec;
+  renderWorkspaceMetadataAndDoc(sp, { preserveScroll: false });
 
   const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
   if (hasLiveSession) {
@@ -952,11 +1077,12 @@ async function dispatchPhaseToClaude(phaseId) {
       state.selectedSpec.claude_session_id = res.session.claude_session_id;
     }
     if (res.status) state.selectedSpec.status = res.status;
+    renderWorkspaceMetadataAndDoc(state.selectedSpec, { preserveScroll: true });
     updateSessionToolbar(res.session);
     applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
     attachTerminal(res.session.session_id);
     showBanner(`已派发 ${phaseId} 给 Claude 执行`, "info");
-    await loadSpecs();
+    await loadSpecs({ syncSelected: true });
   } catch (err) {
     showBanner(err.message, "error");
   }
@@ -1156,13 +1282,17 @@ function createTerminalEntry(sessionId) {
           specItem.session.status = msg.status;
           renderSpecGroups();
         }
+        // When Claude returns to idle after a turn, refresh doc/phases immediately
+        if (msg.status === "idle") {
+          scheduleIdleSync();
+        }
       } else if (msg.type === "exit") {
         entry.exited = true;
         term.write("\r\n\x1b[90m[会话已退出]\x1b[0m\r\n");
         if (state.activeSessionId === sessionId) {
           updateSessionToolbar(null);
         }
-        loadSpecs();
+        syncAllData();
       }
     } catch {
       term.write(evt.data);
@@ -1520,11 +1650,6 @@ function wireEvents() {
     searchTimer = setTimeout(loadSpecs, 140);
   });
 
-  document.getElementById("btn-refresh-all").addEventListener("click", async () => {
-    await loadProjects();
-    await loadSpecs();
-  });
-
   document.getElementById("btn-manage-plugins").addEventListener("click", openPluginsModal);
   document.getElementById("btn-close-plugins").addEventListener("click", closePluginsModal);
   document.getElementById("btn-install-plugin").addEventListener("click", handleInstallPlugin);
@@ -1655,10 +1780,6 @@ function wireEvents() {
     }
   });
 
-  document.getElementById("btn-refresh-doc").addEventListener("click", async () => {
-    if (state.selectedSpec) await selectSpec(state.selectedSpec.slug);
-  });
-
   document.getElementById("btn-doc-rendered").addEventListener("click", () => {
     state.docMode = "rendered";
     applyDocMode();
@@ -1676,7 +1797,7 @@ async function boot() {
   await loadSpecs();
   setInterval(async () => {
     if (document.hidden) return;
-    await loadSpecs();
+    await syncAllData({ refreshProjects: true });
   }, 5000);
 }
 
