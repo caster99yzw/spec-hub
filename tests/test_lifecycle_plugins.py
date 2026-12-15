@@ -232,3 +232,118 @@ def test_before_session_start_hook_injects_session_env(tmp_path: Path) -> None:
     assert len(results) == 1
     assert results[0]["ok"] is True
     assert results[0]["env"] == {"CUSTOM_PROXY_URL": "http://127.0.0.1:19999"}
+
+
+def test_before_archive_hook_ext_links_preserved_after_archive(tmp_path: Path) -> None:
+    paths = resolve_paths(tmp_path / "hub-data")
+    service = SpecService(paths)
+    plugins = PluginRegistry(paths)
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    service.add_project("proj", proj)
+    service.new_spec("arch-ext", project_name="proj", title="Archive Ext", no_hooks=True)
+    service.set_status("arch-ext", "in_progress", no_hooks=True)
+
+    plg = _create_plugin(
+        tmp_path / "plg-archive-link",
+        name="plg-archive-link",
+        hooks=[
+            {
+                "event": "before_archive",
+                "command": ["{python}", "{plugin_dir}/hook.py"],
+                "timeout_seconds": 5,
+                "on_error": "block",
+            }
+        ],
+        script_body=(
+            "import json, sys\n"
+            "payload = json.load(sys.stdin)\n"
+            "slug = payload['spec']['slug']\n"
+            "print(json.dumps({\n"
+            "  'ok': True, 'message': 'closed',\n"
+            "  'ext_links': [{'label': '#999', 'url': f'https://tracker.local/issues/999'}],\n"
+            "  'ext_data': {'issue_id': '999', 'synced_slug': slug}\n"
+            "}))\n"
+        ),
+    )
+    plugins.install(str(plg))
+
+    archived = service.archive_spec("arch-ext")
+    assert archived["status"] == "archived"
+    assert archived["ext_data"]["issue_id"] == "999"
+    assert archived["ext_links"] == [{"label": "#999", "url": "https://tracker.local/issues/999"}]
+
+    # Also verify draft direct archive preserves both before_archive ext_links and draft flags
+    service.new_spec("draft-ext", project_name="proj", title="Draft Ext", no_hooks=True)
+    archived_draft = service.archive_spec("draft-ext")
+    assert archived_draft["ext_data"]["archived_from"] == "draft"
+    assert archived_draft["ext_data"]["exclude_from_search"] is True
+    assert archived_draft["ext_data"]["issue_id"] == "999"
+    assert archived_draft["ext_links"] == [{"label": "#999", "url": "https://tracker.local/issues/999"}]
+
+
+def test_import_project_specs_dispatches_after_save_import_hook(tmp_path: Path) -> None:
+    paths = resolve_paths(tmp_path / "hub-data")
+    service = SpecService(paths)
+    plugins = PluginRegistry(paths)
+
+    proj = tmp_path / "proj"
+    req_dir = proj / ".claude" / "spec" / "requirements"
+    arc_dir = proj / ".claude" / "spec" / "archive"
+    req_dir.mkdir(parents=True)
+    arc_dir.mkdir(parents=True)
+
+    (req_dir / "active-spec.md").write_text(
+        "# Active Spec\n\n> 状态：已保存\n> ext_ticket_id: 101\n",
+        encoding="utf-8",
+    )
+    (arc_dir / "old-spec.md").write_text(
+        "# Old Spec\n\n> 状态：已归档\n> ext_ticket_id: 202\n",
+        encoding="utf-8",
+    )
+    service.add_project("proj", proj)
+
+    plg = _create_plugin(
+        tmp_path / "plg-import-sync",
+        name="plg-import-sync",
+        hooks=[
+            {
+                "event": "after_save",
+                "command": ["{python}", "{plugin_dir}/hook.py"],
+                "timeout_seconds": 5,
+                "on_error": "warn",
+            }
+        ],
+        script_body=(
+            "import json, re, sys\n"
+            "from pathlib import Path\n"
+            "payload = json.load(sys.stdin)\n"
+            "action = (payload.get('changes') or {}).get('action')\n"
+            "text = Path(payload['spec']['file_path']).read_text(encoding='utf-8')\n"
+            "m = re.search(r'ext_ticket_id:\\s*(\\d+)', text)\n"
+            "if m:\n"
+            "  tid = m.group(1)\n"
+            "  print(json.dumps({\n"
+            "    'ok': True, 'message': f'{action}:{tid}',\n"
+            "    'ext_links': [{'label': f'#{tid}', 'url': f'https://tracker.local/issues/{tid}'}],\n"
+            "    'ext_data': {'ticket_id': tid, 'last_action': action}\n"
+            "  }))\n"
+            "else:\n"
+            "  print(json.dumps({'ok': True, 'message': ''}))\n"
+        ),
+    )
+    plugins.install(str(plg))
+
+    imp = service.import_project_specs("proj")
+    assert imp["count"] == 2
+
+    active = service.show_spec("active-spec", include_content=False)
+    assert active["ext_data"]["ticket_id"] == "101"
+    assert active["ext_data"]["last_action"] == "import"
+    assert active["ext_links"] == [{"label": "#101", "url": "https://tracker.local/issues/101"}]
+
+    old = service.show_spec("old-spec", include_content=False)
+    assert old["ext_data"]["ticket_id"] == "202"
+    assert old["ext_data"]["last_action"] == "import"
+    assert old["ext_links"] == [{"label": "#202", "url": "https://tracker.local/issues/202"}]

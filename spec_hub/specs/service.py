@@ -75,10 +75,30 @@ class SpecService:
     def list_projects(self) -> list[dict[str, Any]]:
         return self.projects.list_all()
 
-    def import_project_specs(self, project_name: str) -> dict[str, Any]:
-        return import_existing_specs(
+    def import_project_specs(
+        self, project_name: str, *, no_hooks: bool = False
+    ) -> dict[str, Any]:
+        result = import_existing_specs(
             project_name, projects=self.projects, specs=self.specs
         )
+        if no_hooks or not result.get("imported"):
+            return result
+        project = self.projects.require(project_name)
+        for item in result["imported"]:
+            rec = self.specs.get(item["slug"])
+            if not rec:
+                continue
+            self._dispatch_hooks(
+                "after_save",
+                spec=rec,
+                project=project,
+                changes={"action": "import"},
+                no_hooks=False,
+            )
+            refreshed = self.specs.get(item["slug"])
+            if refreshed:
+                item["ext_links"] = refreshed["ext_links"]
+        return result
 
     # ── Incremental File Sync ─────────────────────────────────────────────
 
@@ -550,7 +570,8 @@ class SpecService:
             content = ""
             mtime_ns = rec["file_mtime_ns"]
 
-        ext_data = dict(rec.get("ext_data") or {})
+        latest = self.specs.get(rec["slug"]) or rec
+        ext_data = dict(latest.get("ext_data") or {})
         if from_draft:
             ext_data["archived_from"] = "draft"
             ext_data["exclude_from_search"] = True
