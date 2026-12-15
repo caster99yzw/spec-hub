@@ -17,9 +17,17 @@ from spec_hub import __version__
 from spec_hub.plugins import HookBlockedError, PluginRegistry
 from spec_hub.specs import SpecService
 from spec_hub.storage import HubPaths, resolve_paths
+from spec_hub.verifies import (
+    VerifyScanner,
+    discover_workspace_repos,
+    find_project_verify,
+    parse_csv_names,
+    prepare_verify_output_dir,
+)
 from spec_hub.workbench.prompts import (
     render_create_spec_prompt,
     render_implement_phase_prompt,
+    render_verify_case_prompt,
 )
 from spec_hub.workbench.sessions import SessionManager
 
@@ -96,6 +104,20 @@ class DispatchPhaseReq(BaseModel):
     rows: int = 32
 
 
+class VerifyItemReq(BaseModel):
+    project: str
+    name: str
+
+
+class StartVerifySessionsReq(BaseModel):
+    changed_projects: list[str] = []
+    verifies: list[VerifyItemReq]
+    note: str = ""
+    command: str | None = None
+    cols: int = 120
+    rows: int = 32
+
+
 class PluginInstallReq(BaseModel):
     source: str
     ref: str | None = None
@@ -132,6 +154,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
     def _with_session(sp: dict[str, Any]) -> dict[str, Any]:
         sess = sessions.get_session_for_spec(sp["slug"])
         sp["session"] = sess.to_summary() if sess else None
+        sp["sessions"] = sessions.list_sessions_for_spec(sp["slug"])
         return sp
 
     @app.exception_handler(HookBlockedError)
@@ -556,6 +579,137 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         if not sessions.stop_session(session_id):
             raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
         return {"ok": True, "session_id": session_id}
+
+    # ── Verify Discovery & Parallel Verify Sessions ───────────────────────
+
+    def _workspace_repo_map(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        repos = discover_workspace_repos(
+            spec["project"], spec["project_root_path"], include_verifies=False
+        )
+        return {r["name"]: r for r in repos}
+
+    def _resolve_verify_target_project(
+        spec: dict[str, Any], name: str, ws_map: dict[str, dict[str, Any]]
+    ) -> dict[str, Any]:
+        if name in ws_map:
+            r = ws_map[name]
+            return {
+                "id": spec["project_id"],
+                "name": r["name"],
+                "root_path": r["root_path"],
+            }
+        return service.projects.require(name)
+
+    @app.get("/api/verifies")
+    def list_verifies(projects: str | None = Query(default=None)):
+        scanner = VerifyScanner(service.projects)
+        project_filter = parse_csv_names(projects)
+        try:
+            return scanner.list_grouped_by_project(project_filter or None)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/specs/{slug}/verify-context")
+    def get_spec_verify_context(slug: str):
+        try:
+            spec = service.show_spec(slug, include_content=False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        repos = discover_workspace_repos(
+            spec["project"], spec["project_root_path"], include_verifies=True
+        )
+        return {
+            "spec_slug": spec["slug"],
+            "root_project": spec["project"],
+            "repos": repos,
+        }
+
+    @app.post("/api/specs/{slug}/verify-sessions")
+    def start_verify_sessions(slug: str, req: StartVerifySessionsReq, request: Request):
+        try:
+            spec = service.show_spec(slug, include_content=False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        if not req.verifies:
+            raise HTTPException(status_code=400, detail="At least one verify case is required")
+
+        ws_map = _workspace_repo_map(spec)
+
+        # Validate changed_projects and all requested verify cases before spawning any PTY.
+        try:
+            changed_names = parse_csv_names(req.changed_projects)
+            if changed_names:
+                changed_projects = [
+                    {"name": p["name"], "root_path": p["root_path"]}
+                    for p in (_resolve_verify_target_project(spec, n, ws_map) for n in changed_names)
+                ]
+            else:
+                changed_projects = [
+                    {"name": spec["project"], "root_path": spec["project_root_path"]}
+                ]
+
+            resolved_targets: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for item in req.verifies:
+                v_proj = _resolve_verify_target_project(spec, item.project, ws_map)
+                v_case = find_project_verify(v_proj["name"], v_proj["root_path"], item.name)
+                resolved_targets.append((v_proj, v_case))
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        hook_base = _request_hook_base(request)
+        started_summaries: list[dict[str, Any]] = []
+        started_ids: list[str] = []
+        try:
+            for v_proj, v_case in resolved_targets:
+                output_dir = prepare_verify_output_dir(
+                    v_proj["root_path"], v_case["name"], create=True
+                )
+                prompt = render_verify_case_prompt(
+                    spec=spec,
+                    verify_case=v_case,
+                    verify_project_root=v_proj["root_path"],
+                    changed_projects=changed_projects,
+                    note=req.note,
+                    output_dir=output_dir,
+                )
+                report_path = output_dir / "report.md"
+                kickstart = (
+                    f"请先完整阅读 {v_case['file_path']} 并立即执行本次 Verify 验证，"
+                    f"所有运行产物写入 {output_dir}，并将结论报告写入 {report_path}；"
+                    f"不要自动执行 git commit 或 git push。\r"
+                )
+                sess = sessions.start_session(
+                    project_id=v_proj["id"],
+                    project_name=v_proj["name"],
+                    cwd=v_proj["root_path"],
+                    mode="verify",
+                    label=v_case["title"],
+                    spec_id=spec["id"],
+                    spec_slug=spec["slug"],
+                    command=req.command,
+                    resume=False,
+                    reuse_existing=False,
+                    initial_input=kickstart,
+                    cols=req.cols,
+                    rows=req.rows,
+                    hook_base_url=hook_base,
+                    append_system_prompt=prompt,
+                    output_dir=output_dir,
+                )
+                started_ids.append(sess.session_id)
+                started_summaries.append(sess.to_summary())
+        except Exception as exc:
+            for sid in started_ids:
+                sessions.stop_session(sid)
+            if isinstance(exc, FileNotFoundError):
+                raise HTTPException(status_code=400, detail=str(exc))
+            raise
+
+        return {
+            "spec_slug": spec["slug"],
+            "sessions": started_summaries,
+        }
 
     @app.websocket("/ws/terminal/{session_id}")
     async def ws_terminal(websocket: WebSocket, session_id: str):

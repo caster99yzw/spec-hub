@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -91,7 +90,14 @@ def test_local_plugin_project_scope_ext_links_and_clean_uninstall(tmp_path: Path
     assert plugins.list_all() == []
 
 
-def test_git_plugin_install_and_uninstall_removes_cloned_copy(tmp_path: Path) -> None:
+def test_git_plugin_install_and_uninstall_removes_cloned_copy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tests.fakes import FakeGit
+
+    fake_git = FakeGit()
+    monkeypatch.setattr("spec_hub.plugins.registry._run_git", fake_git.run_registry_git)
+
     paths = resolve_paths(tmp_path / "hub-data")
     plugins = PluginRegistry(paths)
 
@@ -109,16 +115,12 @@ def test_git_plugin_install_and_uninstall_removes_cloned_copy(tmp_path: Path) ->
         ],
         script_body="import json; print(json.dumps({'ok': True, 'message': 'from git'}))\n",
     )
-    subprocess.run(["git", "-C", str(repo_dir), "init", "-b", "main"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "test@local"], check=True)
-    subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "Test"], check=True)
-    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True)
 
     inst = plugins.install(str(repo_dir))
     cloned_dir = Path(inst["plugin"]["path"])
     assert inst["plugin"]["source_type"] == "git"
     assert cloned_dir.exists()
+    assert any("clone" in call for call in fake_git.calls)
 
     uninst = plugins.uninstall("git-demo")
     assert uninst["removed_dir"] is True

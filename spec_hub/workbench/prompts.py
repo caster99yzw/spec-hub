@@ -1,4 +1,4 @@
-"""Prompt template rendering for create-spec and implement-phase Claude sessions."""
+"""Prompt template rendering for create-spec, implement-phase, and verify Claude sessions."""
 
 from __future__ import annotations
 
@@ -64,4 +64,50 @@ def render_implement_phase_prompt(
         .replace("{{FILE_PATH}}", spec["file_path"])
         .replace("{{STATUS}}", spec["status"])
         .replace("{{PHASE_INSTRUCTION}}", phase_block)
+    )
+
+
+def render_verify_case_prompt(
+    *,
+    spec: dict[str, Any],
+    verify_case: dict[str, Any],
+    verify_project_root: str,
+    changed_projects: list[dict[str, Any]] | None = None,
+    note: str = "",
+    output_dir: str | Path | None = None,
+) -> str:
+    template = (PROMPTS_DIR / "verify_case.md").read_text(encoding="utf-8")
+    projects_list = changed_projects or [
+        {
+            "name": spec["project"],
+            "root_path": spec.get("project_root_path", ""),
+        }
+    ]
+    changed_block = "\n".join(
+        f"- `{p['name']}` (`{p['root_path']}`)" if p.get("root_path") else f"- `{p['name']}`"
+        for p in projects_list
+    )
+    resolved_output_dir = (
+        Path(output_dir)
+        if output_dir is not None
+        else Path(verify_project_root) / "outputs" / "verify"
+    )
+    report_path = resolved_output_dir / "report.md"
+    note_text = note.strip() if note and note.strip() else "（无额外补充说明）"
+
+    return (
+        template.replace("{{SLUG}}", spec["slug"])
+        .replace("{{TITLE}}", spec["title"])
+        .replace("{{PROJECT_NAME}}", spec["project"])
+        .replace("{{FILE_PATH}}", spec["file_path"])
+        .replace("{{STATUS}}", spec["status"])
+        .replace("{{CHANGED_PROJECTS}}", changed_block)
+        .replace("{{VERIFY_PROJECT}}", verify_case["project"])
+        .replace("{{VERIFY_PROJECT_ROOT}}", verify_project_root)
+        .replace("{{VERIFY_NAME}}", verify_case["name"])
+        .replace("{{VERIFY_TITLE}}", verify_case["title"])
+        .replace("{{VERIFY_FILE_PATH}}", verify_case["file_path"])
+        .replace("{{VERIFY_OUTPUT_DIR}}", str(resolved_output_dir))
+        .replace("{{VERIFY_REPORT_PATH}}", str(report_path))
+        .replace("{{NOTE}}", note_text)
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -13,9 +14,17 @@ from spec_hub import __version__
 from spec_hub.plugins import HookBlockedError, HookDispatcher, PluginRegistry
 from spec_hub.specs import SpecService
 from spec_hub.storage import resolve_paths
+from spec_hub.verifies import (
+    VERIFY_OUTPUT_DIR_ENV,
+    VerifyScanner,
+    parse_csv_names,
+    parse_verify_ref,
+    prepare_verify_output_dir,
+)
 from spec_hub.workbench.prompts import (
     render_create_spec_prompt,
     render_implement_phase_prompt,
+    render_verify_case_prompt,
 )
 
 
@@ -40,12 +49,18 @@ def _print_error(
     return code
 
 
-def _launch_claude_cli(cwd: str, initial_prompt: str | None = None) -> int:
+def _launch_claude_cli(
+    cwd: str,
+    initial_prompt: str | None = None,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> int:
     claude_bin = shutil.which("claude")
     if not claude_bin:
         raise FileNotFoundError("claude CLI not found in PATH")
     cmd = [claude_bin] + ([initial_prompt] if initial_prompt else [])
-    return subprocess.run(cmd, cwd=cwd).returncode
+    env = {**os.environ, **extra_env} if extra_env else None
+    return subprocess.run(cmd, cwd=cwd, env=env).returncode
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -185,6 +200,37 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sc = sub.add_parser("install-shortcut", help="Create a Spec Hub desktop shortcut icon (Windows)")
     p_sc.add_argument("--json", action="store_true", dest="as_json")
+
+    # ── verify ────────────────────────────────────────────────────────────
+    p_ver = sub.add_parser("verify", help="Discover and run permanent repository verify/*.md cases")
+    p_ver_sub = p_ver.add_subparsers(dest="verify_cmd", required=True)
+
+    p_ver_list = p_ver_sub.add_parser("list", help="List permanent verify/*.md cases")
+    p_ver_list.add_argument(
+        "--project",
+        action="append",
+        default=None,
+        help="Comma-separated project names (repeatable; defaults to all registered projects)",
+    )
+    p_ver_list.add_argument("--json", action="store_true", dest="as_json")
+
+    p_ver_run = p_ver_sub.add_parser("run", help="Launch an independent Verify Claude session for a spec")
+    p_ver_run.add_argument("slug", help="Target spec slug or code (e.g. SPEC-027)")
+    p_ver_run.add_argument(
+        "--verify",
+        required=True,
+        dest="verify_ref",
+        help="Verify case reference in '<project>:<name>' format",
+    )
+    p_ver_run.add_argument(
+        "--changed-projects",
+        action="append",
+        default=None,
+        help="Comma-separated changed project names (defaults to the spec's own project)",
+    )
+    p_ver_run.add_argument("--note", default="", help="Optional supplementary focus/note for verification")
+    p_ver_run.add_argument("--print-prompt", action="store_true")
+    p_ver_run.add_argument("--json", action="store_true", dest="as_json")
 
     # ── plugin ────────────────────────────────────────────────────────────
     p_plg = sub.add_parser("plugin", help="Manage lifecycle hook plugins")
@@ -486,6 +532,73 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"Created desktop shortcut: {res['shortcut']}")
             return 0
+
+        elif cmd == "verify":
+            scanner = VerifyScanner(service.projects)
+            vc = args.verify_cmd
+            if vc == "list":
+                project_filter = parse_csv_names(args.project)
+                res = scanner.list_verifies(project_filter or None)
+                if as_json:
+                    _print_json(res)
+                else:
+                    if not res:
+                        print("No verify cases found.")
+                    for item in res:
+                        print(
+                            f"[{item['project']}] {item['name']} — {item['title']} "
+                            f"({item['file_path']})"
+                        )
+                return 0
+            if vc == "run":
+                spec = service.show_spec(args.slug, include_content=False)
+                v_proj_name, v_case_name = parse_verify_ref(args.verify_ref)
+                verify_proj = service.projects.require(v_proj_name)
+                verify_case = scanner.get_verify(v_proj_name, v_case_name)
+
+                changed_names = parse_csv_names(args.changed_projects)
+                if changed_names:
+                    changed_projects = [
+                        {"name": p["name"], "root_path": p["root_path"]}
+                        for p in (service.projects.require(n) for n in changed_names)
+                    ]
+                else:
+                    changed_projects = [
+                        {"name": spec["project"], "root_path": spec["project_root_path"]}
+                    ]
+
+                dry_run = bool(args.print_prompt or as_json)
+                output_dir = prepare_verify_output_dir(
+                    verify_proj["root_path"],
+                    verify_case["name"],
+                    create=not dry_run,
+                )
+                prompt = render_verify_case_prompt(
+                    spec=spec,
+                    verify_case=verify_case,
+                    verify_project_root=verify_proj["root_path"],
+                    changed_projects=changed_projects,
+                    note=args.note,
+                    output_dir=output_dir,
+                )
+                if dry_run:
+                    payload = {
+                        "slug": spec["slug"],
+                        "verify": verify_case,
+                        "cwd": verify_proj["root_path"],
+                        "output_dir": str(output_dir),
+                        "report_path": str(output_dir / "report.md"),
+                        "changed_projects": changed_projects,
+                        "note": args.note,
+                        "prompt": prompt,
+                    }
+                    _print_json(payload) if as_json else print(prompt)
+                    return 0
+                return _launch_claude_cli(
+                    verify_proj["root_path"],
+                    prompt,
+                    extra_env={VERIFY_OUTPUT_DIR_ENV: str(output_dir)},
+                )
 
         elif cmd == "plugin":
             reg = PluginRegistry(paths)

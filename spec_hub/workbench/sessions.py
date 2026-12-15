@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from spec_hub.storage import SQLiteStore, utc_now_iso
+from spec_hub.verifies import VERIFY_OUTPUT_DIR_ENV
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 WAITING_HINTS = (
@@ -143,10 +144,14 @@ class ClaudeSession:
     spec_slug: str | None
     project_id: int
     project_name: str
-    mode: str  # create | implement
+    mode: str  # create | implement | verify
     cwd: str
     command: str
     pty: Any
+    label: str = ""
+    output_dir: str | None = None
+    report_path: str | None = None
+    terminal_log_path: str | None = None
     claude_session_id: str | None = None
     transcript_path: str | None = None
     resumed: bool = False
@@ -157,6 +162,8 @@ class ClaudeSession:
     active_tool: str | None = None
     last_hook_event: str | None = None
     hook_settings_file: str | None = None
+    stop_report_reminded: bool = False
+    _log_fh: Any = field(default=None, repr=False)
     last_output_ts: float = field(default_factory=time.monotonic)
     created_at: float = field(default_factory=time.time)
     ring_buffer: collections.deque[str] = field(
@@ -169,6 +176,10 @@ class ClaudeSession:
     stop_event: threading.Event = field(default_factory=threading.Event)
     reader_thread: threading.Thread | None = None
     loop: asyncio.AbstractEventLoop | None = None
+
+    @property
+    def is_verify(self) -> bool:
+        return self.mode == "verify"
 
     def _broadcast(self, event: dict[str, Any] | None) -> None:
         with self.lock:
@@ -187,9 +198,17 @@ class ClaudeSession:
             while self.buffer_chars > self.max_buffer_chars and len(self.ring_buffer) > 1:
                 self.buffer_chars -= len(self.ring_buffer.popleft())
             self.last_output_ts = time.monotonic()
+            clean_text: str | None = None
+            if self._log_fh is not None:
+                clean_text = ANSI_ESCAPE_RE.sub("", chunk).replace("\r\n", "\n")
+                try:
+                    self._log_fh.write(clean_text)
+                    self._log_fh.flush()
+                except OSError:
+                    pass
             # Only use heuristic text scanning when official Claude hooks are not active.
             if self.status != "exited" and not self.hook_driven:
-                clean = ANSI_ESCAPE_RE.sub("", chunk).lower()
+                clean = (clean_text if clean_text is not None else ANSI_ESCAPE_RE.sub("", chunk)).lower()
                 self.status = (
                     "waiting" if any(h in clean for h in WAITING_HINTS) else "running"
                 )
@@ -205,6 +224,8 @@ class ClaudeSession:
         end_reason = str(payload.get("reason") or "").strip().lower()
 
         sid_changed = False
+        hook_output: dict[str, Any] | None = None
+        stop_hook_active = bool(payload.get("stop_hook_active"))
         with self.lock:
             if self.status == "exited":
                 return {"sid_changed": False, "status": "exited"}
@@ -239,7 +260,33 @@ class ClaudeSession:
                     self.status = "idle"
                     self.active_tool = None
             elif event_name == "Stop":
-                self.status = "idle"
+                report_missing = False
+                if (
+                    self.is_verify
+                    and self.report_path
+                    and not self.stop_report_reminded
+                    and not stop_hook_active
+                ):
+                    try:
+                        report_ok = (
+                            os.path.isfile(self.report_path)
+                            and os.path.getsize(self.report_path) > 0
+                        )
+                    except OSError:
+                        report_ok = False
+                    if not report_ok:
+                        report_missing = True
+                        self.stop_report_reminded = True
+                        self.status = "running"
+                        hook_output = {
+                            "decision": "block",
+                            "reason": (
+                                "请先将本次验证的结论报告（总体结论 Pass/Fail、关键指标/问题与产物路径）"
+                                f"写入 `{self.report_path}`，然后再结束回复。"
+                            ),
+                        }
+                if not report_missing:
+                    self.status = "idle"
                 self.active_tool = None
             elif event_name == "SessionEnd":
                 # Interactive `/clear` or `/resume` fires SessionEnd while the PTY
@@ -269,12 +316,15 @@ class ClaudeSession:
                 "hook_event": event_name,
             }
         )
-        return {
+        res: dict[str, Any] = {
             "sid_changed": sid_changed,
             "claude_session_id": cur_csid,
             "status": new_status,
             "active_tool": cur_tool,
         }
+        if hook_output is not None:
+            res["hook_output"] = hook_output
+        return res
 
     def compute_live_status(self) -> str:
         with self.lock:
@@ -305,11 +355,20 @@ class ClaudeSession:
 
     def notify_exit(self) -> None:
         settings_file: str | None = None
+        log_fh: Any = None
         with self.lock:
             self.status = "exited"
             self.active_tool = None
             settings_file = self.hook_settings_file
             self.hook_settings_file = None
+            log_fh = self._log_fh
+            self._log_fh = None
+        if log_fh is not None:
+            try:
+                log_fh.flush()
+                log_fh.close()
+            except OSError:
+                pass
         if settings_file:
             try:
                 os.unlink(settings_file)
@@ -341,6 +400,10 @@ class ClaudeSession:
             "project_id": self.project_id,
             "project": self.project_name,
             "mode": self.mode,
+            "label": self.label,
+            "output_dir": self.output_dir,
+            "report_path": self.report_path,
+            "terminal_log_path": self.terminal_log_path,
             "cwd": self.cwd,
             "status": self.compute_live_status(),
             "hook_driven": self.hook_driven,
@@ -358,6 +421,19 @@ def _resolve_default_command() -> str:
     return shutil.which("claude") or shutil.which("cmd.exe") or "cmd.exe"
 
 
+def _spawn_pty(
+    spawn_cmd: str | list[str],
+    *,
+    cwd: str,
+    dimensions: tuple[int, int],
+    env: dict[str, str],
+) -> Any:
+    """Thin seam around ConPTY `PtyProcess.spawn` (replaceable by `FakePtyProcess` in unit tests)."""
+    from winpty import PtyProcess
+
+    return PtyProcess.spawn(spawn_cmd, cwd=cwd, dimensions=dimensions, env=env)
+
+
 class SessionManager:
     """Manages multiple concurrent Claude CLI sessions with clean process teardown."""
 
@@ -365,6 +441,7 @@ class SessionManager:
         self.store = store
         self._sessions: dict[str, ClaudeSession] = {}
         self._spec_session_index: dict[str, str] = {}
+        self._spec_verify_sessions: dict[str, list[str]] = {}
         self._lock = threading.Lock()
         self.server_base_url: str | None = None
         self._snapshot_stop = threading.Event()
@@ -404,9 +481,8 @@ class SessionManager:
 
         if changed or force_persist:
             has_transcript = _claude_session_transcript_exists(real_sid, cwd=session.cwd)
-            # If the user interactively switched via `/resume` (sid changed) or a transcript
-            # exists on disk, persist it as the authoritative resumable session for the spec.
-            persist_to_spec = bool(changed or has_transcript)
+            # Verify sessions must never overwrite `specs.claude_session_id`.
+            persist_to_spec = False if session.is_verify else bool(changed or has_transcript)
             try:
                 self._record_claude_session_id(
                     session.session_id,
@@ -444,15 +520,16 @@ class SessionManager:
         spec_id: int | None,
         project_id: int,
         mode: str,
+        label: str,
         cwd: str,
     ) -> None:
         with self.store.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO sessions(id, spec_id, project_id, mode, cwd, status, claude_session_id, started_at, ended_at)
-                VALUES (?, ?, ?, ?, ?, 'running', ?, ?, NULL)
+                INSERT INTO sessions(id, spec_id, project_id, mode, label, cwd, status, claude_session_id, started_at, ended_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, NULL)
                 """,
-                (session_id, spec_id, project_id, mode, cwd, claude_session_id, utc_now_iso()),
+                (session_id, spec_id, project_id, mode, label, cwd, claude_session_id, utc_now_iso()),
             )
 
     def _record_status(self, session_id: str, status: str, *, ended: bool = False) -> None:
@@ -506,7 +583,10 @@ class SessionManager:
                 """
                 SELECT claude_session_id
                 FROM sessions
-                WHERE spec_id = ? AND claude_session_id IS NOT NULL AND claude_session_id != ''
+                WHERE spec_id = ?
+                  AND mode IN ('create', 'implement')
+                  AND claude_session_id IS NOT NULL
+                  AND claude_session_id != ''
                 ORDER BY started_at DESC
                 LIMIT 30
                 """,
@@ -545,10 +625,14 @@ class SessionManager:
                     or _claude_session_transcript_exists(csid, cwd=session.cwd)
                 )
                 has_activity = event_name in ("UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse")
-                persist_to_spec = bool(
-                    has_activity
-                    or has_transcript
-                    or (event_name == "SessionStart" and bool(result.get("sid_changed")))
+                persist_to_spec = (
+                    False
+                    if session.is_verify
+                    else bool(
+                        has_activity
+                        or has_transcript
+                        or (event_name == "SessionStart" and bool(result.get("sid_changed")))
+                    )
                 )
                 if result.get("sid_changed") or persist_to_spec:
                     self._record_claude_session_id(
@@ -568,6 +652,7 @@ class SessionManager:
         project_name: str,
         cwd: str,
         mode: str = "implement",
+        label: str = "",
         spec_id: int | None = None,
         spec_slug: str | None = None,
         command: str | None = None,
@@ -579,15 +664,16 @@ class SessionManager:
         reuse_existing: bool = True,
         hook_base_url: str | None = None,
         append_system_prompt: str | None = None,
+        output_dir: str | Path | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> ClaudeSession:
-        if reuse_existing and spec_slug:
+        is_verify = mode == "verify"
+        if not is_verify and reuse_existing and spec_slug:
             existing = self.get_session_for_spec(spec_slug)
             if existing and existing.compute_live_status() != "exited":
                 if initial_input:
                     self.submit_line(existing.session_id, initial_input)
                 return existing
-
-        from winpty import PtyProcess
 
         base_cmd = command or _resolve_default_command()
         if not os.path.isdir(cwd):
@@ -598,10 +684,9 @@ class SessionManager:
         session_id = uuid.uuid4().hex[:12]
 
         # Attach deterministic Claude session UUID so next open can `--resume <uuid>`.
-        # Only pass `--resume` if Claude persisted the transcript file for this `cwd`;
-        # otherwise start fresh with `--session-id <uuid>` (real ID is also synced via SessionStart hook).
+        # Verify sessions always launch with a fresh `--session-id` and never `--resume`.
         is_claude_bin = "claude" in os.path.basename(base_cmd).lower()
-        eff_claude_sid = claude_session_id
+        eff_claude_sid = None if is_verify else claude_session_id
         did_resume = False
         hook_settings_file: str | None = None
         spawn_cmd: str | list[str] = base_cmd
@@ -612,7 +697,7 @@ class SessionManager:
                     saved_csid=eff_claude_sid,
                     cwd=cwd,
                 )
-                if resume
+                if (resume and not is_verify)
                 else None
             )
             if resumable_sid:
@@ -645,6 +730,26 @@ class SessionManager:
             env["SPECHUB_HOOK_URL"] = f"{eff_hook_base}/api/sessions/{session_id}/hook"
             env["SPECHUB_SESSION_ID"] = session_id
 
+        resolved_output_dir: str | None = None
+        report_path: str | None = None
+        terminal_log_path: str | None = None
+        log_fh: Any = None
+        if output_dir is not None:
+            out_path = Path(output_dir).expanduser().resolve()
+            out_path.mkdir(parents=True, exist_ok=True)
+            resolved_output_dir = str(out_path)
+            report_path = str(out_path / "report.md")
+            terminal_log_path = str(out_path / "terminal.log")
+            env[VERIFY_OUTPUT_DIR_ENV] = resolved_output_dir
+            try:
+                log_fh = open(terminal_log_path, "a", encoding="utf-8", errors="replace")
+            except OSError:
+                log_fh = None
+
+        if extra_env:
+            for k, v in extra_env.items():
+                env[str(k)] = str(v)
+
         # Allow installed lifecycle plugins to contribute session environment variables
         from spec_hub.plugins import HookDispatcher
 
@@ -652,7 +757,7 @@ class SessionManager:
             event="before_session_start",
             spec={"slug": spec_slug or "", "project": project_name},
             project={"id": project_id, "name": project_name, "root_path": cwd},
-            changes={"mode": mode, "command": base_cmd, "cwd": cwd},
+            changes={"mode": mode, "label": label, "command": base_cmd, "cwd": cwd},
         )
         for hr in hook_results:
             if hr.get("ok") and isinstance(hr.get("env"), dict):
@@ -660,8 +765,13 @@ class SessionManager:
                     env.setdefault(str(k), str(v))
 
         try:
-            pty = PtyProcess.spawn(spawn_cmd, cwd=cwd, dimensions=(rows, cols), env=env)
+            pty = _spawn_pty(spawn_cmd, cwd=cwd, dimensions=(rows, cols), env=env)
         except Exception:
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except OSError:
+                    pass
             if hook_settings_file:
                 try:
                     os.unlink(hook_settings_file)
@@ -676,6 +786,10 @@ class SessionManager:
             project_id=project_id,
             project_name=project_name,
             mode=mode,
+            label=label,
+            output_dir=resolved_output_dir,
+            report_path=report_path,
+            terminal_log_path=terminal_log_path,
             cwd=cwd,
             command=base_cmd,
             pty=pty,
@@ -684,6 +798,7 @@ class SessionManager:
             cols=cols,
             rows=rows,
             hook_settings_file=hook_settings_file,
+            _log_fh=log_fh,
         )
         self._record_start(
             session_id=session_id,
@@ -691,6 +806,7 @@ class SessionManager:
             spec_id=spec_id,
             project_id=project_id,
             mode=mode,
+            label=label,
             cwd=cwd,
         )
 
@@ -704,7 +820,10 @@ class SessionManager:
         with self._lock:
             self._sessions[session_id] = session
             if spec_slug:
-                self._spec_session_index[spec_slug] = session_id
+                if is_verify:
+                    self._spec_verify_sessions.setdefault(spec_slug, []).append(session_id)
+                else:
+                    self._spec_session_index[spec_slug] = session_id
         t.start()
 
         if initial_input:
@@ -739,7 +858,8 @@ class SessionManager:
             try:
                 self._record_status(session.session_id, "exited", ended=True)
                 if (
-                    session.spec_slug
+                    not session.is_verify
+                    and session.spec_slug
                     and session.claude_session_id
                     and _claude_session_transcript_exists(session.claude_session_id, cwd=session.cwd)
                 ):
@@ -760,6 +880,19 @@ class SessionManager:
         with self._lock:
             sid = self._spec_session_index.get(spec_slug)
             return self._sessions.get(sid) if sid else None
+
+    def list_sessions_for_spec(self, spec_slug: str) -> list[dict[str, Any]]:
+        """Return the main session (if any) followed by active verify sessions for `spec_slug`."""
+        with self._lock:
+            ordered: list[ClaudeSession] = []
+            main_sid = self._spec_session_index.get(spec_slug)
+            if main_sid and main_sid in self._sessions:
+                ordered.append(self._sessions[main_sid])
+            for vsid in self._spec_verify_sessions.get(spec_slug, []):
+                vs = self._sessions.get(vsid)
+                if vs is not None:
+                    ordered.append(vs)
+        return [s.to_summary() for s in ordered]
 
     def list_sessions(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -830,6 +963,15 @@ class SessionManager:
             except Exception:
                 pass
         session.notify_exit()
+        if session.is_verify and session.spec_slug:
+            with self._lock:
+                vlist = self._spec_verify_sessions.get(session.spec_slug)
+                if vlist:
+                    remaining = [sid for sid in vlist if sid != session_id]
+                    if remaining:
+                        self._spec_verify_sessions[session.spec_slug] = remaining
+                    else:
+                        self._spec_verify_sessions.pop(session.spec_slug, None)
         try:
             self._record_status(session_id, "exited", ended=True)
         except Exception:

@@ -1,8 +1,8 @@
-# Spec Hub (`v0.2.2`)
+# Spec Hub (`v0.3.0`)
 
 CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工作台与声明式生命周期插件系统。
 
-> 当前版本：**v0.2.2**
+> 当前版本：**v0.3.0**
 
 ## 设计边界与脱敏约束
 
@@ -31,11 +31,13 @@ spec-hub/
 ├── spec_hub/
 │   ├── projects/     # 项目工作区注册、删除与存量 .claude/spec/ 导入
 │   ├── specs/        # Spec Markdown 文档解析/规范化写回、FTS5 检索仓储与生命周期服务
-│   ├── workbench/    # 127.0.0.1 双栏工作台、pywebview 桌面壳、多并发 ConPTY 会话与离线静态资源
+│   ├── verifies/     # 仓库级常驻 verify/*.md 扫描、递归子仓 Git Diff 检测与产物目录管理
+│   ├── workbench/    # 127.0.0.1 双栏工作台、pywebview 桌面壳、单 Spec 多页签 ConPTY 会话与离线静态资源
 │   ├── plugins/      # 声明式 plugin.json 清单、插件安装/卸载/作用域与生命周期 Hook 调度
 │   ├── storage/      # data/ 目录解析与 SQLite + FTS5 trigram 迁移管理
 │   └── cli.py        # 全局 CLI `spechub`（全命令支持 `--json`）
-├── tests/            # 按业务场景组织的测试（项目接入、Spec 生命周期、工作台并发会话、生命周期插件）
+├── tests/            # 单元测试（快速、逻辑正确，使用进程内 FakeGit / FakePtyProcess）
+├── verify/           # Spec Hub 自身常驻 E2E 验证规范与 Playwright + ConPTY 脚本（日常 pytest 不执行）
 └── data/             # 运行期数据（.gitignore 排除，不污染核心源码）
 ```
 
@@ -64,6 +66,9 @@ spec-hub/
   - `spechub claude <slug> [--phase P1]`
   - `spechub create-session --project <P> [--query "..."]`
   - `spechub ui [--port 8770]` / `spechub desktop` / `spechub install-shortcut`
+- **仓库级常驻验证（Verify）**
+  - `spechub verify list [--project P1,P2] [--json]`
+  - `spechub verify run <slug> --verify <project>:<name> [--changed-projects P1,P2] [--note "..."] [--print-prompt] [--json]`
 - **生命周期插件**
   - `spechub plugin install <local_dir_or_git_url> [--ref R] [--projects P1,P2]`
   - `spechub plugin uninstall <name>`

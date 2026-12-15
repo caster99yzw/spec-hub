@@ -6,7 +6,7 @@
   <title>Spec Hub</title>
   <link rel="icon" type="image/x-icon" href="/static/spechub.ico" />
   <link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
-  <link rel="stylesheet" href="/static/style.css?v=13" />
+  <link rel="stylesheet" href="/static/style.css?v=15" />
 </head>
 <body>
   <div id="app" class="shell">
@@ -151,12 +151,10 @@
         <!-- Adaptive Body: Agent (left) + Doc (right), toggled independently -->
         <section id="workspace-body" class="workspace-body view-doc">
           <div id="terminal-pane" class="pane terminal-pane">
-            <div class="pane-header">
-              <div class="session-pill">
-                <span id="term-status-dot" class="status-dot dot-none"></span>
-                <span id="term-status-text" class="session-label">Claude 未启动</span>
-              </div>
+            <div class="pane-header terminal-tabs-header">
+              <div id="terminal-tabs" class="terminal-tabs" role="tablist" aria-label="终端会话页签"></div>
               <div class="pane-tools">
+                <button id="btn-open-verify" type="button" class="btn btn-ghost btn-sm" title="为当前 Spec 开启独立 Verify 验证页签">+ 验证</button>
                 <button id="btn-start-session" class="btn btn-primary btn-sm hidden">启动 Claude</button>
                 <button id="btn-stop-session" class="btn btn-danger btn-sm hidden">结束会话</button>
               </div>
@@ -270,6 +268,45 @@
     </div>
   </div>
 
+  <!-- Launch Verify Modal -->
+  <div id="verify-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card verify-modal-card">
+      <header class="modal-header">
+        <h3>验证</h3>
+        <button id="btn-close-verify" class="icon-btn" title="关闭 (Esc)">
+          <svg viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <div class="form-row">
+          <div class="related-header">
+            <label>改动项目</label>
+            <button id="btn-refresh-verify-diff" type="button" class="verify-refresh-btn" title="重新检测 Git 改动">刷新</button>
+          </div>
+          <div id="verify-projects-list" class="verify-projects-grid"></div>
+        </div>
+        <div class="form-row">
+          <label>验证项</label>
+          <div id="verify-cases-list" class="verify-cases-list"></div>
+        </div>
+        <div class="form-row">
+          <label for="verify-note">补充说明</label>
+          <textarea
+            id="verify-note"
+            class="field"
+            rows="2"
+            placeholder="可选，填写本次关注的重点..."
+          ></textarea>
+        </div>
+      </div>
+      <footer class="modal-footer">
+        <button id="btn-cancel-verify" type="button" class="btn btn-ghost">取消</button>
+        <button id="btn-launch-verify" type="button" class="btn btn-primary" disabled>启动验证</button>
+      </footer>
+    </div>
+  </div>
+
   <!-- Ctrl+K Quick Search Palette -->
   <div id="palette-modal" class="modal hidden">
     <div class="modal-backdrop"></div>
@@ -285,6 +322,6 @@
   <script src="/static/vendor/marked/marked.min.js"></script>
   <script src="/static/vendor/xterm/xterm.js"></script>
   <script src="/static/vendor/xterm/addon-fit.js"></script>
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

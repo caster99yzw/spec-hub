@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from spec_hub.storage import resolve_paths
 from spec_hub.workbench import create_app
+from tests.fakes import FakePtyProcess
+
+
+@pytest.fixture(autouse=True)
+def _use_fake_pty(monkeypatch) -> None:
+    """Use in-process FakePtyProcess in fast unit tests (real ConPTY is covered in `verify/e2e/`)."""
+    monkeypatch.setattr("spec_hub.workbench.sessions._spawn_pty", FakePtyProcess.spawn)
 
 
 def _shell_cmd() -> str:
@@ -169,57 +178,43 @@ def test_claude_hook_state_machine_and_authoritative_session_id_sync(tmp_path: P
         assert spec_switched["claude_session_id"] == switched_uuid
 
 
-def test_hook_bridge_handles_utf8_chinese_stdin_without_pythonutf8() -> None:
-    import http.server
-    import os
-    import subprocess
-    import threading
+def test_hook_bridge_handles_utf8_chinese_stdin_without_pythonutf8(monkeypatch) -> None:
+    from spec_hub.workbench import hook_bridge
 
     received: list[dict] = []
 
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length).decode("utf-8")
-            received.append(json.loads(body))
-            self.send_response(200)
-            self.end_headers()
+    class _FakeResp:
+        def __enter__(self):
+            return self
 
-        def log_message(self, *_args) -> None:
-            return
+        def __exit__(self, *_args):
+            return False
 
-    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+        def read(self) -> bytes:
+            return b'{"ok": true}'
 
-    bridge = Path(__file__).resolve().parent.parent / "spec_hub" / "workbench" / "hook_bridge.py"
-    env = os.environ.copy()
-    env.pop("PYTHONUTF8", None)
-    env.pop("PYTHONIOENCODING", None)
-    env["SPECHUB_HOOK_URL"] = f"http://127.0.0.1:{port}/api/sessions/s1/hook"
+    def _fake_urlopen(req, timeout=1.5):
+        received.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResp()
 
     # Odd-byte UTF-8 Chinese text ("中" = 3 bytes) used to trigger Windows GBK surrogate errors.
     payload = json.dumps(
         {"hook_event_name": "UserPromptSubmit", "prompt": "中"}, ensure_ascii=False
     ).encode("utf-8")
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(bridge)],
-            input=payload,
-            capture_output=True,
-            env=env,
-            timeout=10,
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
 
-    assert proc.returncode == 0
-    assert proc.stderr == b""
+    fake_stdin = io.TextIOWrapper(io.BytesIO(payload), encoding="gbk", errors="strict")
+    fake_stdout = io.TextIOWrapper(io.BytesIO(), encoding="gbk", errors="strict")
+
+    monkeypatch.setenv("SPECHUB_HOOK_URL", "http://127.0.0.1:8770/api/sessions/s1/hook")
+    monkeypatch.setattr(hook_bridge.sys, "stdin", fake_stdin)
+    monkeypatch.setattr(hook_bridge.sys, "stdout", fake_stdout)
+    monkeypatch.setattr(hook_bridge.urllib.request, "urlopen", _fake_urlopen)
+
+    assert hook_bridge.main() == 0
     assert len(received) == 1
     assert received[0]["hook_event_name"] == "UserPromptSubmit"
     assert received[0]["prompt"] == "中"
+    assert fake_stdout.buffer.getvalue() == b""
 
 
 def test_session_end_clear_keeps_live_pty_and_dispatch_phase_reuses_session(tmp_path: Path) -> None:
@@ -265,3 +260,307 @@ def test_session_end_clear_keeps_live_pty_and_dispatch_phase_reuses_session(tmp_
         assert body["session"]["session_id"] == sid
         assert body["session"]["claude_session_id"] == new_uuid
         assert body["status"] == "in_progress"
+
+
+def test_sqlite_sessions_migration_adds_verify_mode_and_label_losslessly(tmp_path: Path) -> None:
+    import sqlite3
+
+    from spec_hub.storage import SQLiteStore
+
+    paths = resolve_paths(tmp_path / "legacy-data")
+    conn = sqlite3.connect(str(paths.db_path))
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            root_path TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE specs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL DEFAULT 'SPEC-001',
+            slug TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            status TEXT NOT NULL CHECK(status IN ('draft', 'saved', 'in_progress', 'done', 'archived')),
+            storage_mode TEXT NOT NULL CHECK(storage_mode IN ('central', 'linked')),
+            file_path TEXT NOT NULL,
+            phases_json TEXT NOT NULL DEFAULT '[]',
+            ext_data_json TEXT NOT NULL DEFAULT '{}',
+            claude_session_id TEXT,
+            doc_date TEXT NOT NULL DEFAULT '',
+            file_mtime_ns INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            archived_at TEXT
+        );
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            spec_id INTEGER REFERENCES specs(id) ON DELETE SET NULL,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            mode TEXT NOT NULL CHECK(mode IN ('create', 'implement')),
+            cwd TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('running', 'waiting', 'idle', 'exited')),
+            claude_session_id TEXT,
+            started_at TEXT NOT NULL,
+            ended_at TEXT
+        );
+        INSERT INTO projects(id, name, root_path, created_at) VALUES (1, 'p1', '/tmp/p1', '2026-12-01T00:00:00+00:00');
+        INSERT INTO sessions(id, spec_id, project_id, mode, cwd, status, claude_session_id, started_at)
+        VALUES ('legacy-s1', NULL, 1, 'implement', '/tmp/p1', 'exited', 'old-uuid', '2026-12-01T00:00:00+00:00');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # First init migrates; second init verifies idempotency
+    store = SQLiteStore(paths)
+    store = SQLiteStore(paths)
+
+    with store.connect() as c:
+        legacy = c.execute("SELECT * FROM sessions WHERE id = 'legacy-s1'").fetchone()
+        assert legacy is not None
+        assert legacy["mode"] == "implement"
+        assert legacy["label"] == ""
+        assert legacy["claude_session_id"] == "old-uuid"
+
+        c.execute(
+            """
+            INSERT INTO sessions(id, spec_id, project_id, mode, label, cwd, status, claude_session_id, started_at)
+            VALUES ('verify-s1', NULL, 1, 'verify', 'E2E 回归', '/tmp/p1', 'running', 'v-uuid', '2026-12-15T00:00:00+00:00')
+            """
+        )
+        vrow = c.execute("SELECT * FROM sessions WHERE id = 'verify-s1'").fetchone()
+        assert vrow["mode"] == "verify"
+        assert vrow["label"] == "E2E 回归"
+
+
+def test_parallel_verify_sessions_isolation_logging_stop_guard_and_cleanup(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    proj_a = tmp_path / "proj-a"
+    proj_b = tmp_path / "proj-b"
+    (proj_a / "verify").mkdir(parents=True)
+    (proj_b / "verify").mkdir(parents=True)
+    (proj_a / "verify" / "smoke.md").write_text("# Smoke 检查\n\n执行冒烟测试。\n", encoding="utf-8")
+    (proj_b / "verify" / "perf.md").write_text("# 性能回归\n\n执行性能测试。\n", encoding="utf-8")
+
+    app = create_app(resolve_paths(tmp_path / "hub-data"))
+
+    with TestClient(app) as client:
+        assert client.post("/api/projects", json={"name": "proj-a", "root_path": str(proj_a)}).status_code == 200
+        assert client.post("/api/projects", json={"name": "proj-b", "root_path": str(proj_b)}).status_code == 200
+        assert client.post(
+            "/api/specs",
+            json={"slug": "multi-tab-spec", "project": "proj-a", "title": "多页签并行验证"},
+        ).status_code == 200
+
+        # GET /api/verifies returns cases grouped by project
+        grouped = client.get("/api/verifies", params={"projects": "proj-a,proj-b"})
+        assert grouped.status_code == 200
+        gdata = grouped.json()
+        assert [g["project"] for g in gdata] == ["proj-a", "proj-b"]
+        assert [v["name"] for v in gdata[0]["verifies"]] == ["smoke"]
+        assert [v["name"] for v in gdata[1]["verifies"]] == ["perf"]
+
+        # Start main session and sync its authoritative Claude session UUID
+        main_sess = client.post(
+            "/api/specs/multi-tab-spec/session",
+            json={"command": _shell_cmd()},
+        ).json()
+        main_sid = main_sess["session_id"]
+        main_uuid = "11111111-aaaa-bbbb-cccc-000000000001"
+        assert (
+            client.post(
+                f"/api/sessions/{main_sid}/hook",
+                json={"hook_event_name": "SessionStart", "session_id": main_uuid},
+            ).status_code
+            == 200
+        )
+        assert client.get("/api/specs/multi-tab-spec").json()["claude_session_id"] == main_uuid
+
+        # Launch 2 parallel verify sessions in different project directories
+        v_resp = client.post(
+            "/api/specs/multi-tab-spec/verify-sessions",
+            json={
+                "changed_projects": ["proj-a", "proj-b"],
+                "verifies": [
+                    {"project": "proj-a", "name": "smoke"},
+                    {"project": "proj-b", "name": "perf"},
+                ],
+                "note": "重点核查日志",
+                "command": _shell_cmd(),
+            },
+        )
+        assert v_resp.status_code == 200
+        v_list = v_resp.json()["sessions"]
+        assert len(v_list) == 2
+        v1, v2 = v_list[0], v_list[1]
+        assert v1["mode"] == "verify" and v1["label"] == "Smoke 检查"
+        assert v2["mode"] == "verify" and v2["label"] == "性能回归"
+        assert Path(v1["cwd"]).resolve() == proj_a.resolve()
+        assert Path(v2["cwd"]).resolve() == proj_b.resolve()
+        assert v1["output_dir"] and Path(v1["output_dir"]).is_dir()
+        assert v2["output_dir"] and Path(v2["output_dir"]).is_dir()
+        assert v1["report_path"] == str(Path(v1["output_dir"]) / "report.md")
+        assert v1["terminal_log_path"] == str(Path(v1["output_dir"]) / "terminal.log")
+
+        # Spec detail & list responses include both `session` (main) and `sessions` (main + 2 verify)
+        spec_detail = client.get("/api/specs/multi-tab-spec").json()
+        assert spec_detail["session"]["session_id"] == main_sid
+        assert [s["session_id"] for s in spec_detail["sessions"]] == [
+            main_sid,
+            v1["session_id"],
+            v2["session_id"],
+        ]
+        specs_list = client.get("/api/specs").json()
+        listed_item = next(s for s in specs_list if s["slug"] == "multi-tab-spec")
+        assert len(listed_item["sessions"]) == 3
+
+        # Independent Hook state updates + verify sessions NEVER overwrite specs.claude_session_id
+        v1_uuid = "22222222-aaaa-bbbb-cccc-000000000002"
+        v2_uuid = "33333333-aaaa-bbbb-cccc-000000000003"
+        assert client.post(
+            f"/api/sessions/{v1['session_id']}/hook",
+            json={"hook_event_name": "SessionStart", "session_id": v1_uuid},
+        ).status_code == 200
+        assert client.post(
+            f"/api/sessions/{v1['session_id']}/hook",
+            json={"hook_event_name": "PermissionRequest", "tool_name": "Bash"},
+        ).json()["status"] == "waiting"
+
+        assert client.post(
+            f"/api/sessions/{v2['session_id']}/hook",
+            json={"hook_event_name": "UserPromptSubmit", "session_id": v2_uuid},
+        ).json()["status"] == "running"
+
+        assert client.post(
+            f"/api/sessions/{main_sid}/hook",
+            json={"hook_event_name": "Stop"},
+        ).json()["status"] == "idle"
+
+        # Even PID file snapshot on a verify session must NOT overwrite specs.claude_session_id
+        v1_obj = app.state.sessions.get_session(v1["session_id"])
+        assert v1_obj is not None
+        with patch(
+            "spec_hub.workbench.sessions._read_claude_pid_session_file",
+            return_value={"pid": getattr(v1_obj.pty, "pid", 0), "sessionId": "99999999-aaaa-bbbb-cccc-000000000009"},
+        ):
+            app.state.sessions.sync_session_from_pid_file(v1_obj, force_persist=True)
+
+        spec_after_hooks = client.get("/api/specs/multi-tab-spec").json()
+        assert spec_after_hooks["claude_session_id"] == main_uuid
+        statuses = {s["session_id"]: s["status"] for s in spec_after_hooks["sessions"]}
+        assert statuses == {
+            main_sid: "idle",
+            v1["session_id"]: "waiting",
+            v2["session_id"]: "running",
+        }
+
+        # resolve_resumable_claude_session_id must ignore verify sessions in DB
+        with patch(
+            "spec_hub.workbench.sessions._claude_session_transcript_exists",
+            side_effect=lambda sid, cwd=None: sid in (v1_uuid, v2_uuid),
+        ):
+            assert (
+                app.state.sessions.resolve_resumable_claude_session_id(
+                    spec_id=spec_after_hooks["id"],
+                    saved_csid=None,
+                    cwd=str(proj_a),
+                )
+                is None
+            )
+
+        # Layer 2: Verify PTY output is teed (ANSI-stripped) to <output_dir>/terminal.log
+        with client.websocket_connect(f"/ws/terminal/{v1['session_id']}") as ws_v1:
+            ws_v1.send_text(json.dumps({"type": "input", "data": "echo VERIFY_LOG_MARKER\r\n"}))
+            seen = ""
+            deadline = time.time() + 5.0
+            while time.time() < deadline and "VERIFY_LOG_MARKER" not in seen:
+                msg = json.loads(ws_v1.receive_text())
+                if msg.get("type") == "output":
+                    seen += msg["data"]
+            assert "VERIFY_LOG_MARKER" in seen
+
+        tlog = Path(v1["terminal_log_path"]).read_text(encoding="utf-8")
+        assert "VERIFY_LOG_MARKER" in tlog
+
+        # Layer 3: Stop hook blocks ONCE if report.md is missing, then allows on retry
+        stop_v1_first = client.post(
+            f"/api/sessions/{v1['session_id']}/hook",
+            json={"hook_event_name": "Stop"},
+        ).json()
+        assert stop_v1_first["status"] == "running"
+        assert stop_v1_first["hook_output"]["decision"] == "block"
+        assert v1["report_path"] in stop_v1_first["hook_output"]["reason"]
+
+        stop_v1_second = client.post(
+            f"/api/sessions/{v1['session_id']}/hook",
+            json={"hook_event_name": "Stop"},
+        ).json()
+        assert stop_v1_second["status"] == "idle"
+        assert "hook_output" not in stop_v1_second
+
+        # When report.md already exists, Stop hook allows immediately without blocking
+        Path(v2["report_path"]).write_text("# 验证报告\n\n结论：Pass\n", encoding="utf-8")
+        stop_v2 = client.post(
+            f"/api/sessions/{v2['session_id']}/hook",
+            json={"hook_event_name": "Stop"},
+        ).json()
+        assert stop_v2["status"] == "idle"
+        assert "hook_output" not in stop_v2
+
+        # Stopping Verify #1 removes it from spec's active sessions list without affecting main or Verify #2
+        assert client.delete(f"/api/sessions/{v1['session_id']}").status_code == 200
+        after_close = client.get("/api/specs/multi-tab-spec").json()
+        assert [s["session_id"] for s in after_close["sessions"]] == [main_sid, v2["session_id"]]
+        assert after_close["session"]["session_id"] == main_sid
+        assert after_close["session"]["status"] == "idle"
+
+    # Server teardown cleanly exits ALL sessions (main + verify) with zero live PTYs
+    for sess in app.state.sessions.list_sessions():
+        assert sess["status"] == "exited"
+    for sess_obj in app.state.sessions._sessions.values():
+        assert not sess_obj.pty.isalive()
+
+
+def test_hook_bridge_forwards_hook_output_json_in_utf8(monkeypatch) -> None:
+    from spec_hub.workbench import hook_bridge
+
+    resp_bytes = json.dumps(
+        {
+            "ok": True,
+            "status": "running",
+            "hook_output": {
+                "decision": "block",
+                "reason": "请先写入 report.md 结论报告",
+            },
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self) -> bytes:
+            return resp_bytes
+
+    fake_stdin = io.TextIOWrapper(io.BytesIO(b'{"hook_event_name":"Stop"}'), encoding="gbk")
+    fake_stdout = io.TextIOWrapper(io.BytesIO(), encoding="gbk")
+
+    monkeypatch.setenv("SPECHUB_HOOK_URL", "http://127.0.0.1:8770/api/sessions/v1/hook")
+    monkeypatch.setattr(hook_bridge.sys, "stdin", fake_stdin)
+    monkeypatch.setattr(hook_bridge.sys, "stdout", fake_stdout)
+    monkeypatch.setattr(hook_bridge.urllib.request, "urlopen", lambda req, timeout=1.5: _FakeResp())
+
+    assert hook_bridge.main() == 0
+    forwarded = json.loads(fake_stdout.buffer.getvalue().decode("utf-8"))
+    assert forwarded["decision"] == "block"
+    assert "report.md" in forwarded["reason"]

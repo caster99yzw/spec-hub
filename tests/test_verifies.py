@@ -1,0 +1,414 @@
+"""Unit tests for permanent repository `verify/*.md` scanner, prompts, and CLI."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from spec_hub.cli import main as cli_main
+from spec_hub.projects import ProjectRegistry
+from spec_hub.storage import SQLiteStore, resolve_paths
+from spec_hub.verifies import (
+    VERIFY_OUTPUT_DIR_ENV,
+    VerifyScanner,
+    discover_workspace_repos,
+    extract_verify_title,
+    list_project_verifies,
+    parse_verify_ref,
+    prepare_verify_output_dir,
+)
+from spec_hub.workbench.prompts import render_verify_case_prompt
+
+
+def _run_json(data_dir: Path, *args: str, capsys) -> tuple[int, dict | list]:
+    code = cli_main(["--data-dir", str(data_dir), *args, "--json"])
+    out = capsys.readouterr().out
+    return code, json.loads(out)
+
+
+def test_list_project_verifies_parses_titles_filters_entries_and_handles_missing_dir(
+    tmp_path: Path,
+) -> None:
+    # Missing verify/ directory returns empty list without raising
+    empty_proj = tmp_path / "no-verify-proj"
+    empty_proj.mkdir()
+    assert list_project_verifies("no-verify-proj", empty_proj) == []
+
+    # Populated verify/ directory with edge cases
+    proj = tmp_path / "demo-proj"
+    vdir = proj / "verify"
+    vdir.mkdir(parents=True)
+
+    # Normal H1 title
+    (vdir / "b-smoke.md").write_text(
+        "# 端到端冒烟验证\n\n运行完整流程并检查输出。\n",
+        encoding="utf-8",
+    )
+    # UTF-8 BOM + code fence containing `# comment` before real H1
+    (vdir / "a-perf.md").write_text(
+        "﻿```bash\n# not a heading\necho hi\n```\n\n# 性能回归检查\n",
+        encoding="utf-8",
+    )
+    # No H1 (only H2) -> fallback to filename stem
+    (vdir / "c-no-title.md").write_text(
+        "## 仅二级标题\n\n没有一级标题时回退文件名。\n",
+        encoding="utf-8",
+    )
+    # Non-.md files and subdirectories (even one ending with .md) must be ignored
+    (vdir / "helper.py").write_text("print('ignore me')\n", encoding="utf-8")
+    (vdir / "notes.txt").write_text("# ignore me\n", encoding="utf-8")
+    sub_e2e = vdir / "e2e"
+    sub_e2e.mkdir()
+    (sub_e2e / "nested.md").write_text("# Nested Should Ignore\n", encoding="utf-8")
+    (vdir / "fake-dir.md").mkdir()
+
+    cases = list_project_verifies("demo-proj", proj)
+    assert [c["name"] for c in cases] == ["a-perf", "b-smoke", "c-no-title"]
+    assert [c["title"] for c in cases] == ["性能回归检查", "端到端冒烟验证", "c-no-title"]
+    assert all(c["project"] == "demo-proj" for c in cases)
+    assert cases[0]["file_path"] == str((vdir / "a-perf.md").resolve())
+    assert extract_verify_title(vdir / "missing.md") == "missing"
+
+
+def test_parse_verify_ref_and_scanner_filtering(tmp_path: Path) -> None:
+    assert parse_verify_ref("spec-hub:workbench-e2e") == ("spec-hub", "workbench-e2e")
+    assert parse_verify_ref(" spec-hub : workbench-e2e.md ") == ("spec-hub", "workbench-e2e")
+
+    for bad in ("", "no-colon", ":only-name", "only-proj:", "proj:.md"):
+        with pytest.raises(ValueError):
+            parse_verify_ref(bad)
+
+    hub_data = tmp_path / "hub-data"
+    store = SQLiteStore(resolve_paths(hub_data))
+    registry = ProjectRegistry(store)
+
+    p1 = tmp_path / "alpha"
+    (p1 / "verify").mkdir(parents=True)
+    (p1 / "verify" / "ui-e2e.md").write_text("# Alpha UI E2E\n", encoding="utf-8")
+
+    p2 = tmp_path / "beta"
+    p2.mkdir()  # no verify/ directory
+
+    p3 = tmp_path / "gamma"
+    (p3 / "verify").mkdir(parents=True)
+    (p3 / "verify" / "fs-suite.md").write_text("# Gamma FS Suite\n", encoding="utf-8")
+
+    registry.register("alpha", p1)
+    registry.register("beta", p2)
+    registry.register("gamma", p3)
+
+    scanner = VerifyScanner(registry)
+
+    all_cases = scanner.list_verifies()
+    assert [(c["project"], c["name"]) for c in all_cases] == [
+        ("alpha", "ui-e2e"),
+        ("gamma", "fs-suite"),
+    ]
+
+    filtered = scanner.list_verifies(["gamma,alpha", "alpha"])
+    assert [(c["project"], c["name"]) for c in filtered] == [
+        ("gamma", "fs-suite"),
+        ("alpha", "ui-e2e"),
+    ]
+
+    grouped = scanner.list_grouped_by_project(["alpha,beta"])
+    assert [g["project"] for g in grouped] == ["alpha", "beta"]
+    assert len(grouped[0]["verifies"]) == 1
+    assert grouped[1]["verifies"] == []
+
+    found = scanner.get_verify("alpha", "ui-e2e.md")
+    assert found["title"] == "Alpha UI E2E"
+
+    with pytest.raises(FileNotFoundError):
+        scanner.get_verify("alpha", "does-not-exist")
+
+    with pytest.raises(KeyError):
+        scanner.get_verify("unknown-proj", "ui-e2e")
+
+
+def test_render_verify_prompts_inject_required_context_and_conventions(tmp_path: Path) -> None:
+    proj_a = tmp_path / "repo-a"
+    proj_b = tmp_path / "repo-b"
+    verify_file = proj_b / "verify" / "workbench-e2e.md"
+
+    spec = {
+        "slug": "verify-tabs",
+        "title": "多页签并行验证",
+        "project": "repo-a",
+        "project_root_path": str(proj_a),
+        "file_path": str(tmp_path / "data" / "specs" / "repo-a" / "verify-tabs.md"),
+        "status": "in_progress",
+    }
+    verify_case = {
+        "project": "repo-b",
+        "name": "workbench-e2e",
+        "title": "工作台端到端验证",
+        "file_path": str(verify_file),
+    }
+
+    run_dir = prepare_verify_output_dir(
+        proj_b,
+        "workbench-e2e",
+        timestamp=datetime(2026, 12, 15, 14, 30, 0),
+        create=True,
+    )
+    assert run_dir.exists() and run_dir.is_dir()
+    assert run_dir == (proj_b / "outputs" / "verify" / "20261215-143000-workbench-e2e").resolve()
+
+    # Same-second parallel run gets a unique suffix without colliding
+    run_dir_2 = prepare_verify_output_dir(
+        proj_b,
+        "workbench-e2e",
+        timestamp=datetime(2026, 12, 15, 14, 30, 0),
+        create=True,
+    )
+    assert run_dir_2 == (proj_b / "outputs" / "verify" / "20261215-143000-workbench-e2e-2").resolve()
+
+    # Preview mode (`create=False`) does not touch the filesystem
+    dry_dir = prepare_verify_output_dir(
+        proj_b,
+        "dry-case",
+        timestamp=datetime(2026, 12, 15, 14, 30, 0),
+        create=False,
+    )
+    assert not dry_dir.exists()
+
+    run_prompt = render_verify_case_prompt(
+        spec=spec,
+        verify_case=verify_case,
+        verify_project_root=str(proj_b),
+        changed_projects=[
+            {"name": "repo-a", "root_path": str(proj_a)},
+            {"name": "repo-b", "root_path": str(proj_b)},
+        ],
+        note="重点检查零清屏切换与日志报错",
+        output_dir=run_dir,
+    )
+    assert "verify-tabs" in run_prompt
+    assert spec["file_path"] in run_prompt
+    assert str(proj_a) in run_prompt
+    assert str(proj_b) in run_prompt
+    assert str(verify_file) in run_prompt
+    assert str(run_dir) in run_prompt
+    assert str(run_dir / "report.md") in run_prompt
+    assert VERIFY_OUTPUT_DIR_ENV in run_prompt
+    assert "重点检查零清屏切换与日志报错" in run_prompt
+    assert "git commit" in run_prompt and "git push" in run_prompt
+
+
+def test_cli_verify_list_and_run(tmp_path: Path, capsys, monkeypatch) -> None:
+    hub_data = tmp_path / "hub-data"
+    proj_main = tmp_path / "proj-main"
+    proj_dep = tmp_path / "proj-dep"
+    proj_empty = tmp_path / "proj-empty"
+    (proj_main / "verify").mkdir(parents=True)
+    (proj_dep / "verify").mkdir(parents=True)
+    proj_empty.mkdir()
+
+    v_main = proj_main / "verify" / "e2e-check.md"
+    v_main.write_text("# 主仓 E2E 验证\n\n步骤一...\n", encoding="utf-8")
+    v_dep = proj_dep / "verify" / "perf-check.md"
+    v_dep.write_text("# 依赖仓性能检查\n\n步骤一...\n", encoding="utf-8")
+
+    assert _run_json(hub_data, "project", "add", "proj-main", str(proj_main), capsys=capsys)[0] == 0
+    assert _run_json(hub_data, "project", "add", "proj-dep", str(proj_dep), capsys=capsys)[0] == 0
+    assert _run_json(hub_data, "project", "add", "proj-empty", str(proj_empty), capsys=capsys)[0] == 0
+
+    code, created = _run_json(
+        hub_data,
+        "new",
+        "demo-feature",
+        "--project",
+        "proj-main",
+        "--title",
+        "演示功能",
+        "--no-hooks",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert created["slug"] == "demo-feature"
+
+    # `spechub verify list --json` across all projects
+    code, listed = _run_json(hub_data, "verify", "list", capsys=capsys)
+    assert code == 0
+    assert [(i["project"], i["name"], i["title"]) for i in listed] == [
+        ("proj-dep", "perf-check", "依赖仓性能检查"),
+        ("proj-main", "e2e-check", "主仓 E2E 验证"),
+    ]
+
+    # Empty project returns [] safely
+    code, empty_listed = _run_json(
+        hub_data, "verify", "list", "--project", "proj-empty", capsys=capsys
+    )
+    assert code == 0
+    assert empty_listed == []
+
+    # Comma-separated project filter
+    code, subset = _run_json(
+        hub_data, "verify", "list", "--project", "proj-main,proj-empty", capsys=capsys
+    )
+    assert code == 0
+    assert [i["name"] for i in subset] == ["e2e-check"]
+
+    # `spechub verify run --json` with cross-project verify and changed projects
+    code, run_payload = _run_json(
+        hub_data,
+        "verify",
+        "run",
+        "demo-feature",
+        "--verify",
+        "proj-dep:perf-check",
+        "--changed-projects",
+        "proj-main,proj-dep",
+        "--note",
+        "检查 P95 延迟",
+        capsys=capsys,
+    )
+    assert code == 0
+    assert run_payload["slug"] == "demo-feature"
+    assert run_payload["cwd"] == str(proj_dep.resolve())
+    assert run_payload["verify"]["file_path"] == str(v_dep.resolve())
+    assert [p["name"] for p in run_payload["changed_projects"]] == ["proj-main", "proj-dep"]
+    assert "检查 P95 延迟" in run_payload["prompt"]
+    assert run_payload["output_dir"].startswith(str(proj_dep.resolve() / "outputs" / "verify"))
+    assert run_payload["report_path"] == str(Path(run_payload["output_dir"]) / "report.md")
+    assert run_payload["report_path"] in run_payload["prompt"]
+    assert not Path(run_payload["output_dir"]).exists()  # --json dry run does not mkdir
+
+    # `spechub verify run --print-prompt` defaults changed_projects to spec's project
+    code = cli_main(
+        [
+            "--data-dir",
+            str(hub_data),
+            "verify",
+            "run",
+            "demo-feature",
+            "--verify",
+            "proj-main:e2e-check",
+            "--print-prompt",
+        ]
+    )
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert str(v_main.resolve()) in printed
+    assert str(proj_main.resolve()) in printed
+
+    # Default execution pre-creates output_dir and injects SPECHUB_VERIFY_OUTPUT_DIR
+    launched: list[tuple[str, str | None, dict[str, str] | None]] = []
+
+    def fake_launch(
+        cwd: str,
+        initial_prompt: str | None = None,
+        *,
+        extra_env: dict[str, str] | None = None,
+    ) -> int:
+        launched.append((cwd, initial_prompt, extra_env))
+        return 0
+
+    monkeypatch.setattr("spec_hub.cli._launch_claude_cli", fake_launch)
+    code = cli_main(
+        [
+            "--data-dir",
+            str(hub_data),
+            "verify",
+            "run",
+            "demo-feature",
+            "--verify",
+            "proj-dep:perf-check",
+        ]
+    )
+    assert code == 0
+    assert len(launched) == 1
+    assert launched[0][0] == str(proj_dep.resolve())
+    assert str(v_dep.resolve()) in (launched[0][1] or "")
+    env_map = launched[0][2] or {}
+    assert VERIFY_OUTPUT_DIR_ENV in env_map
+    created_run_dir = Path(env_map[VERIFY_OUTPUT_DIR_ENV])
+    assert created_run_dir.exists() and created_run_dir.is_dir()
+    assert str(created_run_dir / "report.md") in (launched[0][1] or "")
+
+    # Error handling: invalid verify ref and missing verify case
+    code, err = _run_json(
+        hub_data,
+        "verify",
+        "run",
+        "demo-feature",
+        "--verify",
+        "bad-ref",
+        capsys=capsys,
+    )
+    assert code == 1
+    assert err["ok"] is False
+
+    code, err2 = _run_json(
+        hub_data,
+        "verify",
+        "run",
+        "demo-feature",
+        "--verify",
+        "proj-main:missing-case",
+        capsys=capsys,
+    )
+    assert code == 1
+    assert err2["ok"] is False
+
+
+def test_discover_workspace_repos_recursive_subprojects_and_git_diff(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tests.fakes import FakeGit
+
+    fake_git = FakeGit()
+    monkeypatch.setattr("spec_hub.verifies.scanner._run_git", fake_git.run_scanner_git)
+
+    root = tmp_path / "main-app"
+    xbd_sub = root / ".xbd" / "repos" / "sub-engine"
+    nested_submod = xbd_sub / "thirdparty" / "leaf-mod"
+
+    fake_git.init_repo(
+        root,
+        {
+            ".gitignore": ".xbd/\n",
+            "README.md": "root\n",
+            "verify/root-e2e.md": "# Root E2E\n",
+        },
+    )
+    fake_git.init_repo(
+        xbd_sub,
+        {
+            ".gitignore": "thirdparty/\n",
+            ".gitmodules": '[submodule "leaf"]\n\tpath = thirdparty/leaf-mod\n',
+            "README.md": "sub\n",
+            "verify/sub-e2e.md": "# Sub E2E\n",
+        },
+    )
+    fake_git.init_repo(
+        nested_submod,
+        {
+            "README.md": "leaf\n",
+        },
+    )
+
+    # Modify ONLY sub-engine (root and nested leaf stay clean)
+    (xbd_sub / "README.md").write_text("sub modified\n", encoding="utf-8")
+
+    repos = discover_workspace_repos("main-app", root)
+    by_name = {r["name"]: r for r in repos}
+    assert list(by_name.keys()) == ["main-app", "sub-engine", "leaf-mod"]
+
+    assert by_name["main-app"]["is_root"] is True
+    assert by_name["main-app"]["dirty"] is False
+    assert [v["name"] for v in by_name["main-app"]["verifies"]] == ["root-e2e"]
+
+    assert by_name["sub-engine"]["is_root"] is False
+    assert by_name["sub-engine"]["rel_path"] == ".xbd/repos/sub-engine"
+    assert by_name["sub-engine"]["dirty"] is True
+    assert by_name["sub-engine"]["changed_files"] == 1
+    assert [v["name"] for v in by_name["sub-engine"]["verifies"]] == ["sub-e2e"]
+
+    assert by_name["leaf-mod"]["is_root"] is False
+    assert by_name["leaf-mod"]["rel_path"] == ".xbd/repos/sub-engine/thirdparty/leaf-mod"
+    assert by_name["leaf-mod"]["dirty"] is False

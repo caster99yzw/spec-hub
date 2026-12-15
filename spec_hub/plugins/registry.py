@@ -18,6 +18,11 @@ from spec_hub.plugins.manifest import (
 from spec_hub.storage import HubPaths, resolve_paths, utc_now_iso
 
 
+def _run_git(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    """Thin seam around `git` CLI (easy to replace with `FakeGit` in unit tests)."""
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
 def _is_git_url(source: str) -> bool:
     s = source.strip()
     return (
@@ -89,7 +94,7 @@ class PluginRegistry:
             if ref:
                 cmd.extend(["--branch", ref])
             cmd.extend([source, str(staging)])
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            proc = _run_git(cmd)
             if proc.returncode != 0:
                 if staging.exists():
                     _rmtree_force(staging)

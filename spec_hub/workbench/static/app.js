@@ -21,9 +21,73 @@ const state = {
   termPool: {},
   termResizeObserver: null,
   activeSessionId: null,
+  activeTabBySpec: {},
+  verifyModal: {
+    repos: [],
+    selectedProjects: new Set(),
+    selectedCases: new Set(),
+    requestSeq: 0,
+  },
   paletteItems: [],
   paletteIndex: 0,
 };
+
+function getSpecSessions(sp) {
+  if (!sp) return [];
+  if (Array.isArray(sp.sessions) && sp.sessions.length > 0) return sp.sessions;
+  return sp.session ? [sp.session] : [];
+}
+
+function getSpecMainSession(sp) {
+  if (!sp) return null;
+  if (sp.session) return sp.session;
+  return getSpecSessions(sp).find((s) => s.mode !== "verify") || null;
+}
+
+function getSpecVerifySessions(sp) {
+  return getSpecSessions(sp).filter((s) => s.mode === "verify");
+}
+
+function upsertSpecSession(sp, sess) {
+  if (!sp || !sess) return;
+  if (!Array.isArray(sp.sessions)) {
+    sp.sessions = sp.session ? [sp.session] : [];
+  }
+  const idx = sp.sessions.findIndex((s) => s.session_id === sess.session_id);
+  if (idx >= 0) {
+    sp.sessions[idx] = sess;
+  } else if (sess.mode === "verify") {
+    sp.sessions.push(sess);
+  } else {
+    const mainIdx = sp.sessions.findIndex((s) => s.mode !== "verify");
+    if (mainIdx >= 0) sp.sessions[mainIdx] = sess;
+    else sp.sessions.unshift(sess);
+  }
+  if (sess.mode !== "verify") {
+    sp.session = sess;
+  }
+}
+
+function aggregateSpecStatus(sp) {
+  const list = getSpecSessions(sp);
+  if (list.length === 0) return "none";
+  const statuses = list.map((s) => s.status);
+  if (statuses.includes("waiting")) return "waiting";
+  if (statuses.includes("running")) return "running";
+  if (statuses.includes("idle")) return "idle";
+  if (statuses.includes("exited")) return "exited";
+  return "none";
+}
+
+function getActiveTabForSpec(sp) {
+  if (!sp) return "main";
+  const saved = state.activeTabBySpec[sp.slug];
+  if (saved && saved !== "main") {
+    const exists = getSpecVerifySessions(sp).some((v) => v.session_id === saved);
+    if (exists) return saved;
+  }
+  return "main";
+}
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {
@@ -126,11 +190,19 @@ async function toggleAgentPane() {
 
   // Opening Agent: keep current Doc visibility (split if Doc is open, terminal-only otherwise)
   applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
-  const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
-  if (!hasLiveSession) {
+  const activeTab = getActiveTabForSpec(sp);
+  if (activeTab !== "main") {
+    renderTerminalTabs();
+    attachTerminal(activeTab);
+    return;
+  }
+  const mainSess = getSpecMainSession(sp);
+  const hasLiveMain = !!(mainSess && mainSess.status !== "exited");
+  if (!hasLiveMain) {
     await startClaudeSession({ markInProgress: false, preserveLayout: true });
   } else {
-    attachTerminal(sp.session.session_id);
+    renderTerminalTabs();
+    attachTerminal(mainSess.session_id);
   }
 }
 
@@ -435,18 +507,20 @@ function renderProjectsManageList() {
         return;
       }
       try {
-        const projectSessionIds = new Set(
-          state.specs
-            .filter((s) => s.project === p.name && s.session && s.session.session_id)
-            .map((s) => s.session.session_id)
-        );
-        if (
-          state.selectedSpec &&
-          state.selectedSpec.project === p.name &&
-          state.selectedSpec.session &&
-          state.selectedSpec.session.session_id
-        ) {
-          projectSessionIds.add(state.selectedSpec.session.session_id);
+        const projectSessionIds = new Set();
+        for (const s of state.specs) {
+          for (const sess of getSpecSessions(s)) {
+            if ((s.project === p.name || sess.project === p.name) && sess.session_id) {
+              projectSessionIds.add(sess.session_id);
+            }
+          }
+        }
+        if (state.selectedSpec) {
+          for (const sess of getSpecSessions(state.selectedSpec)) {
+            if ((state.selectedSpec.project === p.name || sess.project === p.name) && sess.session_id) {
+              projectSessionIds.add(sess.session_id);
+            }
+          }
         }
         await api(`/api/projects/${encodeURIComponent(p.name)}`, { method: "DELETE" });
         for (const sid of projectSessionIds) {
@@ -554,9 +628,10 @@ async function loadSpecs({ syncSelected = false } = {}) {
   if (q) params.set("q", q);
   state.specs = await api(`/api/specs?${params.toString()}`);
 
-  const activeCount = state.specs.filter(
-    (s) => s.session && s.session.status !== "exited"
-  ).length;
+  const activeCount = state.specs.reduce(
+    (sum, s) => sum + getSpecSessions(s).filter((sess) => sess.status !== "exited").length,
+    0
+  );
   const dot = document.getElementById("active-sessions-dot");
   dot.className = "status-dot " + (activeCount > 0 ? "dot-running" : "dot-none");
   document.getElementById("active-sessions-text").textContent = `${activeCount} 个活跃会话`;
@@ -632,13 +707,20 @@ function renderSpecGroups() {
         card.title = `${sp.code} ${sp.title}`;
         card.addEventListener("click", () => selectSpec(sp.slug));
 
-        const sessStatus = sp.session ? sp.session.status : "none";
+        const sessStatus = aggregateSpecStatus(sp);
+        const liveVerifyCount = getSpecVerifySessions(sp).filter(
+          (v) => v.status !== "exited"
+        ).length;
+        const dotTitle =
+          liveVerifyCount > 0
+            ? `会话状态: ${sessStatus}（含 ${liveVerifyCount} 个验证 Tab）`
+            : `Claude 会话: ${sessStatus}`;
         const row1 = document.createElement("div");
         row1.className = "spec-card-row1";
         row1.innerHTML = `
           <span class="spec-code">${escapeHtml(sp.code)}</span>
           <span class="spec-card-title">${escapeHtml(sp.title)}</span>
-          <span class="status-dot dot-${sessStatus}" title="Claude 会话: ${sessStatus}"></span>
+          <span class="status-dot dot-${sessStatus}" title="${escapeHtml(dotTitle)}"></span>
         `;
         card.appendChild(row1);
 
@@ -689,8 +771,9 @@ async function selectSpec(slug) {
         body: JSON.stringify({ resume: true, ...dims }),
       });
       if (state.selectedSlug === sp.slug) {
-        state.selectedSpec.session = sess;
-        updateSessionToolbar(sess);
+        upsertSpecSession(state.selectedSpec, sess);
+        state.activeTabBySpec[sp.slug] = "main";
+        renderTerminalTabs();
         applyPaneVisibility({ showAgent: true, showDoc: true });
         attachTerminal(sess.session_id);
         if (sess.resumed) {
@@ -713,8 +796,9 @@ async function selectSpec(slug) {
         body: JSON.stringify({ resume: true, ...dims }),
       });
       if (state.selectedSlug === sp.slug) {
-        state.selectedSpec.session = sess;
-        updateSessionToolbar(sess);
+        upsertSpecSession(state.selectedSpec, sess);
+        state.activeTabBySpec[sp.slug] = "main";
+        renderTerminalTabs();
         applyPaneVisibility({ showAgent: true, showDoc: false });
         attachTerminal(sess.session_id);
         showBanner(`已自动恢复 ${sp.code} 的 Claude 会话`, "info");
@@ -844,12 +928,18 @@ async function refreshSelectedSpec() {
   const summary = state.specs.find((s) => s.slug === slug);
   if (!summary) return;
   if (!specSummaryChanged(cur, summary)) {
-    // Still keep toolbar session summary aligned if session metadata drifted
-    const prevSess = cur.session;
+    // Still keep toolbar/tabs aligned if session metadata drifted
+    const prevSess = cur.session || null;
     const nextSess = summary.session || null;
-    if (JSON.stringify(prevSess || null) !== JSON.stringify(nextSess)) {
+    const prevList = cur.sessions || [];
+    const nextList = summary.sessions || (nextSess ? [nextSess] : []);
+    if (
+      JSON.stringify(prevSess) !== JSON.stringify(nextSess) ||
+      JSON.stringify(prevList) !== JSON.stringify(nextList)
+    ) {
       cur.session = nextSess;
-      updateSessionToolbar(nextSess && nextSess.status !== "exited" ? nextSess : null);
+      cur.sessions = nextList;
+      renderTerminalTabs();
     }
     return;
   }
@@ -870,8 +960,7 @@ async function refreshSelectedSpec() {
 
   state.selectedSpec = fresh;
   renderWorkspaceMetadataAndDoc(fresh, { preserveScroll: true });
-  const hasLiveSession = !!(fresh.session && fresh.session.status !== "exited");
-  updateSessionToolbar(hasLiveSession ? fresh.session : null);
+  renderTerminalTabs();
 }
 
 function renderWorkspace() {
@@ -890,14 +979,35 @@ function renderWorkspace() {
   const sp = state.selectedSpec;
   renderWorkspaceMetadataAndDoc(sp, { preserveScroll: false });
 
-  const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
-  if (hasLiveSession) {
-    updateSessionToolbar(sp.session);
+  const activeTab = getActiveTabForSpec(sp);
+  state.activeTabBySpec[sp.slug] = activeTab;
+  const mainSess = getSpecMainSession(sp);
+  const activeVerify =
+    activeTab !== "main"
+      ? getSpecVerifySessions(sp).find((v) => v.session_id === activeTab) || null
+      : null;
+  const hasAnyLive = getSpecSessions(sp).some((s) => s.status !== "exited");
+
+  renderTerminalTabs();
+  if (activeVerify) {
+    applyPaneVisibility({ showAgent: true, showDoc: sp.status !== "in_progress" });
+    attachTerminal(activeVerify.session_id);
+  } else if (mainSess && mainSess.status !== "exited") {
     // in_progress defaults to Agent-only primary viewport; draft/saved with live discussion show split
     applyPaneVisibility({ showAgent: true, showDoc: sp.status !== "in_progress" });
-    attachTerminal(sp.session.session_id);
+    attachTerminal(mainSess.session_id);
+  } else if (hasAnyLive) {
+    const firstVerify = getSpecVerifySessions(sp).find((v) => v.status !== "exited");
+    if (firstVerify) {
+      state.activeTabBySpec[sp.slug] = firstVerify.session_id;
+      renderTerminalTabs();
+      applyPaneVisibility({ showAgent: true, showDoc: sp.status !== "in_progress" });
+      attachTerminal(firstVerify.session_id);
+    } else {
+      detachTerminal();
+      applyPaneVisibility({ showAgent: false, showDoc: true });
+    }
   } else {
-    updateSessionToolbar(null);
     detachTerminal();
     applyPaneVisibility({ showAgent: false, showDoc: true });
   }
@@ -996,10 +1106,11 @@ async function startClaudeSession({ markInProgress, preserveLayout = false }) {
         ...dims,
       }),
     });
-    sp.session = sess;
+    upsertSpecSession(sp, sess);
+    state.activeTabBySpec[sp.slug] = "main";
     if (sess.claude_session_id) sp.claude_session_id = sess.claude_session_id;
     if (preserveLayout) {
-      updateSessionToolbar(sess);
+      renderTerminalTabs();
       applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
       attachTerminal(sess.session_id);
     } else {
@@ -1026,11 +1137,13 @@ async function archiveSelectedSpec() {
       body: JSON.stringify({}),
     });
     reportHookResults(res.hook_results);
-    if (state.activeSessionId) {
-      const sid = state.activeSessionId;
+    const sidsToClose = new Set(getSpecSessions(sp).map((s) => s.session_id).filter(Boolean));
+    if (state.activeSessionId) sidsToClose.add(state.activeSessionId);
+    for (const sid of sidsToClose) {
       await api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" }).catch(() => {});
       disposeTerminal(sid);
     }
+    delete state.activeTabBySpec[sp.slug];
     showBanner(`${sp.code} 已归档`, "info");
     await selectSpec(sp.slug);
     await loadSpecs();
@@ -1072,13 +1185,14 @@ async function dispatchPhaseToClaude(phaseId) {
       `/api/specs/${encodeURIComponent(state.selectedSpec.slug)}/dispatch-phase`,
       { method: "POST", body: JSON.stringify({ phase: phaseId, ...dims }) }
     );
-    state.selectedSpec.session = res.session;
+    upsertSpecSession(state.selectedSpec, res.session);
+    state.activeTabBySpec[state.selectedSpec.slug] = "main";
     if (res.session.claude_session_id) {
       state.selectedSpec.claude_session_id = res.session.claude_session_id;
     }
     if (res.status) state.selectedSpec.status = res.status;
     renderWorkspaceMetadataAndDoc(state.selectedSpec, { preserveScroll: true });
-    updateSessionToolbar(res.session);
+    renderTerminalTabs();
     applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
     attachTerminal(res.session.session_id);
     showBanner(`已派发 ${phaseId} 给 Claude 执行`, "info");
@@ -1266,20 +1380,51 @@ function createTerminalEntry(sessionId) {
       if (msg.type === "output" && msg.data) {
         term.write(msg.data);
       } else if (msg.type === "status") {
-        // Real-time deterministic status push from Claude Code hooks
-        if (state.selectedSpec && state.selectedSpec.session && state.selectedSpec.session.session_id === sessionId) {
-          state.selectedSpec.session.status = msg.status;
-          state.selectedSpec.session.active_tool = msg.active_tool || null;
-          if (msg.claude_session_id) {
-            state.selectedSpec.session.claude_session_id = msg.claude_session_id;
-            state.selectedSpec.claude_session_id = msg.claude_session_id;
+        // Real-time deterministic status push from Claude Code hooks (works for both main & verify tabs)
+        if (state.selectedSpec) {
+          let matchedSelected = false;
+          for (const s of getSpecSessions(state.selectedSpec)) {
+            if (s.session_id === sessionId) {
+              s.status = msg.status;
+              s.active_tool = msg.active_tool || null;
+              if (msg.claude_session_id) {
+                s.claude_session_id = msg.claude_session_id;
+                if (s.mode !== "verify") {
+                  state.selectedSpec.claude_session_id = msg.claude_session_id;
+                }
+              }
+              matchedSelected = true;
+            }
           }
-          updateSessionToolbar(state.selectedSpec.session);
+          if (state.selectedSpec.session && state.selectedSpec.session.session_id === sessionId) {
+            state.selectedSpec.session.status = msg.status;
+            state.selectedSpec.session.active_tool = msg.active_tool || null;
+            if (msg.claude_session_id) {
+              state.selectedSpec.session.claude_session_id = msg.claude_session_id;
+              state.selectedSpec.claude_session_id = msg.claude_session_id;
+            }
+            matchedSelected = true;
+          }
+          if (matchedSelected) {
+            renderTerminalTabs();
+          }
         }
-        // Sync sidebar dot immediately without waiting for 5s poll
-        const specItem = state.specs.find((s) => s.session && s.session.session_id === sessionId);
-        if (specItem && specItem.session) {
-          specItem.session.status = msg.status;
+        // Sync sidebar aggregated status dot immediately without waiting for 5s poll
+        let sidebarUpdated = false;
+        for (const spItem of state.specs) {
+          for (const s of getSpecSessions(spItem)) {
+            if (s.session_id === sessionId) {
+              s.status = msg.status;
+              s.active_tool = msg.active_tool || null;
+              sidebarUpdated = true;
+            }
+          }
+          if (spItem.session && spItem.session.session_id === sessionId) {
+            spItem.session.status = msg.status;
+            sidebarUpdated = true;
+          }
+        }
+        if (sidebarUpdated) {
           renderSpecGroups();
         }
         // When Claude returns to idle after a turn, refresh doc/phases immediately
@@ -1289,8 +1434,17 @@ function createTerminalEntry(sessionId) {
       } else if (msg.type === "exit") {
         entry.exited = true;
         term.write("\r\n\x1b[90m[会话已退出]\x1b[0m\r\n");
-        if (state.activeSessionId === sessionId) {
-          updateSessionToolbar(null);
+        if (state.selectedSpec) {
+          for (const s of getSpecSessions(state.selectedSpec)) {
+            if (s.session_id === sessionId) {
+              s.status = "exited";
+              s.active_tool = null;
+            }
+          }
+          if (state.selectedSpec.session && state.selectedSpec.session.session_id === sessionId) {
+            state.selectedSpec.session.status = "exited";
+          }
+          renderTerminalTabs();
         }
         syncAllData();
       }
@@ -1380,48 +1534,427 @@ function attachTerminal(sessionId) {
   });
 }
 
-function updateSessionToolbar(session) {
-  const dot = document.getElementById("term-status-dot");
-  const text = document.getElementById("term-status-text");
+function formatSessionHint(session, specStatus) {
+  if (!session || session.status === "exited") return "未启动";
+  if (session.status === "waiting") {
+    return session.active_tool ? `等待确认 (${session.active_tool})` : "等待确认";
+  }
+  if (session.status === "idle") return "待命";
+  if (session.active_tool) return session.active_tool;
+  if (session.mode === "verify") return "验证中";
+  return specStatus === "draft" ? "起草中" : session.resumed ? "已恢复" : "运行中";
+}
+
+function renderTerminalTabs() {
+  const tabsEl = document.getElementById("terminal-tabs");
+  const verifyBtn = document.getElementById("btn-open-verify");
   const startBtn = document.getElementById("btn-start-session");
   const stopBtn = document.getElementById("btn-stop-session");
+  if (!tabsEl) return;
 
-  const status = state.selectedSpec ? state.selectedSpec.status : "";
-  const isArchived = status === "archived" || status === "done";
-  const active = !!(session && session.status !== "exited");
-  const canResume = !!(status === "in_progress" && state.selectedSpec && state.selectedSpec.claude_session_id);
-  startBtn.textContent = canResume ? "恢复会话" : "启动 Claude";
+  tabsEl.innerHTML = "";
+  const sp = state.selectedSpec;
+  const specStatus = sp ? sp.status : "";
+  const isArchived = specStatus === "archived" || specStatus === "done";
 
-  if (isArchived) {
-    dot.className = "status-dot dot-none";
-    text.textContent = "已归档";
+  if (!sp || isArchived) {
+    const mainTab = document.createElement("button");
+    mainTab.type = "button";
+    mainTab.className = "term-tab active";
+    mainTab.dataset.tabId = "main";
+    mainTab.innerHTML = `<span class="status-dot dot-none"></span><span class="term-tab-label">${isArchived ? "已归档" : "开发"}</span>`;
+    tabsEl.appendChild(mainTab);
+    verifyBtn.classList.add("hidden");
     startBtn.classList.add("hidden");
     stopBtn.classList.add("hidden");
     return;
   }
 
-  if (active) {
-    dot.className = `status-dot dot-${session.status}`;
-    let statusLabel;
-    if (session.status === "waiting") {
-      statusLabel = session.active_tool ? `等待确认 (${session.active_tool})` : "等待确认";
-    } else if (session.status === "idle") {
-      statusLabel = "待命";
-    } else if (session.active_tool) {
-      statusLabel = `执行中 · ${session.active_tool}`;
+  verifyBtn.classList.remove("hidden");
+
+  const activeTab = getActiveTabForSpec(sp);
+  state.activeTabBySpec[sp.slug] = activeTab;
+  const mainSess = getSpecMainSession(sp);
+  const mainAlive = !!(mainSess && mainSess.status !== "exited");
+  const mainDotStatus = mainAlive ? mainSess.status : "none";
+  const mainHint = formatSessionHint(mainSess, specStatus);
+
+  // Fixed Main Tab ("开发") — never closable via ×
+  const mainTab = document.createElement("button");
+  mainTab.type = "button";
+  mainTab.role = "tab";
+  mainTab.className = "term-tab" + (activeTab === "main" ? " active" : "");
+  mainTab.dataset.tabId = "main";
+  mainTab.dataset.tabKind = "main";
+  mainTab.setAttribute("aria-selected", String(activeTab === "main"));
+  mainTab.title = mainAlive
+    ? `主开发会话 (${mainHint})${mainSess.cwd ? " · " + mainSess.cwd : ""}`
+    : "主开发会话（未启动）";
+  mainTab.innerHTML = `
+    <span class="status-dot dot-${mainDotStatus}"></span>
+    <span class="term-tab-label">开发</span>
+    <span class="term-tab-meta">${escapeHtml(mainHint)}</span>
+  `;
+  mainTab.addEventListener("click", () => switchTerminalTab("main"));
+  tabsEl.appendChild(mainTab);
+
+  // Dynamic Verify Tabs ("验证: <label>") — each with independent Hook dot + × close button
+  const verifySessions = getSpecVerifySessions(sp);
+  for (const vs of verifySessions) {
+    const isActive = activeTab === vs.session_id;
+    const vTitle = vs.label || vs.project || "Verify";
+    const vHint = formatSessionHint(vs, specStatus);
+    const tab = document.createElement("div");
+    tab.role = "tab";
+    tab.tabIndex = 0;
+    tab.className = "term-tab" + (isActive ? " active" : "");
+    tab.dataset.tabId = vs.session_id;
+    tab.dataset.tabKind = "verify";
+    tab.dataset.sessionId = vs.session_id;
+    tab.setAttribute("aria-selected", String(isActive));
+    tab.title = `验证: ${vTitle} (${vHint})${vs.cwd ? "\n目录: " + vs.cwd : ""}${vs.report_path ? "\n报告: " + vs.report_path : ""}`;
+    tab.innerHTML = `
+      <span class="status-dot dot-${escapeHtml(vs.status || "none")}"></span>
+      <span class="term-tab-label">验证: ${escapeHtml(vTitle)}</span>
+    `;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "term-tab-close";
+    closeBtn.title = "关闭并结束此验证会话";
+    closeBtn.setAttribute("aria-label", `关闭验证 ${vTitle}`);
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeVerifyTab(vs.session_id);
+    });
+    tab.appendChild(closeBtn);
+    tab.addEventListener("click", () => switchTerminalTab(vs.session_id));
+    tab.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        switchTerminalTab(vs.session_id);
+      }
+    });
+    tabsEl.appendChild(tab);
+  }
+
+  // Right-side main-session lifecycle buttons (only relevant on "开发" tab)
+  const canResume = !!(specStatus === "in_progress" && sp.claude_session_id);
+  startBtn.textContent = canResume ? "恢复会话" : "启动 Claude";
+  if (activeTab === "main") {
+    if (mainAlive) {
+      startBtn.classList.add("hidden");
+      stopBtn.classList.remove("hidden");
     } else {
-      statusLabel = status === "draft" ? "起草中" : session.resumed ? "已恢复" : "运行中";
+      startBtn.classList.remove("hidden");
+      stopBtn.classList.add("hidden");
     }
-    text.textContent = `Claude ${statusLabel}`;
-    text.title = session.cwd || "";
-    startBtn.classList.add("hidden");
-    stopBtn.classList.remove("hidden");
   } else {
-    dot.className = "status-dot dot-none";
-    text.textContent = "Claude 未启动";
-    text.title = "";
-    startBtn.classList.remove("hidden");
+    startBtn.classList.add("hidden");
     stopBtn.classList.add("hidden");
+  }
+}
+
+function switchTerminalTab(tabId) {
+  const sp = state.selectedSpec;
+  if (!sp) return;
+  state.activeTabBySpec[sp.slug] = tabId;
+  renderTerminalTabs();
+
+  if (tabId === "main") {
+    const mainSess = getSpecMainSession(sp);
+    if (mainSess && mainSess.status !== "exited") {
+      attachTerminal(mainSess.session_id);
+    } else {
+      detachTerminal();
+    }
+    return;
+  }
+
+  const target = getSpecVerifySessions(sp).find((v) => v.session_id === tabId);
+  if (target) {
+    attachTerminal(target.session_id);
+  } else {
+    state.activeTabBySpec[sp.slug] = "main";
+    renderTerminalTabs();
+  }
+}
+
+async function closeVerifyTab(sessionId) {
+  const sp = state.selectedSpec;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+  } catch (err) {
+    if (err.status !== 404) {
+      showBanner(`关闭验证会话失败: ${err.message}`, "error");
+      return;
+    }
+  }
+  disposeTerminal(sessionId);
+  if (sp) {
+    if (Array.isArray(sp.sessions)) {
+      sp.sessions = sp.sessions.filter((s) => s.session_id !== sessionId);
+    }
+    if (state.activeTabBySpec[sp.slug] === sessionId) {
+      state.activeTabBySpec[sp.slug] = "main";
+    }
+    renderTerminalTabs();
+    const activeTab = getActiveTabForSpec(sp);
+    if (activeTab === "main") {
+      const mainSess = getSpecMainSession(sp);
+      if (mainSess && mainSess.status !== "exited") {
+        attachTerminal(mainSess.session_id);
+      } else {
+        detachTerminal();
+      }
+    }
+  }
+  await loadSpecs();
+}
+
+// ── Launch Verify Modal ──────────────────────────────────────────────────
+
+async function openVerifyModal() {
+  if (!state.selectedSpec) return;
+  const sp = state.selectedSpec;
+  if (sp.status === "archived" || sp.status === "done") return;
+
+  state.verifyModal.repos = [];
+  state.verifyModal.selectedProjects = new Set();
+  state.verifyModal.selectedCases = new Set();
+  document.getElementById("verify-note").value = "";
+  document.getElementById("verify-modal").classList.remove("hidden");
+  await loadVerifyWorkspaceContext();
+}
+
+function closeVerifyModal() {
+  document.getElementById("verify-modal").classList.add("hidden");
+}
+
+async function loadVerifyWorkspaceContext() {
+  const sp = state.selectedSpec;
+  if (!sp) return;
+  const projContainer = document.getElementById("verify-projects-list");
+  const casesEl = document.getElementById("verify-cases-list");
+  const seq = ++state.verifyModal.requestSeq;
+
+  projContainer.innerHTML = '<div class="muted">正在递归扫描本项目及子项目的 Git Diff...</div>';
+  casesEl.innerHTML = '<div class="muted">正在加载常驻 verify/*.md...</div>';
+  updateVerifyLaunchButton();
+
+  try {
+    const ctx = await api(`/api/specs/${encodeURIComponent(sp.slug)}/verify-context`);
+    if (seq !== state.verifyModal.requestSeq) return;
+
+    const repos = (ctx && Array.isArray(ctx.repos) ? ctx.repos : []);
+    state.verifyModal.repos = repos;
+
+    // Auto-check repos with actual git uncommitted changes; if all clean, default to root project
+    const dirtyRepos = repos.filter((r) => r.dirty);
+    if (dirtyRepos.length > 0) {
+      state.verifyModal.selectedProjects = new Set(dirtyRepos.map((r) => r.name));
+    } else if (repos.length > 0) {
+      state.verifyModal.selectedProjects = new Set([repos[0].name]);
+    } else {
+      state.verifyModal.selectedProjects = new Set([sp.project]);
+    }
+
+    const validKeys = new Set();
+    for (const r of repos) {
+      if (state.verifyModal.selectedProjects.has(r.name)) {
+        for (const v of r.verifies || []) {
+          validKeys.add(`${r.name}:${v.name}`);
+        }
+      }
+    }
+    for (const k of Array.from(state.verifyModal.selectedCases)) {
+      if (!validKeys.has(k)) state.verifyModal.selectedCases.delete(k);
+    }
+
+    renderVerifyProjectsList();
+    renderVerifyCasesList();
+  } catch (err) {
+    if (seq !== state.verifyModal.requestSeq) return;
+    projContainer.innerHTML = `<div class="muted">检测失败：${escapeHtml(err.message)}</div>`;
+    casesEl.innerHTML = "";
+    updateVerifyLaunchButton();
+  }
+}
+
+function renderVerifyProjectsList() {
+  const container = document.getElementById("verify-projects-list");
+  container.innerHTML = "";
+
+  const repos = state.verifyModal.repos;
+  if (repos.length === 0) {
+    container.innerHTML = '<div class="muted">未发现工作区目录</div>';
+    return;
+  }
+
+  for (const r of repos) {
+    const checked = state.verifyModal.selectedProjects.has(r.name);
+    const chip = document.createElement("label");
+    chip.className = "verify-proj-chip" + (checked ? " checked" : "");
+    chip.dataset.project = r.name;
+    chip.dataset.dirty = r.dirty ? "1" : "0";
+    const sampleTip =
+      r.sample_files && r.sample_files.length > 0
+        ? "\n改动文件:\n- " + r.sample_files.join("\n- ")
+        : "";
+    chip.title = `${r.is_root ? "当前项目" : "子项目 (" + r.rel_path + ")"}\n${r.root_path}${sampleTip}`;
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = checked;
+    cb.value = r.name;
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.verifyModal.selectedProjects.add(r.name);
+      else state.verifyModal.selectedProjects.delete(r.name);
+      chip.classList.toggle("checked", cb.checked);
+      const allowedRepos = state.verifyModal.selectedProjects;
+      for (const k of Array.from(state.verifyModal.selectedCases)) {
+        const projName = k.slice(0, k.indexOf(":"));
+        if (!allowedRepos.has(projName)) state.verifyModal.selectedCases.delete(k);
+      }
+      renderVerifyCasesList();
+    });
+
+    const span = document.createElement("span");
+    span.textContent = r.name;
+    chip.appendChild(cb);
+    chip.appendChild(span);
+
+    if (r.dirty) {
+      const badge = document.createElement("span");
+      badge.className = "verify-diff-badge dirty";
+      badge.textContent = `已改 ${r.changed_files}`;
+      chip.appendChild(badge);
+    }
+
+    container.appendChild(chip);
+  }
+}
+
+function updateVerifyLaunchButton() {
+  const count = state.verifyModal.selectedCases.size;
+  const btn = document.getElementById("btn-launch-verify");
+  btn.disabled = count === 0;
+  btn.textContent = count > 1 ? `启动验证 (${count})` : "启动验证";
+}
+
+function renderVerifyCasesList() {
+  const listEl = document.getElementById("verify-cases-list");
+  listEl.innerHTML = "";
+  const selectedRepos = state.verifyModal.repos.filter((r) =>
+    state.verifyModal.selectedProjects.has(r.name)
+  );
+
+  if (selectedRepos.length === 0) {
+    listEl.innerHTML = '<div class="muted">请先勾选项目</div>';
+    updateVerifyLaunchButton();
+    return;
+  }
+
+  const totalCases = selectedRepos.reduce(
+    (sum, r) => sum + ((r.verifies && r.verifies.length) || 0),
+    0
+  );
+
+  if (totalCases === 0) {
+    listEl.innerHTML = '<div class="muted">暂无 verify/*.md</div>';
+    updateVerifyLaunchButton();
+    return;
+  }
+
+  const showGroupHeaders = selectedRepos.length > 1;
+  for (const grp of selectedRepos) {
+    if (!grp.verifies || grp.verifies.length === 0) continue;
+
+    const block = document.createElement("div");
+    block.className = "verify-group";
+
+    if (showGroupHeaders) {
+      const header = document.createElement("div");
+      header.className = "verify-group-header";
+      header.textContent = grp.name;
+      block.appendChild(header);
+    }
+
+    for (const v of grp.verifies) {
+      const key = `${grp.name}:${v.name}`;
+      const row = document.createElement("label");
+      row.className = "verify-case-item";
+      row.dataset.verifyKey = key;
+      row.title = `verify/${v.name}.md`;
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.className = "verify-case-cb";
+      cb.value = key;
+      cb.checked = state.verifyModal.selectedCases.has(key);
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.verifyModal.selectedCases.add(key);
+        else state.verifyModal.selectedCases.delete(key);
+        updateVerifyLaunchButton();
+      });
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "verify-case-title";
+      titleEl.textContent = v.title;
+
+      row.appendChild(cb);
+      row.appendChild(titleEl);
+      block.appendChild(row);
+    }
+
+    listEl.appendChild(block);
+  }
+  updateVerifyLaunchButton();
+}
+
+async function launchVerifySessions() {
+  const sp = state.selectedSpec;
+  if (!sp) return;
+  const verifies = Array.from(state.verifyModal.selectedCases).map((key) => {
+    const idx = key.indexOf(":");
+    return { project: key.slice(0, idx), name: key.slice(idx + 1) };
+  });
+  if (verifies.length === 0) {
+    showBanner("请至少选择一个验证项", "warn");
+    return;
+  }
+  const changedProjects = Array.from(state.verifyModal.selectedProjects);
+  const note = document.getElementById("verify-note").value.trim();
+  const dims = estimateTerminalDims();
+  const btn = document.getElementById("btn-launch-verify");
+  btn.disabled = true;
+  try {
+    const res = await api(
+      `/api/specs/${encodeURIComponent(sp.slug)}/verify-sessions`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          changed_projects: changedProjects.length ? changedProjects : [sp.project],
+          verifies,
+          note,
+          ...dims,
+        }),
+      }
+    );
+    closeVerifyModal();
+    const created = res.sessions || [];
+    for (const s of created) {
+      upsertSpecSession(sp, s);
+    }
+    if (created.length > 0) {
+      applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
+      switchTerminalTab(created[0].session_id);
+      showBanner(`已启动 ${created.length} 个独立 Verify 验证会话`, "info");
+    }
+    await loadSpecs();
+  } catch (err) {
+    showBanner(`启动验证失败: ${err.message}`, "error");
+    updateVerifyLaunchButton();
   }
 }
 
@@ -1486,7 +2019,8 @@ async function launchCreateSession() {
     // Select the newly materialized draft spec immediately (with its live Claude session in split view)
     state.selectedSlug = res.spec.slug;
     state.selectedSpec = await api(`/api/specs/${encodeURIComponent(res.spec.slug)}`);
-    state.selectedSpec.session = res.session;
+    upsertSpecSession(state.selectedSpec, res.session);
+    state.activeTabBySpec[res.spec.slug] = "main";
     await loadProjects();
     await loadSpecs();
     renderWorkspace();
@@ -1672,6 +2206,12 @@ function wireEvents() {
   document.getElementById("btn-cancel-create").addEventListener("click", closeCreateModal);
   document.getElementById("btn-launch-create").addEventListener("click", launchCreateSession);
   document.querySelector("#create-modal .modal-backdrop").addEventListener("click", closeCreateModal);
+  document.getElementById("btn-open-verify").addEventListener("click", openVerifyModal);
+  document.getElementById("btn-refresh-verify-diff").addEventListener("click", loadVerifyWorkspaceContext);
+  document.getElementById("btn-close-verify").addEventListener("click", closeVerifyModal);
+  document.getElementById("btn-cancel-verify").addEventListener("click", closeVerifyModal);
+  document.getElementById("btn-launch-verify").addEventListener("click", launchVerifySessions);
+  document.querySelector("#verify-modal .modal-backdrop").addEventListener("click", closeVerifyModal);
   document.querySelector("#palette-modal .modal-backdrop").addEventListener("click", closePalette);
 
   document.getElementById("create-idea").addEventListener("input", () => {
@@ -1715,6 +2255,7 @@ function wireEvents() {
       closeProjectsModal();
       closePalette();
       closeCreateModal();
+      closeVerifyModal();
     } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.ctrlKey && !e.metaKey && !e.altKey) {
       // Allow Up/Down arrow navigation across visible sidebar spec cards unless
       // focus is inside an input/textarea/select, xterm terminal, or an open modal/picker.
@@ -1764,15 +2305,25 @@ function wireEvents() {
   );
 
   document.getElementById("btn-stop-session").addEventListener("click", async () => {
-    if (!state.activeSessionId) return;
-    const sid = state.activeSessionId;
+    const sp = state.selectedSpec;
+    const mainSess = getSpecMainSession(sp);
+    const sid = (mainSess && mainSess.session_id) || state.activeSessionId;
+    if (!sid) return;
     try {
       await api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
       disposeTerminal(sid);
-      updateSessionToolbar(null);
-      if (state.selectedSpec) {
-        state.selectedSpec.session = null;
-        applyPaneVisibility({ showAgent: false, showDoc: true });
+      if (sp) {
+        sp.session = null;
+        if (Array.isArray(sp.sessions)) {
+          sp.sessions = sp.sessions.filter((s) => s.session_id !== sid);
+        }
+        renderTerminalTabs();
+        const remainingVerify = getSpecVerifySessions(sp).find((v) => v.status !== "exited");
+        if (remainingVerify) {
+          switchTerminalTab(remainingVerify.session_id);
+        } else {
+          applyPaneVisibility({ showAgent: false, showDoc: true });
+        }
       }
       await loadSpecs();
     } catch (err) {
