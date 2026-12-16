@@ -114,17 +114,41 @@ def parse_csv_names(values: list[str] | str | None) -> list[str]:
     return out
 
 
-def list_project_verifies(project_name: str, root_path: str | Path) -> list[dict[str, Any]]:
-    """Scan `<root_path>/verify/*.md` (top-level `.md` files only, sorted by filename)."""
-    verify_dir = Path(root_path).expanduser().resolve() / "verify"
+def _is_path_within(path: Path, parent: Path) -> bool:
+    """Return True when resolved `path` is equal to or nested inside resolved `parent`."""
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def list_project_verifies(
+    project_name: str,
+    root_path: str | Path,
+    *,
+    allow_external_symlinks: bool = False,
+) -> list[dict[str, Any]]:
+    """Scan `<root_path>/verify/*.md` (top-level `.md` files only, sorted by filename).
+
+    By default (`allow_external_symlinks=False`), symlinks/junctions whose resolved target
+    escapes `<root_path>` are excluded so mirrored `verify/` directories (e.g. a symlink
+    pointing into another repository) stay owned exclusively by their canonical repo.
+    """
+    resolved_root = Path(root_path).expanduser().resolve()
+    verify_dir = resolved_root / "verify"
     if not verify_dir.exists() or not verify_dir.is_dir():
+        return []
+    if not allow_external_symlinks and not _is_path_within(verify_dir, resolved_root):
         return []
 
     try:
         entries = [
             entry
             for entry in verify_dir.iterdir()
-            if entry.is_file() and entry.suffix.lower() == ".md"
+            if entry.is_file()
+            and entry.suffix.lower() == ".md"
+            and (allow_external_symlinks or _is_path_within(entry, resolved_root))
         ]
     except OSError:
         return []
@@ -310,23 +334,36 @@ class VerifyScanner:
         return self.projects.list_all()
 
     def list_verifies(self, project_names: list[str] | None = None) -> list[dict[str, Any]]:
-        """Return flat list of verify cases across the selected (or all) registered projects."""
-        results: list[dict[str, Any]] = []
-        for proj in self._resolve_projects(project_names):
-            results.extend(list_project_verifies(proj["name"], proj["root_path"]))
-        return results
+        """Return flat list of verify cases across the selected (or all) registered projects.
+
+        Deduplicates by canonical resolved `file_path` so even overlapping project roots
+        never report the same physical verify file twice.
+        """
+        return [
+            case
+            for group in self.list_grouped_by_project(project_names)
+            for case in group["verifies"]
+        ]
 
     def list_grouped_by_project(
         self, project_names: list[str] | None = None
     ) -> list[dict[str, Any]]:
         """Return verify cases grouped by project (including projects with zero cases)."""
         grouped: list[dict[str, Any]] = []
+        seen_paths: set[str] = set()
         for proj in self._resolve_projects(project_names):
+            unique_cases: list[dict[str, Any]] = []
+            for case in list_project_verifies(proj["name"], proj["root_path"]):
+                norm_path = str(Path(case["file_path"]).resolve()).lower()
+                if norm_path in seen_paths:
+                    continue
+                seen_paths.add(norm_path)
+                unique_cases.append(case)
             grouped.append(
                 {
                     "project": proj["name"],
                     "root_path": proj["root_path"],
-                    "verifies": list_project_verifies(proj["name"], proj["root_path"]),
+                    "verifies": unique_cases,
                 }
             )
         return grouped

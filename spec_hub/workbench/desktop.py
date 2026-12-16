@@ -89,9 +89,13 @@ def launch_desktop(paths: HubPaths | None = None, *, port: int = 8770) -> int:
             return None
         return str(result[0]) if isinstance(result, (list, tuple)) else str(result)
 
+    icon_path = str(BUNDLED_ICON_PATH.resolve()) if BUNDLED_ICON_PATH.is_file() else None
     app.state.pick_directory = _pick_directory
     window.events.closed += _on_closed
-    webview.start(gui="edgechromium" if sys.platform == "win32" else None)
+    webview.start(
+        gui="edgechromium" if sys.platform == "win32" else None,
+        icon=icon_path,
+    )
 
     server.should_exit = True
     thread.join(timeout=3.0)

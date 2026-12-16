@@ -676,7 +676,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 report_path = output_dir / "report.md"
                 kickstart = (
                     f"请先完整阅读 {v_case['file_path']} 并立即执行本次 Verify 验证，"
-                    f"所有运行产物写入 {output_dir}，并将结论报告写入 {report_path}；"
+                    f"完成后将结论报告写入 {report_path}；"
                     f"不要自动执行 git commit 或 git push。\r"
                 )
                 sess = sessions.start_session(

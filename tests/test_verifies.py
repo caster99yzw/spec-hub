@@ -412,3 +412,55 @@ def test_discover_workspace_repos_recursive_subprojects_and_git_diff(
     assert by_name["leaf-mod"]["is_root"] is False
     assert by_name["leaf-mod"]["rel_path"] == ".xbd/repos/sub-engine/thirdparty/leaf-mod"
     assert by_name["leaf-mod"]["dirty"] is False
+
+
+def test_external_symlink_verify_dir_is_owned_by_real_repo_and_deduplicated(
+    tmp_path: Path,
+) -> None:
+    """Symlinked `verify/` or `.md` pointing outside the project must stay owned by its real repo."""
+    real_proj = tmp_path / "vfx-skills"
+    real_verify = real_proj / "verify"
+    real_verify.mkdir(parents=True)
+    real_case = real_verify / "eval-a.md"
+    real_case.write_text("# Real Eval A\n", encoding="utf-8")
+
+    # Mirror 1: whole `verify/` directory symlinked into another repo
+    mirror_dir_proj = tmp_path / "marvel-host"
+    mirror_dir_proj.mkdir(parents=True)
+    try:
+        (mirror_dir_proj / "verify").symlink_to(real_verify, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Directory symlink unavailable in test environment: {exc}")
+
+    # Mirror 2: real `verify/` directory containing both a local case and an external symlinked .md
+    mixed_proj = tmp_path / "mixed-host"
+    mixed_verify = mixed_proj / "verify"
+    mixed_verify.mkdir(parents=True)
+    (mixed_verify / "local-only.md").write_text("# Local Only\n", encoding="utf-8")
+    (mixed_verify / "linked-eval.md").symlink_to(real_case)
+
+    # Canonical repo owns its own verify
+    assert [c["name"] for c in list_project_verifies("vfx-skills", real_proj)] == ["eval-a"]
+    # Mirrored verify/ directory pointing outside root is excluded
+    assert list_project_verifies("marvel-host", mirror_dir_proj) == []
+    # Mixed verify/ keeps only local files and excludes external symlinked .md
+    assert [c["name"] for c in list_project_verifies("mixed-host", mixed_proj)] == ["local-only"]
+
+    # Scanner across all registered projects reports each physical verify file once under its real owner
+    hub_data = tmp_path / "hub-data"
+    store = SQLiteStore(resolve_paths(hub_data))
+    registry = ProjectRegistry(store)
+    registry.register("marvel-host", mirror_dir_proj)
+    registry.register("mixed-host", mixed_proj)
+    registry.register("vfx-skills", real_proj)
+
+    scanner = VerifyScanner(registry)
+    flat = scanner.list_verifies()
+    assert [(c["project"], c["name"]) for c in flat] == [
+        ("mixed-host", "local-only"),
+        ("vfx-skills", "eval-a"),
+    ]
+    grouped = {g["project"]: g["verifies"] for g in scanner.list_grouped_by_project()}
+    assert grouped["marvel-host"] == []
+    assert [c["name"] for c in grouped["mixed-host"]] == ["local-only"]
+    assert [c["name"] for c in grouped["vfx-skills"]] == ["eval-a"]
