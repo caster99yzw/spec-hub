@@ -118,6 +118,13 @@ class StartVerifySessionsReq(BaseModel):
     rows: int = 32
 
 
+class StartChatSessionReq(BaseModel):
+    label: str = ""
+    command: str | None = None
+    cols: int = 120
+    rows: int = 32
+
+
 class PluginInstallReq(BaseModel):
     source: str
     ref: str | None = None
@@ -709,6 +716,49 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         return {
             "spec_slug": spec["slug"],
             "sessions": started_summaries,
+        }
+
+    @app.post("/api/specs/{slug}/chat-sessions")
+    def start_chat_session(slug: str, req: StartChatSessionReq, request: Request):
+        try:
+            spec = service.show_spec(slug, include_content=False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        existing_chat_count = sum(
+            1 for s in sessions.list_sessions_for_spec(spec["slug"]) if s.get("mode") == "chat"
+        )
+        label = req.label.strip() or f"会话 {existing_chat_count + 1}"
+        context_prompt = (
+            "你正在 Spec Hub 的独立临时会话页签中工作（上下文独立于主开发会话，不会覆盖主会话进度）。\n"
+            f"- 当前 Spec：`{spec['slug']}` — {spec['title']}\n"
+            f"- 所属项目：`{spec['project']}`（`{spec['project_root_path']}`）\n"
+            f"- Spec 文档路径：`{spec['file_path']}`\n"
+            f"- 当前状态：`{spec['status']}`\n"
+            "请等待用户的具体问题、排查或修复指令再行动；不要擅自修改无关代码或自动提交。"
+        )
+        try:
+            sess = sessions.start_session(
+                project_id=spec["project_id"],
+                project_name=spec["project"],
+                cwd=spec["project_root_path"],
+                mode="chat",
+                label=label,
+                spec_id=spec["id"],
+                spec_slug=spec["slug"],
+                command=req.command,
+                resume=False,
+                reuse_existing=False,
+                cols=req.cols,
+                rows=req.rows,
+                hook_base_url=_request_hook_base(request),
+                append_system_prompt=context_prompt,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "spec_slug": spec["slug"],
+            "session": sess.to_summary(),
         }
 
     @app.websocket("/ws/terminal/{session_id}")

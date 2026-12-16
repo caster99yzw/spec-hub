@@ -6,7 +6,7 @@
   <title>Spec Hub</title>
   <link rel="icon" type="image/x-icon" href="/static/spechub.ico" />
   <link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
-  <link rel="stylesheet" href="/static/style.css?v=15" />
+  <link rel="stylesheet" href="/static/style.css?v=16" />
 </head>
 <body>
   <div id="app" class="shell">
@@ -127,7 +127,7 @@
 
           <div class="topbar-right">
             <button id="btn-stage-action" class="btn btn-primary hidden"></button>
-            <button id="btn-quick-archive" class="btn btn-ghost hidden" title="直接归档此 Spec">归档</button>
+            <button id="btn-quick-archive" class="btn btn-ghost hidden" title="跳过归档门禁直接归档此 Spec">强制归档</button>
             <span class="topbar-divider" aria-hidden="true"></span>
             <div class="layout-toggles" role="group" aria-label="视口布局开关">
               <button id="btn-toggle-agent" type="button" class="layout-toggle-btn" title="显示 / 隐藏 Agent 终端（左侧）" aria-pressed="false">
@@ -154,6 +154,7 @@
             <div class="pane-header terminal-tabs-header">
               <div id="terminal-tabs" class="terminal-tabs" role="tablist" aria-label="终端会话页签"></div>
               <div class="pane-tools">
+                <button id="btn-open-chat" type="button" class="btn btn-ghost btn-sm" title="为当前 Spec 新开一个独立对话/修复会话页签">+ 会话</button>
                 <button id="btn-open-verify" type="button" class="btn btn-ghost btn-sm" title="为当前 Spec 开启独立 Verify 验证页签">+ 验证</button>
                 <button id="btn-start-session" class="btn btn-primary btn-sm hidden">启动 Claude</button>
                 <button id="btn-stop-session" class="btn btn-danger btn-sm hidden">结束会话</button>
@@ -307,6 +308,29 @@
     </div>
   </div>
 
+  <!-- Stage Gate Warning Modal -->
+  <div id="gate-modal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card gate-modal-card">
+      <header class="modal-header">
+        <div>
+          <h3 id="gate-modal-title">门禁未通过</h3>
+          <p id="gate-modal-sub" class="modal-sub"></p>
+        </div>
+        <button id="btn-close-gate" type="button" class="icon-btn" title="关闭 (Esc)">
+          <svg viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <ul id="gate-issues-list" class="gate-issues-list"></ul>
+      </div>
+      <footer class="modal-footer">
+        <button id="btn-cancel-gate" type="button" class="btn btn-ghost">取消</button>
+        <button id="btn-force-gate" type="button" class="btn btn-danger">强制执行</button>
+      </footer>
+    </div>
+  </div>
+
   <!-- Ctrl+K Quick Search Palette -->
   <div id="palette-modal" class="modal hidden">
     <div class="modal-backdrop"></div>
@@ -322,6 +346,6 @@
   <script src="/static/vendor/marked/marked.min.js"></script>
   <script src="/static/vendor/xterm/xterm.js"></script>
   <script src="/static/vendor/xterm/addon-fit.js"></script>
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>

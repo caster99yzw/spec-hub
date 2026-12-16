@@ -28,6 +28,9 @@ const state = {
     selectedCases: new Set(),
     requestSeq: 0,
   },
+  gateModal: {
+    onForce: null,
+  },
   paletteItems: [],
   paletteIndex: 0,
 };
@@ -38,14 +41,18 @@ function getSpecSessions(sp) {
   return sp.session ? [sp.session] : [];
 }
 
-function getSpecMainSession(sp) {
-  if (!sp) return null;
-  if (sp.session) return sp.session;
-  return getSpecSessions(sp).find((s) => s.mode !== "verify") || null;
+function isSideTabSession(s) {
+  return !!s && (s.mode === "verify" || s.mode === "chat");
 }
 
-function getSpecVerifySessions(sp) {
-  return getSpecSessions(sp).filter((s) => s.mode === "verify");
+function getSpecMainSession(sp) {
+  if (!sp) return null;
+  if (sp.session && !isSideTabSession(sp.session)) return sp.session;
+  return getSpecSessions(sp).find((s) => !isSideTabSession(s)) || null;
+}
+
+function getSpecSideSessions(sp) {
+  return getSpecSessions(sp).filter((s) => isSideTabSession(s));
 }
 
 function upsertSpecSession(sp, sess) {
@@ -56,14 +63,14 @@ function upsertSpecSession(sp, sess) {
   const idx = sp.sessions.findIndex((s) => s.session_id === sess.session_id);
   if (idx >= 0) {
     sp.sessions[idx] = sess;
-  } else if (sess.mode === "verify") {
+  } else if (isSideTabSession(sess)) {
     sp.sessions.push(sess);
   } else {
-    const mainIdx = sp.sessions.findIndex((s) => s.mode !== "verify");
+    const mainIdx = sp.sessions.findIndex((s) => !isSideTabSession(s));
     if (mainIdx >= 0) sp.sessions[mainIdx] = sess;
     else sp.sessions.unshift(sess);
   }
-  if (sess.mode !== "verify") {
+  if (!isSideTabSession(sess)) {
     sp.session = sess;
   }
 }
@@ -83,7 +90,7 @@ function getActiveTabForSpec(sp) {
   if (!sp) return "main";
   const saved = state.activeTabBySpec[sp.slug];
   if (saved && saved !== "main") {
-    const exists = getSpecVerifySessions(sp).some((v) => v.session_id === saved);
+    const exists = getSpecSideSessions(sp).some((v) => v.session_id === saved);
     if (exists) return saved;
   }
   return "main";
@@ -708,12 +715,12 @@ function renderSpecGroups() {
         card.addEventListener("click", () => selectSpec(sp.slug));
 
         const sessStatus = aggregateSpecStatus(sp);
-        const liveVerifyCount = getSpecVerifySessions(sp).filter(
+        const liveSideCount = getSpecSideSessions(sp).filter(
           (v) => v.status !== "exited"
         ).length;
         const dotTitle =
-          liveVerifyCount > 0
-            ? `会话状态: ${sessStatus}（含 ${liveVerifyCount} 个验证 Tab）`
+          liveSideCount > 0
+            ? `会话状态: ${sessStatus}（含 ${liveSideCount} 个扩展页签）`
             : `Claude 会话: ${sessStatus}`;
         const row1 = document.createElement("div");
         row1.className = "spec-card-row1";
@@ -856,7 +863,7 @@ function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
   document.getElementById("btn-open-dir").title = `打开项目目录：${sp.project_root_path}`;
 
   // Stage-specific primary button in topbar:
-  //   draft -> 保存 (+ 直接归档) | saved -> 开始执行 (+ 直接归档) | in_progress -> 归档 | archived -> none
+  //   draft -> 保存 (+ 强制归档) | saved -> 开始执行 (+ 强制归档) | in_progress -> 归档 | archived -> none
   const stageBtn = document.getElementById("btn-stage-action");
   const quickArchiveBtn = document.getElementById("btn-quick-archive");
   if (sp.status === "draft") {
@@ -982,27 +989,27 @@ function renderWorkspace() {
   const activeTab = getActiveTabForSpec(sp);
   state.activeTabBySpec[sp.slug] = activeTab;
   const mainSess = getSpecMainSession(sp);
-  const activeVerify =
+  const activeSide =
     activeTab !== "main"
-      ? getSpecVerifySessions(sp).find((v) => v.session_id === activeTab) || null
+      ? getSpecSideSessions(sp).find((v) => v.session_id === activeTab) || null
       : null;
   const hasAnyLive = getSpecSessions(sp).some((s) => s.status !== "exited");
 
   renderTerminalTabs();
-  if (activeVerify) {
+  if (activeSide) {
     applyPaneVisibility({ showAgent: true, showDoc: sp.status !== "in_progress" });
-    attachTerminal(activeVerify.session_id);
+    attachTerminal(activeSide.session_id);
   } else if (mainSess && mainSess.status !== "exited") {
     // in_progress defaults to Agent-only primary viewport; draft/saved with live discussion show split
     applyPaneVisibility({ showAgent: true, showDoc: sp.status !== "in_progress" });
     attachTerminal(mainSess.session_id);
   } else if (hasAnyLive) {
-    const firstVerify = getSpecVerifySessions(sp).find((v) => v.status !== "exited");
-    if (firstVerify) {
-      state.activeTabBySpec[sp.slug] = firstVerify.session_id;
+    const firstSide = getSpecSideSessions(sp).find((v) => v.status !== "exited");
+    if (firstSide) {
+      state.activeTabBySpec[sp.slug] = firstSide.session_id;
       renderTerminalTabs();
       applyPaneVisibility({ showAgent: true, showDoc: sp.status !== "in_progress" });
-      attachTerminal(firstVerify.session_id);
+      attachTerminal(firstSide.session_id);
     } else {
       detachTerminal();
       applyPaneVisibility({ showAgent: false, showDoc: true });
@@ -1127,10 +1134,101 @@ async function startClaudeSession({ markInProgress, preserveLayout = false }) {
   }
 }
 
-async function archiveSelectedSpec() {
-  if (!state.selectedSpec) return;
-  const sp = state.selectedSpec;
-  if (!confirm(`确认归档 ${sp.code}「${sp.title}」？`)) return;
+const TEMPLATE_PLACEHOLDER_PATTERNS = [
+  { re: /<要解决的问题/, label: "「背景」仍包含默认模板占位符" },
+  { re: /<本次交付应达到的结果>/, label: "「目标」仍包含默认模板占位符" },
+  { re: /<明确且可验收的需求>/, label: "「需求详述」仍包含默认模板占位符" },
+  { re: /<阶段名称>/, label: "阶段标题仍包含默认模板占位符 <阶段名称>" },
+  { re: /<具体动作与预期产物>/, label: "阶段 TODO 仍包含默认模板占位符 <具体动作与预期产物>" },
+];
+
+function checkSaveGate(sp) {
+  const issues = [];
+  const phases = Array.isArray(sp.phases) ? sp.phases : [];
+  if (phases.length === 0) {
+    issues.push("文档中未包含任何阶段章节（如 ### P1：...），保存后顶部将无阶段进度栏。");
+  } else {
+    const emptyPhases = phases.filter((p) => (p.total || 0) === 0);
+    if (emptyPhases.length > 0) {
+      issues.push(
+        `以下阶段缺少可执行 TODO：${emptyPhases.map((p) => p.id).join("、")}。`
+      );
+    }
+  }
+  const content = sp.content || "";
+  for (const item of TEMPLATE_PLACEHOLDER_PATTERNS) {
+    if (item.re.test(content)) {
+      issues.push(item.label + "。");
+    }
+  }
+  return issues;
+}
+
+function checkArchiveGate(sp) {
+  const issues = [];
+  const phases = Array.isArray(sp.phases) ? sp.phases : [];
+  if (phases.length === 0) {
+    issues.push("文档中未定义任何阶段（P1/P2/...），无法核验阶段完成度。");
+    return issues;
+  }
+  for (const p of phases) {
+    const done = p.done || 0;
+    const total = p.total || 0;
+    if (total === 0) {
+      issues.push(`阶段 ${p.id}（${p.title || "未命名"}）没有可执行 TODO。`);
+    } else if (done < total) {
+      issues.push(`阶段 ${p.id}（${p.title || "未命名"}）尚未完成：${done}/${total}。`);
+    }
+  }
+  return issues;
+}
+
+function openGateModal({ title, subtitle, issues, forceLabel, onForce }) {
+  document.getElementById("gate-modal-title").textContent = title;
+  document.getElementById("gate-modal-sub").textContent = subtitle || "";
+  const listEl = document.getElementById("gate-issues-list");
+  listEl.innerHTML = "";
+  for (const msg of issues) {
+    const li = document.createElement("li");
+    li.textContent = msg;
+    listEl.appendChild(li);
+  }
+  const forceBtn = document.getElementById("btn-force-gate");
+  forceBtn.textContent = forceLabel;
+  forceBtn.disabled = false;
+  state.gateModal.onForce = onForce;
+  document.getElementById("gate-modal").classList.remove("hidden");
+}
+
+function closeGateModal() {
+  state.gateModal.onForce = null;
+  document.getElementById("gate-modal").classList.add("hidden");
+}
+
+async function confirmForceGate() {
+  const fn = state.gateModal.onForce;
+  closeGateModal();
+  if (typeof fn === "function") {
+    await fn();
+  }
+}
+
+async function executeSaveSpec(sp) {
+  try {
+    const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/status`, {
+      method: "POST",
+      body: JSON.stringify({ status: "saved" }),
+    });
+    reportHookResults(res.hook_results);
+    showBanner(`${sp.code} 已保存进入「创建」`, "info");
+    await selectSpec(sp.slug);
+    await loadSpecs();
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+async function executeArchiveSpec(sp) {
   try {
     const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/archive`, {
       method: "POST",
@@ -1152,28 +1250,53 @@ async function archiveSelectedSpec() {
   }
 }
 
+async function forceArchiveSelectedSpec() {
+  if (!state.selectedSpec) return;
+  const sp = state.selectedSpec;
+  if (!confirm(`确认强制归档 ${sp.code}「${sp.title}」？`)) return;
+  await executeArchiveSpec(sp);
+}
+
+async function archiveSelectedSpecWithGate() {
+  if (!state.selectedSpec) return;
+  const sp = state.selectedSpec;
+  const issues = checkArchiveGate(sp);
+  if (issues.length > 0) {
+    openGateModal({
+      title: "归档门禁未通过",
+      subtitle: `${sp.code}「${sp.title}」存在未满足项，确认是否强制归档？`,
+      issues,
+      forceLabel: "强制归档",
+      onForce: () => executeArchiveSpec(sp),
+    });
+    return;
+  }
+  if (!confirm(`确认归档 ${sp.code}「${sp.title}」？`)) return;
+  await executeArchiveSpec(sp);
+}
+
 async function handleStageAction() {
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
   const action = document.getElementById("btn-stage-action").dataset.action;
 
   if (action === "save") {
-    try {
-      const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/status`, {
-        method: "POST",
-        body: JSON.stringify({ status: "saved" }),
+    const issues = checkSaveGate(sp);
+    if (issues.length > 0) {
+      openGateModal({
+        title: "保存门禁未通过",
+        subtitle: `${sp.code}「${sp.title}」存在未完善项，确认是否强制保存？`,
+        issues,
+        forceLabel: "强制保存",
+        onForce: () => executeSaveSpec(sp),
       });
-      reportHookResults(res.hook_results);
-      showBanner(`${sp.code} 已保存进入「创建」`, "info");
-      await selectSpec(sp.slug);
-      await loadSpecs();
-    } catch (err) {
-      showBanner(err.message, "error");
+      return;
     }
+    await executeSaveSpec(sp);
   } else if (action === "implement") {
     await startClaudeSession({ markInProgress: true });
   } else if (action === "archive") {
-    await archiveSelectedSpec();
+    await archiveSelectedSpecWithGate();
   }
 }
 
@@ -1380,7 +1503,7 @@ function createTerminalEntry(sessionId) {
       if (msg.type === "output" && msg.data) {
         term.write(msg.data);
       } else if (msg.type === "status") {
-        // Real-time deterministic status push from Claude Code hooks (works for both main & verify tabs)
+        // Real-time deterministic status push from Claude Code hooks (works for main & side tabs)
         if (state.selectedSpec) {
           let matchedSelected = false;
           for (const s of getSpecSessions(state.selectedSpec)) {
@@ -1389,7 +1512,7 @@ function createTerminalEntry(sessionId) {
               s.active_tool = msg.active_tool || null;
               if (msg.claude_session_id) {
                 s.claude_session_id = msg.claude_session_id;
-                if (s.mode !== "verify") {
+                if (!isSideTabSession(s)) {
                   state.selectedSpec.claude_session_id = msg.claude_session_id;
                 }
               }
@@ -1542,11 +1665,13 @@ function formatSessionHint(session, specStatus) {
   if (session.status === "idle") return "待命";
   if (session.active_tool) return session.active_tool;
   if (session.mode === "verify") return "验证中";
+  if (session.mode === "chat") return "对话中";
   return specStatus === "draft" ? "起草中" : session.resumed ? "已恢复" : "运行中";
 }
 
 function renderTerminalTabs() {
   const tabsEl = document.getElementById("terminal-tabs");
+  const chatBtn = document.getElementById("btn-open-chat");
   const verifyBtn = document.getElementById("btn-open-verify");
   const startBtn = document.getElementById("btn-start-session");
   const stopBtn = document.getElementById("btn-stop-session");
@@ -1564,12 +1689,14 @@ function renderTerminalTabs() {
     mainTab.dataset.tabId = "main";
     mainTab.innerHTML = `<span class="status-dot dot-none"></span><span class="term-tab-label">${isArchived ? "已归档" : "开发"}</span>`;
     tabsEl.appendChild(mainTab);
+    if (chatBtn) chatBtn.classList.add("hidden");
     verifyBtn.classList.add("hidden");
     startBtn.classList.add("hidden");
     stopBtn.classList.add("hidden");
     return;
   }
 
+  if (chatBtn) chatBtn.classList.remove("hidden");
   verifyBtn.classList.remove("hidden");
 
   const activeTab = getActiveTabForSpec(sp);
@@ -1598,34 +1725,36 @@ function renderTerminalTabs() {
   mainTab.addEventListener("click", () => switchTerminalTab("main"));
   tabsEl.appendChild(mainTab);
 
-  // Dynamic Verify Tabs ("验证: <label>") — each with independent Hook dot + × close button
-  const verifySessions = getSpecVerifySessions(sp);
-  for (const vs of verifySessions) {
+  // Dynamic Side Tabs (Verify: "验证: <label>", Chat: "<label>") — each with Hook dot + × close button
+  const sideSessions = getSpecSideSessions(sp);
+  for (const vs of sideSessions) {
     const isActive = activeTab === vs.session_id;
-    const vTitle = vs.label || vs.project || "Verify";
+    const isChat = vs.mode === "chat";
+    const vTitle = vs.label || vs.project || (isChat ? "会话" : "Verify");
+    const tabLabel = isChat ? vTitle : `验证: ${vTitle}`;
     const vHint = formatSessionHint(vs, specStatus);
     const tab = document.createElement("div");
     tab.role = "tab";
     tab.tabIndex = 0;
     tab.className = "term-tab" + (isActive ? " active" : "");
     tab.dataset.tabId = vs.session_id;
-    tab.dataset.tabKind = "verify";
+    tab.dataset.tabKind = isChat ? "chat" : "verify";
     tab.dataset.sessionId = vs.session_id;
     tab.setAttribute("aria-selected", String(isActive));
-    tab.title = `验证: ${vTitle} (${vHint})${vs.cwd ? "\n目录: " + vs.cwd : ""}${vs.report_path ? "\n报告: " + vs.report_path : ""}`;
+    tab.title = `${tabLabel} (${vHint})${vs.cwd ? "\n目录: " + vs.cwd : ""}${vs.report_path ? "\n报告: " + vs.report_path : ""}`;
     tab.innerHTML = `
       <span class="status-dot dot-${escapeHtml(vs.status || "none")}"></span>
-      <span class="term-tab-label">验证: ${escapeHtml(vTitle)}</span>
+      <span class="term-tab-label">${escapeHtml(tabLabel)}</span>
     `;
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "term-tab-close";
-    closeBtn.title = "关闭并结束此验证会话";
-    closeBtn.setAttribute("aria-label", `关闭验证 ${vTitle}`);
+    closeBtn.title = isChat ? "关闭并结束此会话" : "关闭并结束此验证会话";
+    closeBtn.setAttribute("aria-label", `关闭 ${tabLabel}`);
     closeBtn.textContent = "×";
     closeBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      closeVerifyTab(vs.session_id);
+      closeSideTab(vs.session_id);
     });
     tab.appendChild(closeBtn);
     tab.addEventListener("click", () => switchTerminalTab(vs.session_id));
@@ -1671,7 +1800,7 @@ function switchTerminalTab(tabId) {
     return;
   }
 
-  const target = getSpecVerifySessions(sp).find((v) => v.session_id === tabId);
+  const target = getSpecSideSessions(sp).find((v) => v.session_id === tabId);
   if (target) {
     attachTerminal(target.session_id);
   } else {
@@ -1680,13 +1809,13 @@ function switchTerminalTab(tabId) {
   }
 }
 
-async function closeVerifyTab(sessionId) {
+async function closeSideTab(sessionId) {
   const sp = state.selectedSpec;
   try {
     await api(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
   } catch (err) {
     if (err.status !== 404) {
-      showBanner(`关闭验证会话失败: ${err.message}`, "error");
+      showBanner(`关闭会话失败: ${err.message}`, "error");
       return;
     }
   }
@@ -1710,6 +1839,35 @@ async function closeVerifyTab(sessionId) {
     }
   }
   await loadSpecs();
+}
+
+async function launchChatSession() {
+  const sp = state.selectedSpec;
+  if (!sp || sp.status === "archived" || sp.status === "done") return;
+  const btn = document.getElementById("btn-open-chat");
+  if (btn) btn.disabled = true;
+  try {
+    const dims = estimateTerminalDims();
+    const res = await api(
+      `/api/specs/${encodeURIComponent(sp.slug)}/chat-sessions`,
+      {
+        method: "POST",
+        body: JSON.stringify({ ...dims }),
+      }
+    );
+    const sess = res && res.session;
+    if (sess) {
+      upsertSpecSession(sp, sess);
+      applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
+      switchTerminalTab(sess.session_id);
+      showBanner(`已新开独立会话「${sess.label || "会话"}」`, "info");
+    }
+    await loadSpecs();
+  } catch (err) {
+    showBanner(`新开会话失败: ${err.message}`, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 // ── Launch Verify Modal ──────────────────────────────────────────────────
@@ -2206,6 +2364,7 @@ function wireEvents() {
   document.getElementById("btn-cancel-create").addEventListener("click", closeCreateModal);
   document.getElementById("btn-launch-create").addEventListener("click", launchCreateSession);
   document.querySelector("#create-modal .modal-backdrop").addEventListener("click", closeCreateModal);
+  document.getElementById("btn-open-chat").addEventListener("click", launchChatSession);
   document.getElementById("btn-open-verify").addEventListener("click", openVerifyModal);
   document.getElementById("btn-refresh-verify-diff").addEventListener("click", loadVerifyWorkspaceContext);
   document.getElementById("btn-close-verify").addEventListener("click", closeVerifyModal);
@@ -2256,6 +2415,7 @@ function wireEvents() {
       closePalette();
       closeCreateModal();
       closeVerifyModal();
+      closeGateModal();
     } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.ctrlKey && !e.metaKey && !e.altKey) {
       // Allow Up/Down arrow navigation across visible sidebar spec cards unless
       // focus is inside an input/textarea/select, xterm terminal, or an open modal/picker.
@@ -2296,7 +2456,11 @@ function wireEvents() {
 
   document.getElementById("btn-open-dir").addEventListener("click", openCurrentProjectDir);
   document.getElementById("btn-stage-action").addEventListener("click", handleStageAction);
-  document.getElementById("btn-quick-archive").addEventListener("click", archiveSelectedSpec);
+  document.getElementById("btn-quick-archive").addEventListener("click", forceArchiveSelectedSpec);
+  document.getElementById("btn-close-gate").addEventListener("click", closeGateModal);
+  document.getElementById("btn-cancel-gate").addEventListener("click", closeGateModal);
+  document.getElementById("btn-force-gate").addEventListener("click", confirmForceGate);
+  document.querySelector("#gate-modal .modal-backdrop").addEventListener("click", closeGateModal);
   document.getElementById("btn-toggle-agent").addEventListener("click", toggleAgentPane);
   document.getElementById("btn-toggle-doc").addEventListener("click", toggleDocPane);
 
@@ -2318,9 +2482,9 @@ function wireEvents() {
           sp.sessions = sp.sessions.filter((s) => s.session_id !== sid);
         }
         renderTerminalTabs();
-        const remainingVerify = getSpecVerifySessions(sp).find((v) => v.status !== "exited");
-        if (remainingVerify) {
-          switchTerminalTab(remainingVerify.session_id);
+        const remainingSide = getSpecSideSessions(sp).find((v) => v.status !== "exited");
+        if (remainingSide) {
+          switchTerminalTab(remainingSide.session_id);
         } else {
           applyPaneVisibility({ showAgent: false, showDoc: true });
         }

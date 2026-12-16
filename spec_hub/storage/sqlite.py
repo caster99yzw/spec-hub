@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     spec_id INTEGER REFERENCES specs(id) ON DELETE SET NULL,
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-    mode TEXT NOT NULL CHECK(mode IN ('create', 'implement', 'verify')),
+    mode TEXT NOT NULL CHECK(mode IN ('create', 'implement', 'verify', 'chat')),
     label TEXT NOT NULL DEFAULT '',
     cwd TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('running', 'waiting', 'idle', 'exited')),
@@ -102,11 +102,13 @@ class SQLiteStore:
         if "label" not in sess_cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN label TEXT NOT NULL DEFAULT ''")
 
-        # Upgrade old CHECK constraint on sessions.mode to include 'verify'
+        # Upgrade old CHECK constraint on sessions.mode to include 'verify' and 'chat'
         sess_row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='sessions'"
         ).fetchone()
-        if sess_row and sess_row["sql"] and "'verify'" not in sess_row["sql"]:
+        if sess_row and sess_row["sql"] and (
+            "'verify'" not in sess_row["sql"] or "'chat'" not in sess_row["sql"]
+        ):
             conn.execute("PRAGMA foreign_keys = OFF;")
             conn.executescript(
                 """
@@ -114,7 +116,7 @@ class SQLiteStore:
                     id TEXT PRIMARY KEY,
                     spec_id INTEGER REFERENCES specs(id) ON DELETE SET NULL,
                     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                    mode TEXT NOT NULL CHECK(mode IN ('create', 'implement', 'verify')),
+                    mode TEXT NOT NULL CHECK(mode IN ('create', 'implement', 'verify', 'chat')),
                     label TEXT NOT NULL DEFAULT '',
                     cwd TEXT NOT NULL,
                     status TEXT NOT NULL CHECK(status IN ('running', 'waiting', 'idle', 'exited')),

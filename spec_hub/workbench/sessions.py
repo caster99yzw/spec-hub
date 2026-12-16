@@ -144,7 +144,7 @@ class ClaudeSession:
     spec_slug: str | None
     project_id: int
     project_name: str
-    mode: str  # create | implement | verify
+    mode: str  # create | implement | verify | chat
     cwd: str
     command: str
     pty: Any
@@ -180,6 +180,11 @@ class ClaudeSession:
     @property
     def is_verify(self) -> bool:
         return self.mode == "verify"
+
+    @property
+    def is_side_tab(self) -> bool:
+        """True for extra per-spec tabs (`verify`, `chat`) that never overwrite the main session."""
+        return self.mode in ("verify", "chat")
 
     def _broadcast(self, event: dict[str, Any] | None) -> None:
         with self.lock:
@@ -441,7 +446,7 @@ class SessionManager:
         self.store = store
         self._sessions: dict[str, ClaudeSession] = {}
         self._spec_session_index: dict[str, str] = {}
-        self._spec_verify_sessions: dict[str, list[str]] = {}
+        self._spec_side_sessions: dict[str, list[str]] = {}
         self._lock = threading.Lock()
         self.server_base_url: str | None = None
         self._snapshot_stop = threading.Event()
@@ -481,8 +486,8 @@ class SessionManager:
 
         if changed or force_persist:
             has_transcript = _claude_session_transcript_exists(real_sid, cwd=session.cwd)
-            # Verify sessions must never overwrite `specs.claude_session_id`.
-            persist_to_spec = False if session.is_verify else bool(changed or has_transcript)
+            # Side-tab sessions (`verify`, `chat`) must never overwrite `specs.claude_session_id`.
+            persist_to_spec = False if session.is_side_tab else bool(changed or has_transcript)
             try:
                 self._record_claude_session_id(
                     session.session_id,
@@ -627,7 +632,7 @@ class SessionManager:
                 has_activity = event_name in ("UserPromptSubmit", "Stop", "PreToolUse", "PostToolUse")
                 persist_to_spec = (
                     False
-                    if session.is_verify
+                    if session.is_side_tab
                     else bool(
                         has_activity
                         or has_transcript
@@ -667,8 +672,8 @@ class SessionManager:
         output_dir: str | Path | None = None,
         extra_env: dict[str, str] | None = None,
     ) -> ClaudeSession:
-        is_verify = mode == "verify"
-        if not is_verify and reuse_existing and spec_slug:
+        is_side_tab = mode in ("verify", "chat")
+        if not is_side_tab and reuse_existing and spec_slug:
             existing = self.get_session_for_spec(spec_slug)
             if existing and existing.compute_live_status() != "exited":
                 if initial_input:
@@ -684,9 +689,9 @@ class SessionManager:
         session_id = uuid.uuid4().hex[:12]
 
         # Attach deterministic Claude session UUID so next open can `--resume <uuid>`.
-        # Verify sessions always launch with a fresh `--session-id` and never `--resume`.
+        # Side-tab sessions (`verify`, `chat`) always launch fresh and never `--resume`.
         is_claude_bin = "claude" in os.path.basename(base_cmd).lower()
-        eff_claude_sid = None if is_verify else claude_session_id
+        eff_claude_sid = None if is_side_tab else claude_session_id
         did_resume = False
         hook_settings_file: str | None = None
         spawn_cmd: str | list[str] = base_cmd
@@ -697,7 +702,7 @@ class SessionManager:
                     saved_csid=eff_claude_sid,
                     cwd=cwd,
                 )
-                if (resume and not is_verify)
+                if (resume and not is_side_tab)
                 else None
             )
             if resumable_sid:
@@ -820,8 +825,8 @@ class SessionManager:
         with self._lock:
             self._sessions[session_id] = session
             if spec_slug:
-                if is_verify:
-                    self._spec_verify_sessions.setdefault(spec_slug, []).append(session_id)
+                if is_side_tab:
+                    self._spec_side_sessions.setdefault(spec_slug, []).append(session_id)
                 else:
                     self._spec_session_index[spec_slug] = session_id
         t.start()
@@ -858,7 +863,7 @@ class SessionManager:
             try:
                 self._record_status(session.session_id, "exited", ended=True)
                 if (
-                    not session.is_verify
+                    not session.is_side_tab
                     and session.spec_slug
                     and session.claude_session_id
                     and _claude_session_transcript_exists(session.claude_session_id, cwd=session.cwd)
@@ -882,16 +887,16 @@ class SessionManager:
             return self._sessions.get(sid) if sid else None
 
     def list_sessions_for_spec(self, spec_slug: str) -> list[dict[str, Any]]:
-        """Return the main session (if any) followed by active verify sessions for `spec_slug`."""
+        """Return the main session (if any) followed by active side-tab sessions (`verify`/`chat`) for `spec_slug`."""
         with self._lock:
             ordered: list[ClaudeSession] = []
             main_sid = self._spec_session_index.get(spec_slug)
             if main_sid and main_sid in self._sessions:
                 ordered.append(self._sessions[main_sid])
-            for vsid in self._spec_verify_sessions.get(spec_slug, []):
-                vs = self._sessions.get(vsid)
-                if vs is not None:
-                    ordered.append(vs)
+            for ssid in self._spec_side_sessions.get(spec_slug, []):
+                ss = self._sessions.get(ssid)
+                if ss is not None:
+                    ordered.append(ss)
         return [s.to_summary() for s in ordered]
 
     def list_sessions(self) -> list[dict[str, Any]]:
@@ -963,15 +968,15 @@ class SessionManager:
             except Exception:
                 pass
         session.notify_exit()
-        if session.is_verify and session.spec_slug:
+        if session.is_side_tab and session.spec_slug:
             with self._lock:
-                vlist = self._spec_verify_sessions.get(session.spec_slug)
-                if vlist:
-                    remaining = [sid for sid in vlist if sid != session_id]
+                slist = self._spec_side_sessions.get(session.spec_slug)
+                if slist:
+                    remaining = [sid for sid in slist if sid != session_id]
                     if remaining:
-                        self._spec_verify_sessions[session.spec_slug] = remaining
+                        self._spec_side_sessions[session.spec_slug] = remaining
                     else:
-                        self._spec_verify_sessions.pop(session.spec_slug, None)
+                        self._spec_side_sessions.pop(session.spec_slug, None)
         try:
             self._record_status(session_id, "exited", ended=True)
         except Exception:

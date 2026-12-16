@@ -337,6 +337,16 @@ def test_sqlite_sessions_migration_adds_verify_mode_and_label_losslessly(tmp_pat
         assert vrow["mode"] == "verify"
         assert vrow["label"] == "E2E 回归"
 
+        c.execute(
+            """
+            INSERT INTO sessions(id, spec_id, project_id, mode, label, cwd, status, claude_session_id, started_at)
+            VALUES ('chat-s1', NULL, 1, 'chat', '会话 1', '/tmp/p1', 'idle', 'c-uuid', '2026-12-16T00:00:00+00:00')
+            """
+        )
+        crow = c.execute("SELECT * FROM sessions WHERE id = 'chat-s1'").fetchone()
+        assert crow["mode"] == "chat"
+        assert crow["label"] == "会话 1"
+
 
 def test_parallel_verify_sessions_isolation_logging_stop_guard_and_cleanup(tmp_path: Path) -> None:
     from unittest.mock import patch
@@ -564,3 +574,66 @@ def test_hook_bridge_forwards_hook_output_json_in_utf8(monkeypatch) -> None:
     forwarded = json.loads(fake_stdout.buffer.getvalue().decode("utf-8"))
     assert forwarded["decision"] == "block"
     assert "report.md" in forwarded["reason"]
+
+
+def test_side_chat_session_is_isolated_from_main_session_and_stop_guard(
+    tmp_path: Path,
+) -> None:
+    """`+ 会话` spawns independent chat tabs that never overwrite main claude_session_id or trigger Stop block."""
+    hub_data = tmp_path / "hub-data"
+    proj_dir = tmp_path / "demo-app"
+    proj_dir.mkdir(parents=True)
+
+    app = create_app(resolve_paths(hub_data))
+
+    with TestClient(app) as client:
+        assert client.post("/api/projects", json={"name": "demo-app", "root_path": str(proj_dir)}).status_code == 200
+        assert client.post("/api/specs", json={"slug": "chat-demo", "project": "demo-app", "title": "Chat Demo"}).status_code == 200
+
+        # Start main session and bind authoritative claude_session_id
+        main_res = client.post("/api/specs/chat-demo/session", json={"command": "claude.cmd"})
+        assert main_res.status_code == 200
+        main_sid = main_res.json()["session_id"]
+        client.post(
+            f"/api/sessions/{main_sid}/hook",
+            json={"hook_event_name": "UserPromptSubmit", "session_id": "main-uuid-001"},
+        )
+
+        # Open two independent `+ 会话` tabs
+        c1_res = client.post("/api/specs/chat-demo/chat-sessions", json={"command": "claude.cmd"})
+        assert c1_res.status_code == 200
+        c1 = c1_res.json()["session"]
+        assert c1["mode"] == "chat"
+        assert c1["label"] == "会话 1"
+        assert c1["output_dir"] is None
+
+        c2_res = client.post("/api/specs/chat-demo/chat-sessions", json={"command": "claude.cmd"})
+        assert c2_res.status_code == 200
+        c2 = c2_res.json()["session"]
+        assert c2["mode"] == "chat"
+        assert c2["label"] == "会话 2"
+
+        # Chat session hooks never overwrite spec's main claude_session_id and never block Stop
+        client.post(
+            f"/api/sessions/{c1['session_id']}/hook",
+            json={"hook_event_name": "UserPromptSubmit", "session_id": "chat-uuid-999"},
+        )
+        stop_res = client.post(
+            f"/api/sessions/{c1['session_id']}/hook",
+            json={"hook_event_name": "Stop", "session_id": "chat-uuid-999"},
+        )
+        assert stop_res.status_code == 200
+        assert stop_res.json().get("hook_output") is None
+
+        detail = client.get("/api/specs/chat-demo").json()
+        assert detail["claude_session_id"] == "main-uuid-001"
+        assert [s["session_id"] for s in detail["sessions"]] == [
+            main_sid,
+            c1["session_id"],
+            c2["session_id"],
+        ]
+
+        # Closing one chat tab leaves main session + the other chat tab intact
+        assert client.delete(f"/api/sessions/{c1['session_id']}").status_code == 200
+        after_close = client.get("/api/specs/chat-demo").json()
+        assert [s["session_id"] for s in after_close["sessions"]] == [main_sid, c2["session_id"]]
