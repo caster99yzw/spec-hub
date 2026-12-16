@@ -17,9 +17,24 @@ from tests.fakes import FakePtyProcess
 
 
 @pytest.fixture(autouse=True)
-def _use_fake_pty(monkeypatch) -> None:
-    """Use in-process FakePtyProcess in fast unit tests (real ConPTY is covered in `verify/e2e/`)."""
-    monkeypatch.setattr("spec_hub.workbench.sessions._spawn_pty", FakePtyProcess.spawn)
+def _use_fake_pty(monkeypatch, tmp_path: Path) -> None:
+    """Use in-process FakePtyProcess in fast unit tests (real ConPTY is covered in `verify/e2e/`).
+
+    Also isolate `~/.claude.json` writes to a temp file so tests never touch the host's real config.
+    """
+    from spec_hub.workbench import sessions as sess_mod
+
+    monkeypatch.setattr(sess_mod, "_spawn_pty", FakePtyProcess.spawn)
+    real_ensure = sess_mod._ensure_claude_workspace_trusted
+    isolated_claude_json = tmp_path / ".test-claude.json"
+    monkeypatch.setattr(
+        sess_mod,
+        "_ensure_claude_workspace_trusted",
+        lambda cwd, claude_json_path=None: real_ensure(
+            cwd,
+            claude_json_path=claude_json_path or isolated_claude_json,
+        ),
+    )
 
 
 def _shell_cmd() -> str:
@@ -637,3 +652,92 @@ def test_side_chat_session_is_isolated_from_main_session_and_stop_guard(
         assert client.delete(f"/api/sessions/{c1['session_id']}").status_code == 200
         after_close = client.get("/api/specs/chat-demo").json()
         assert [s["session_id"] for s in after_close["sessions"]] == [main_sid, c2["session_id"]]
+
+
+def test_ensure_claude_workspace_trusted_prepopulates_and_preserves_config(
+    tmp_path: Path,
+) -> None:
+    from spec_hub.workbench.sessions import (
+        _claude_project_config_key,
+        _ensure_claude_workspace_trusted,
+    )
+
+    cfg = tmp_path / ".claude.json"
+    worktree = tmp_path / "worktrees" / "sub-repo"
+    worktree.mkdir(parents=True)
+    key = _claude_project_config_key(str(worktree))
+
+    # 1. Creates ~/.claude.json when missing and marks cwd trusted
+    assert _ensure_claude_workspace_trusted(str(worktree), claude_json_path=cfg) is True
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    assert data["projects"][key]["hasTrustDialogAccepted"] is True
+
+    # 2. Idempotent when already trusted (no unnecessary rewrite)
+    assert _ensure_claude_workspace_trusted(str(worktree), claude_json_path=cfg) is False
+
+    # 3. Upgrades an existing False entry while preserving unrelated keys & fields
+    other_key = _claude_project_config_key(str(tmp_path / "other"))
+    existing = {
+        "numStartups": 42,
+        "projects": {
+            other_key: {"hasTrustDialogAccepted": False, "allowedTools": ["Bash"]},
+            key.lower() if sys.platform == "win32" else key: {
+                "hasTrustDialogAccepted": False,
+                "allowedTools": ["Read"],
+            },
+        },
+    }
+    cfg.write_text(json.dumps(existing), encoding="utf-8")
+
+    assert _ensure_claude_workspace_trusted(str(worktree), claude_json_path=cfg) is True
+    updated = json.loads(cfg.read_text(encoding="utf-8"))
+    assert updated["numStartups"] == 42
+    assert updated["projects"][other_key] == {
+        "hasTrustDialogAccepted": False,
+        "allowedTools": ["Bash"],
+    }
+    assert updated["projects"][key]["hasTrustDialogAccepted"] is True
+    if sys.platform == "win32":
+        assert updated["projects"][key.lower()]["hasTrustDialogAccepted"] is True
+        assert updated["projects"][key.lower()]["allowedTools"] == ["Read"]
+
+    # 4. Malformed JSON fails silently without raising or clobbering the file
+    cfg.write_text("{corrupt-json", encoding="utf-8")
+    assert _ensure_claude_workspace_trusted(str(worktree), claude_json_path=cfg) is False
+    assert cfg.read_text(encoding="utf-8") == "{corrupt-json"
+
+
+def test_start_session_auto_trusts_claude_cwd_only_for_claude_binary(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from spec_hub.workbench import sessions as sess_mod
+
+    proj = tmp_path / "fresh-project"
+    proj.mkdir()
+    fake_cfg = tmp_path / "fake-claude.json"
+    real_ensure = sess_mod._ensure_claude_workspace_trusted
+    monkeypatch.setattr(
+        sess_mod,
+        "_ensure_claude_workspace_trusted",
+        lambda cwd, claude_json_path=None: real_ensure(cwd, claude_json_path=fake_cfg),
+    )
+
+    app = create_app(resolve_paths(tmp_path / "hub-data"))
+    with TestClient(app) as client:
+        assert client.post("/api/projects", json={"name": "fresh", "root_path": str(proj)}).status_code == 200
+        assert client.post("/api/specs", json={"slug": "fresh-spec", "project": "fresh", "title": "Fresh"}).status_code == 200
+
+        # Non-Claude command should not touch ~/.claude.json
+        r_shell = client.post("/api/specs/fresh-spec/session", json={"command": _shell_cmd()})
+        assert r_shell.status_code == 200
+        assert not fake_cfg.exists()
+        assert client.delete(f"/api/sessions/{r_shell.json()['session_id']}").status_code == 200
+
+        # Claude binary automatically marks cwd trusted before spawning
+        r_claude = client.post("/api/specs/fresh-spec/session", json={"command": "claude.cmd"})
+        assert r_claude.status_code == 200
+        assert fake_cfg.is_file()
+        data = json.loads(fake_cfg.read_text(encoding="utf-8"))
+        key = sess_mod._claude_project_config_key(str(proj))
+        assert data["projects"][key]["hasTrustDialogAccepted"] is True

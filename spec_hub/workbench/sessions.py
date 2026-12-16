@@ -45,6 +45,112 @@ _CLAUDE_HOOK_EVENTS = (
 )
 
 
+_CLAUDE_CONFIG_LOCK = threading.Lock()
+
+
+def _claude_project_config_key(cwd: str) -> str:
+    """Normalize `cwd` to the POSIX-slash absolute path key Claude CLI uses in `~/.claude.json`."""
+    norm = os.path.normpath(os.path.abspath(cwd))
+    if sys.platform == "win32":
+        norm = norm.replace("\\", "/")
+        if len(norm) >= 2 and norm[1] == ":":
+            norm = norm[0].upper() + norm[1:]
+    if len(norm) > 1 and not (len(norm) == 3 and norm[1:3] == ":/"):
+        norm = norm.rstrip("/")
+    return norm
+
+
+def _ensure_claude_workspace_trusted(
+    cwd: str,
+    *,
+    claude_json_path: str | Path | None = None,
+) -> bool:
+    """Ensure `cwd` has `hasTrustDialogAccepted = True` in `~/.claude.json`.
+
+    Prevents newly registered projects, worktrees, or nested repositories from
+    blocking on Claude CLI's first-run interactive trust dialog when launched inside
+    the Spec Hub workbench.
+
+    Returns True if `~/.claude.json` was created or updated, False otherwise.
+    Best-effort: never raises on malformed JSON or I/O errors.
+    """
+    cfg_path = (
+        Path(claude_json_path)
+        if claude_json_path is not None
+        else Path(os.path.expanduser("~")) / ".claude.json"
+    )
+    target_key = _claude_project_config_key(cwd)
+    if not target_key:
+        return False
+
+    with _CLAUDE_CONFIG_LOCK:
+        data: dict[str, Any]
+        if cfg_path.is_file():
+            try:
+                raw = cfg_path.read_text(encoding="utf-8")
+                parsed = json.loads(raw) if raw.strip() else {}
+            except (OSError, ValueError, TypeError):
+                return False
+            if not isinstance(parsed, dict):
+                return False
+            data = parsed
+        else:
+            data = {}
+
+        projects = data.get("projects")
+        if not isinstance(projects, dict):
+            projects = {}
+            data["projects"] = projects
+
+        changed = False
+        matched_keys: list[str] = []
+        if sys.platform == "win32":
+            target_lower = target_key.lower()
+            for existing_key in list(projects.keys()):
+                if not isinstance(existing_key, str):
+                    continue
+                if existing_key.replace("\\", "/").rstrip("/").lower() == target_lower:
+                    matched_keys.append(existing_key)
+        elif target_key in projects:
+            matched_keys.append(target_key)
+
+        if target_key not in matched_keys:
+            matched_keys.append(target_key)
+
+        for key in matched_keys:
+            entry = projects.get(key)
+            if not isinstance(entry, dict):
+                entry = {}
+                projects[key] = entry
+                changed = True
+            if entry.get("hasTrustDialogAccepted") is not True:
+                entry["hasTrustDialogAccepted"] = True
+                changed = True
+
+        if not changed:
+            return False
+
+        tmp_path: str | None = None
+        try:
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".claude.json.spechub-",
+                suffix=".tmp",
+                dir=str(cfg_path.parent),
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, str(cfg_path))
+            return True
+        except OSError:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            return False
+
+
 def _claude_project_slug(cwd: str) -> str:
     """Encode a working directory the same way Claude CLI names `~/.claude/projects/<slug>`."""
     norm = os.path.normpath(os.path.abspath(cwd))
@@ -696,6 +802,7 @@ class SessionManager:
         hook_settings_file: str | None = None
         spawn_cmd: str | list[str] = base_cmd
         if is_claude_bin:
+            _ensure_claude_workspace_trusted(cwd)
             resumable_sid = (
                 self.resolve_resumable_claude_session_id(
                     spec_id=spec_id,

@@ -1271,7 +1271,6 @@ async function archiveSelectedSpecWithGate() {
     });
     return;
   }
-  if (!confirm(`确认归档 ${sp.code}「${sp.title}」？`)) return;
   await executeArchiveSpec(sp);
 }
 
