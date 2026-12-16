@@ -198,3 +198,30 @@ def test_move_central_spec_between_projects(tmp_path: Path, capsys) -> None:
         hub_data, "move", "verify-proto", "--project", "proj-b", capsys=capsys
     )
     assert code == 0 and same["project"] == "proj-b"
+
+
+def test_parse_phase_headings_with_annotations_and_space_separators() -> None:
+    from spec_hub.specs.document import parse_spec_text
+
+    md = (
+        "# Multi-Phase Spec\n\n"
+        "## 落地路径与阶段 TODO\n\n"
+        "### P1：基础能力\n"
+        "- [x] T1\n\n"
+        "### P6（后续规划）：双向关系与解耦接入\n"
+        "- [ ] T6\n\n"
+        "### P7 (Optional): Follow-up cleanup\n"
+        "- [ ] T7\n\n"
+        "### P8 空格分隔标题\n"
+        "- [ ] T8\n\n"
+        "### P9（仅备注）\n"
+        "- [ ] T9\n"
+    )
+    parsed = parse_spec_text(md)
+    assert [(p.id, p.title, p.done, p.total) for p in parsed.phases] == [
+        ("P1", "基础能力", 1, 1),
+        ("P6", "双向关系与解耦接入", 0, 1),
+        ("P7", "Follow-up cleanup", 0, 1),
+        ("P8", "空格分隔标题", 0, 1),
+        ("P9", "（仅备注）", 0, 1),
+    ]

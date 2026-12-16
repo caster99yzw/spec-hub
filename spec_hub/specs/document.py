@@ -7,7 +7,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-PHASE_HEADING_RE = re.compile(r"^(#{2,4})\s+(P\d+(?:-[A-Za-z0-9]+)?)(?:\s*[:：\-—–·]\s*(.*))?$")
+PHASE_HEADING_RE = re.compile(
+    r"^(#{2,4})\s+(P\d+(?:-[A-Za-z0-9]+)?)"
+    r"(?:\s*(?:[（(][^）)\r\n]+[）)])?\s*[:：\-—–·]\s*(.*)|\s+(.+)|\s*([（(][^）)\r\n]+[）)]))?$"
+)
 TODO_LINE_RE = re.compile(r"^(\s*-\s+\[)([ xX])(\]\s+)(.*)$")
 H1_RE = re.compile(r"^#\s+(.+?)\s*$")
 STATUS_QUOTE_RE = re.compile(r"^>\s*状态\s*[:：]\s*(.+?)\s*$")
@@ -224,7 +227,7 @@ def parse_spec_text(text: str, fallback_title: str = "") -> ParsedSpec:
         if m_phase:
             current_phase = PhaseInfo(
                 id=m_phase.group(2).upper(),
-                title=(m_phase.group(3) or "").strip(),
+                title=(m_phase.group(3) or m_phase.group(4) or m_phase.group(5) or "").strip(),
                 line_no=line_no,
                 todos=[],
             )
