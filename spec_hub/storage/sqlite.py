@@ -48,10 +48,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     mode TEXT NOT NULL CHECK(mode IN ('create', 'implement', 'verify', 'chat')),
     label TEXT NOT NULL DEFAULT '',
     cwd TEXT NOT NULL,
+    output_dir TEXT,
     status TEXT NOT NULL CHECK(status IN ('running', 'waiting', 'idle', 'exited')),
     claude_session_id TEXT,
     started_at TEXT NOT NULL,
-    ended_at TEXT
+    ended_at TEXT,
+    closed_by_user INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_spec_id ON sessions(spec_id);
@@ -101,6 +103,14 @@ class SQLiteStore:
             conn.execute("ALTER TABLE sessions ADD COLUMN claude_session_id TEXT")
         if "label" not in sess_cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN label TEXT NOT NULL DEFAULT ''")
+        if "output_dir" not in sess_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN output_dir TEXT")
+        if "closed_by_user" not in sess_cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN closed_by_user INTEGER NOT NULL DEFAULT 0")
+            # Legacy exited verify rows predate `closed_by_user` tracking — do not resurrect historical tabs on upgrade.
+            conn.execute(
+                "UPDATE sessions SET closed_by_user = 1 WHERE mode = 'verify' AND status = 'exited'"
+            )
 
         # Upgrade old CHECK constraint on sessions.mode to include 'verify' and 'chat'
         sess_row = conn.execute(
@@ -119,18 +129,20 @@ class SQLiteStore:
                     mode TEXT NOT NULL CHECK(mode IN ('create', 'implement', 'verify', 'chat')),
                     label TEXT NOT NULL DEFAULT '',
                     cwd TEXT NOT NULL,
+                    output_dir TEXT,
                     status TEXT NOT NULL CHECK(status IN ('running', 'waiting', 'idle', 'exited')),
                     claude_session_id TEXT,
                     started_at TEXT NOT NULL,
-                    ended_at TEXT
+                    ended_at TEXT,
+                    closed_by_user INTEGER NOT NULL DEFAULT 0
                 );
                 INSERT INTO sessions_new(
-                    id, spec_id, project_id, mode, label, cwd, status,
-                    claude_session_id, started_at, ended_at
+                    id, spec_id, project_id, mode, label, cwd, output_dir, status,
+                    claude_session_id, started_at, ended_at, closed_by_user
                 )
                 SELECT
-                    id, spec_id, project_id, mode, label, cwd, status,
-                    claude_session_id, started_at, ended_at
+                    id, spec_id, project_id, mode, label, cwd, output_dir, status,
+                    claude_session_id, started_at, ended_at, closed_by_user
                 FROM sessions;
                 DROP TABLE sessions;
                 ALTER TABLE sessions_new RENAME TO sessions;

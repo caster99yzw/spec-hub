@@ -340,6 +340,8 @@ def test_sqlite_sessions_migration_adds_verify_mode_and_label_losslessly(tmp_pat
         assert legacy is not None
         assert legacy["mode"] == "implement"
         assert legacy["label"] == ""
+        assert legacy["output_dir"] is None
+        assert legacy["closed_by_user"] == 0
         assert legacy["claude_session_id"] == "old-uuid"
 
         c.execute(
@@ -361,6 +363,74 @@ def test_sqlite_sessions_migration_adds_verify_mode_and_label_losslessly(tmp_pat
         crow = c.execute("SELECT * FROM sessions WHERE id = 'chat-s1'").fetchone()
         assert crow["mode"] == "chat"
         assert crow["label"] == "会话 1"
+
+    # Upgrade from a pre-v0.3.5 DB that already has `verify` mode but lacks `output_dir`/`closed_by_user`:
+    # historical `exited` verify rows must be marked `closed_by_user = 1` so they do not resurrect on upgrade.
+    v034_paths = resolve_paths(tmp_path / "v034-data")
+    conn2 = sqlite3.connect(str(v034_paths.db_path))
+    conn2.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            root_path TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE specs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL DEFAULT 'SPEC-001',
+            slug TEXT NOT NULL UNIQUE,
+            title TEXT NOT NULL,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            status TEXT NOT NULL CHECK(status IN ('draft', 'saved', 'in_progress', 'done', 'archived')),
+            storage_mode TEXT NOT NULL CHECK(storage_mode IN ('central', 'linked')),
+            file_path TEXT NOT NULL,
+            phases_json TEXT NOT NULL DEFAULT '[]',
+            ext_data_json TEXT NOT NULL DEFAULT '{}',
+            claude_session_id TEXT,
+            doc_date TEXT NOT NULL DEFAULT '',
+            file_mtime_ns INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            archived_at TEXT
+        );
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            spec_id INTEGER REFERENCES specs(id) ON DELETE SET NULL,
+            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            mode TEXT NOT NULL CHECK(mode IN ('create', 'implement', 'verify', 'chat')),
+            label TEXT NOT NULL DEFAULT '',
+            cwd TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('running', 'waiting', 'idle', 'exited')),
+            claude_session_id TEXT,
+            started_at TEXT NOT NULL,
+            ended_at TEXT
+        );
+        INSERT INTO projects(id, name, root_path, created_at) VALUES (1, 'p1', '/tmp/p1', '2026-12-01T00:00:00+00:00');
+        INSERT INTO sessions(id, spec_id, project_id, mode, label, cwd, status, claude_session_id, started_at, ended_at)
+        VALUES
+            ('hist-v-exited', NULL, 1, 'verify', 'Old Verify', '/tmp/p1', 'exited', 'v-old-1', '2026-12-10T00:00:00+00:00', '2026-12-10T01:00:00+00:00'),
+            ('hist-v-running', NULL, 1, 'verify', 'Active Verify', '/tmp/p1', 'running', 'v-old-2', '2026-12-11T00:00:00+00:00', NULL),
+            ('hist-impl-exited', NULL, 1, 'implement', '', '/tmp/p1', 'exited', 'i-old-1', '2026-12-10T00:00:00+00:00', '2026-12-10T01:00:00+00:00');
+        """
+    )
+    conn2.commit()
+    conn2.close()
+
+    store2 = SQLiteStore(v034_paths)
+    store2 = SQLiteStore(v034_paths)
+    with store2.connect() as c2:
+        rows = {
+            r["id"]: r["closed_by_user"]
+            for r in c2.execute("SELECT id, closed_by_user FROM sessions").fetchall()
+        }
+        assert rows == {
+            "hist-v-exited": 1,
+            "hist-v-running": 0,
+            "hist-impl-exited": 0,
+        }
 
 
 def test_parallel_verify_sessions_isolation_logging_stop_guard_and_cleanup(tmp_path: Path) -> None:
@@ -741,3 +811,216 @@ def test_start_session_auto_trusts_claude_cwd_only_for_claude_binary(
         data = json.loads(fake_cfg.read_text(encoding="utf-8"))
         key = sess_mod._claude_project_config_key(str(proj))
         assert data["projects"][key]["hasTrustDialogAccepted"] is True
+
+
+def test_verify_sessions_restore_after_workbench_restart_with_isolation_and_edge_cases(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Verify tabs survive workbench restart (`close_all`) while user-closed tabs, chat tabs,
+    missing transcripts, and archived specs are never restored.
+    """
+    from spec_hub.workbench import sessions as sess_mod
+
+    hub_data = tmp_path / "hub-data"
+    proj_dir = tmp_path / "verify-restore-proj"
+    (proj_dir / "verify").mkdir(parents=True)
+    (proj_dir / "verify" / "v-alpha.md").write_text("# Alpha Verify\n\n- step 1\n", encoding="utf-8")
+    (proj_dir / "verify" / "v-beta.md").write_text("# Beta Verify\n\n- step 2\n", encoding="utf-8")
+    (proj_dir / "verify" / "v-gamma.md").write_text("# Gamma Verify\n\n- step 3\n", encoding="utf-8")
+
+    # Track transcripts on disk via fake map keyed by (csid, resolved_cwd)
+    transcripts: set[tuple[str, str]] = set()
+    spawn_calls: list[list[str] | str] = []
+
+    def _fake_transcript_exists(session_uuid: str, cwd: str | None = None) -> bool:
+        if not session_uuid:
+            return False
+        norm_cwd = str(Path(cwd).resolve()) if cwd else ""
+        return (session_uuid, norm_cwd) in transcripts
+
+    real_spawn = FakePtyProcess.spawn
+
+    def _recording_spawn(spawn_cmd, *, cwd, dimensions, env):
+        spawn_calls.append(spawn_cmd)
+        return real_spawn(spawn_cmd, cwd=cwd, dimensions=dimensions, env=env)
+
+    monkeypatch.setattr(sess_mod, "_claude_session_transcript_exists", _fake_transcript_exists)
+    monkeypatch.setattr(sess_mod, "_spawn_pty", _recording_spawn)
+
+    # ── First workbench run: start main + 3 verify tabs + 1 chat tab ──
+    app1 = create_app(resolve_paths(hub_data))
+    with TestClient(app1) as client1:
+        assert client1.post("/api/projects", json={"name": "vr-proj", "root_path": str(proj_dir)}).status_code == 200
+        assert client1.post("/api/specs", json={"slug": "vr-spec", "project": "vr-proj", "title": "Verify Restore"}).status_code == 200
+        assert client1.post("/api/specs/vr-spec/status", json={"status": "in_progress"}).status_code == 200
+
+        main_sess = client1.post("/api/specs/vr-spec/session", json={"command": "claude.cmd"}).json()
+        main_csid = main_sess["claude_session_id"]
+        transcripts.add((main_csid, str(proj_dir.resolve())))
+
+        # Start 3 verify sessions (Alpha, Beta, Gamma) + 1 chat session
+        v_res = client1.post(
+            "/api/specs/vr-spec/verify-sessions",
+            json={
+                "verifies": [
+                    {"project": "vr-proj", "name": "v-alpha"},
+                    {"project": "vr-proj", "name": "v-beta"},
+                    {"project": "vr-proj", "name": "v-gamma"},
+                ],
+                "command": "claude.cmd",
+            },
+        )
+        assert v_res.status_code == 200
+        v_alpha, v_beta, v_gamma = v_res.json()["sessions"]
+        alpha_csid = v_alpha["claude_session_id"]
+        beta_csid = v_beta["claude_session_id"]
+        gamma_csid = v_gamma["claude_session_id"]
+        alpha_out = v_alpha["output_dir"]
+
+        # Only Alpha and Beta have persisted transcripts; Gamma has no transcript on disk
+        transcripts.add((alpha_csid, str(proj_dir.resolve())))
+        transcripts.add((beta_csid, str(proj_dir.resolve())))
+
+        # Also open a chat tab with a transcript (must NOT be restored)
+        chat_sess = client1.post("/api/specs/vr-spec/chat-sessions", json={"command": "claude.cmd"}).json()["session"]
+        transcripts.add((chat_sess["claude_session_id"], str(proj_dir.resolve())))
+
+        # User explicitly closes Beta via DELETE (× button) -> must NOT be restored after restart
+        assert client1.delete(f"/api/sessions/{v_beta['session_id']}").status_code == 200
+
+    # Exiting `with TestClient(app1)` invokes lifespan `sessions.close_all()` (closed_by_user=False).
+    # ── Second workbench run: restart & verify automatic restore ──
+    spawn_calls.clear()
+    app2 = create_app(resolve_paths(hub_data))
+    with TestClient(app2) as client2:
+        detail = client2.get("/api/specs/vr-spec").json()
+        # Only Alpha is resumable (Beta was user-closed, Gamma has no transcript, Chat is ignored)
+        assert detail["resumable_verify_count"] == 1
+        assert detail["sessions"] == []
+
+        restored_res = client2.post(
+            "/api/specs/vr-spec/verify-sessions/restore",
+            json={"command": "claude.cmd"},
+        )
+        assert restored_res.status_code == 200
+        restored_list = restored_res.json()["sessions"]
+        assert len(restored_list) == 1
+        r_alpha = restored_list[0]
+        assert r_alpha["mode"] == "verify"
+        assert r_alpha["label"] == "Alpha Verify"
+        assert r_alpha["claude_session_id"] == alpha_csid
+        assert r_alpha["resumed"] is True
+        assert r_alpha["output_dir"] == alpha_out
+        assert r_alpha["report_path"] == str(Path(alpha_out) / "report.md")
+        assert ["--resume", alpha_csid] == spawn_calls[0][1:3]
+
+        # Idempotent: calling restore again while Alpha is already live returns [] (no duplicates)
+        second_restore = client2.post(
+            "/api/specs/vr-spec/verify-sessions/restore",
+            json={"command": "claude.cmd"},
+        ).json()
+        assert second_restore["sessions"] == []
+        assert client2.get("/api/specs/vr-spec").json()["resumable_verify_count"] == 0
+
+        # Restoring verify never overwrote spec's main claude_session_id
+        assert client2.get("/api/specs/vr-spec").json()["claude_session_id"] != alpha_csid
+
+    # ── Third workbench run: chained restart restores Alpha AGAIN (new DB row replaced old row) ──
+    spawn_calls.clear()
+    app3 = create_app(resolve_paths(hub_data))
+    with TestClient(app3) as client3:
+        assert client3.get("/api/specs/vr-spec").json()["resumable_verify_count"] == 1
+        r3 = client3.post(
+            "/api/specs/vr-spec/verify-sessions/restore",
+            json={"command": "claude.cmd"},
+        ).json()["sessions"]
+        assert len(r3) == 1
+        assert r3[0]["claude_session_id"] == alpha_csid
+        assert r3[0]["resumed"] is True
+
+        # Archiving the spec clears resumable verify sessions permanently
+        assert client3.post("/api/specs/vr-spec/archive", json={}).status_code == 200
+        assert client3.get("/api/specs/vr-spec").json()["resumable_verify_count"] == 0
+
+    # ── Fourth workbench run: archived spec restores nothing ──
+    app4 = create_app(resolve_paths(hub_data))
+    with TestClient(app4) as client4:
+        assert client4.get("/api/specs/vr-spec").json()["resumable_verify_count"] == 0
+        r4 = client4.post(
+            "/api/specs/vr-spec/verify-sessions/restore",
+            json={"command": "claude.cmd"},
+        ).json()["sessions"]
+        assert r4 == []
+
+
+def test_verify_restore_skips_deleted_cwd_and_restores_multiple_tabs_in_order(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Restoring verify sessions preserves launch order across multiple projects and skips missing cwds."""
+    import shutil
+    from spec_hub.workbench import sessions as sess_mod
+
+    hub_data = tmp_path / "hub-data"
+    proj_a = tmp_path / "proj-a"
+    proj_b = tmp_path / "proj-b"
+    proj_gone = tmp_path / "proj-gone"
+    for p, name, title in (
+        (proj_a, "v-one", "First Verify"),
+        (proj_b, "v-two", "Second Verify"),
+        (proj_gone, "v-gone", "Gone Verify"),
+    ):
+        (p / "verify").mkdir(parents=True)
+        (p / "verify" / f"{name}.md").write_text(f"# {title}\n\n- run\n", encoding="utf-8")
+
+    transcripts: set[tuple[str, str]] = set()
+    monkeypatch.setattr(
+        sess_mod,
+        "_claude_session_transcript_exists",
+        lambda csid, cwd=None: (csid, str(Path(cwd).resolve())) in transcripts if cwd else False,
+    )
+
+    app1 = create_app(resolve_paths(hub_data))
+    with TestClient(app1) as client1:
+        for pname, pdir in (("proj-a", proj_a), ("proj-b", proj_b), ("proj-gone", proj_gone)):
+            assert client1.post("/api/projects", json={"name": pname, "root_path": str(pdir)}).status_code == 200
+        assert client1.post("/api/specs", json={"slug": "multi-vr", "project": "proj-a", "title": "Multi Verify"}).status_code == 200
+
+        res = client1.post(
+            "/api/specs/multi-vr/verify-sessions",
+            json={
+                "verifies": [
+                    {"project": "proj-a", "name": "v-one"},
+                    {"project": "proj-gone", "name": "v-gone"},
+                    {"project": "proj-b", "name": "v-two"},
+                ],
+                "command": "claude.cmd",
+            },
+        )
+        assert res.status_code == 200
+        s1, s_gone, s2 = res.json()["sessions"]
+        transcripts.add((s1["claude_session_id"], str(proj_a.resolve())))
+        transcripts.add((s_gone["claude_session_id"], str(proj_gone.resolve())))
+        transcripts.add((s2["claude_session_id"], str(proj_b.resolve())))
+
+    # Remove `proj_gone` directory before restart
+    shutil.rmtree(proj_gone)
+
+    app2 = create_app(resolve_paths(hub_data))
+    with TestClient(app2) as client2:
+        detail = client2.get("/api/specs/multi-vr").json()
+        assert detail["resumable_verify_count"] == 2
+
+        restored = client2.post(
+            "/api/specs/multi-vr/verify-sessions/restore",
+            json={"command": "claude.cmd"},
+        ).json()["sessions"]
+        assert [(s["label"], s["project"], s["resumed"]) for s in restored] == [
+            ("First Verify", "proj-a", True),
+            ("Second Verify", "proj-b", True),
+        ]
+        assert [s["claude_session_id"] for s in restored] == [
+            s1["claude_session_id"],
+            s2["claude_session_id"],
+        ]

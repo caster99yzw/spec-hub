@@ -633,30 +633,65 @@ class SessionManager:
         mode: str,
         label: str,
         cwd: str,
+        output_dir: str | None = None,
     ) -> None:
         with self.store.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO sessions(id, spec_id, project_id, mode, label, cwd, status, claude_session_id, started_at, ended_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, NULL)
+                INSERT INTO sessions(
+                    id, spec_id, project_id, mode, label, cwd, output_dir,
+                    status, claude_session_id, started_at, ended_at, closed_by_user
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, NULL, 0)
                 """,
-                (session_id, spec_id, project_id, mode, label, cwd, claude_session_id, utc_now_iso()),
+                (
+                    session_id,
+                    spec_id,
+                    project_id,
+                    mode,
+                    label,
+                    cwd,
+                    output_dir,
+                    claude_session_id,
+                    utc_now_iso(),
+                ),
             )
 
-    def _record_status(self, session_id: str, status: str, *, ended: bool = False) -> None:
+    def _record_status(
+        self,
+        session_id: str,
+        status: str,
+        *,
+        ended: bool = False,
+        closed_by_user: bool | None = None,
+    ) -> None:
         if status not in VALID_SESSION_STATUSES:
             return
+        clauses = ["status = ?"]
+        params: list[Any] = [status]
+        if ended:
+            clauses.append("ended_at = ?")
+            params.append(utc_now_iso())
+        if closed_by_user is not None:
+            clauses.append("closed_by_user = ?")
+            params.append(1 if closed_by_user else 0)
+        params.append(session_id)
         with self.store.connect() as conn:
-            if ended:
-                conn.execute(
-                    "UPDATE sessions SET status = ?, ended_at = ? WHERE id = ?",
-                    (status, utc_now_iso(), session_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE sessions SET status = ? WHERE id = ?",
-                    (status, session_id),
-                )
+            conn.execute(
+                f"UPDATE sessions SET {', '.join(clauses)} WHERE id = ?",
+                tuple(params),
+            )
+
+    def mark_session_closed_by_user(self, session_id: str) -> None:
+        with self.store.connect() as conn:
+            conn.execute("UPDATE sessions SET closed_by_user = 1 WHERE id = ?", (session_id,))
+
+    def mark_spec_verify_sessions_closed(self, spec_id: int) -> None:
+        with self.store.connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET closed_by_user = 1 WHERE spec_id = ? AND mode = 'verify'",
+                (spec_id,),
+            )
 
     def _record_claude_session_id(
         self,
@@ -795,23 +830,31 @@ class SessionManager:
         session_id = uuid.uuid4().hex[:12]
 
         # Attach deterministic Claude session UUID so next open can `--resume <uuid>`.
-        # Side-tab sessions (`verify`, `chat`) always launch fresh and never `--resume`.
+        # Chat tabs always launch fresh; verify tabs can `--resume` when explicitly restoring a prior verify tab.
         is_claude_bin = "claude" in os.path.basename(base_cmd).lower()
-        eff_claude_sid = None if is_side_tab else claude_session_id
+        eff_claude_sid = claude_session_id if (not is_side_tab or mode == "verify") else None
         did_resume = False
         hook_settings_file: str | None = None
         spawn_cmd: str | list[str] = base_cmd
         if is_claude_bin:
             _ensure_claude_workspace_trusted(cwd)
-            resumable_sid = (
-                self.resolve_resumable_claude_session_id(
+            if resume and mode == "verify":
+                resumable_sid = (
+                    eff_claude_sid
+                    if (
+                        eff_claude_sid
+                        and _claude_session_transcript_exists(eff_claude_sid, cwd=cwd)
+                    )
+                    else None
+                )
+            elif resume and not is_side_tab:
+                resumable_sid = self.resolve_resumable_claude_session_id(
                     spec_id=spec_id,
                     saved_csid=eff_claude_sid,
                     cwd=cwd,
                 )
-                if (resume and not is_side_tab)
-                else None
-            )
+            else:
+                resumable_sid = None
             if resumable_sid:
                 eff_claude_sid = resumable_sid
                 spawn_cmd = [base_cmd, "--resume", eff_claude_sid]
@@ -920,6 +963,7 @@ class SessionManager:
             mode=mode,
             label=label,
             cwd=cwd,
+            output_dir=resolved_output_dir,
         )
 
         t = threading.Thread(
@@ -1056,7 +1100,105 @@ class SessionManager:
         except Exception:
             pass
 
-    def stop_session(self, session_id: str) -> bool:
+    def list_resumable_verify_sessions(self, spec_id: int) -> list[dict[str, Any]]:
+        """Return unclosed prior `verify` sessions for `spec_id` that have a resumable Claude transcript."""
+        with self.store.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.id, s.spec_id, s.project_id, p.name AS project_name,
+                       s.label, s.cwd, s.output_dir, s.claude_session_id, s.started_at
+                FROM sessions s
+                JOIN projects p ON p.id = s.project_id
+                WHERE s.spec_id = ?
+                  AND s.mode = 'verify'
+                  AND s.closed_by_user = 0
+                  AND s.claude_session_id IS NOT NULL
+                  AND s.claude_session_id != ''
+                ORDER BY s.started_at ASC, s.rowid ASC
+                """,
+                (spec_id,),
+            ).fetchall()
+
+        with self._lock:
+            live_csids = {
+                s.claude_session_id
+                for s in self._sessions.values()
+                if s.is_verify
+                and s.spec_id == spec_id
+                and s.compute_live_status() != "exited"
+                and s.claude_session_id
+            }
+
+        resumable: list[dict[str, Any]] = []
+        seen_csids: set[str] = set()
+        for r in rows:
+            csid = str(r["claude_session_id"] or "").strip()
+            cwd = str(r["cwd"] or "")
+            if not csid or csid in live_csids or csid in seen_csids:
+                continue
+            if not cwd or not os.path.isdir(cwd):
+                continue
+            if not _claude_session_transcript_exists(csid, cwd=cwd):
+                continue
+            seen_csids.add(csid)
+            resumable.append(
+                {
+                    "prior_session_id": str(r["id"]),
+                    "spec_id": int(r["spec_id"]),
+                    "project_id": int(r["project_id"]),
+                    "project_name": str(r["project_name"]),
+                    "label": str(r["label"] or ""),
+                    "cwd": cwd,
+                    "output_dir": str(r["output_dir"]) if r["output_dir"] else None,
+                    "claude_session_id": csid,
+                }
+            )
+        return resumable
+
+    def restore_verify_sessions_for_spec(
+        self,
+        *,
+        spec_id: int,
+        spec_slug: str,
+        command: str | None = None,
+        cols: int = 120,
+        rows: int = 32,
+        hook_base_url: str | None = None,
+    ) -> list[ClaudeSession]:
+        """Re-spawn all unclosed, resumable `verify` tabs for a spec after workbench restart."""
+        candidates = self.list_resumable_verify_sessions(spec_id)
+        restored: list[ClaudeSession] = []
+        for item in candidates:
+            prior_id = item["prior_session_id"]
+            try:
+                sess = self.start_session(
+                    project_id=item["project_id"],
+                    project_name=item["project_name"],
+                    cwd=item["cwd"],
+                    mode="verify",
+                    label=item["label"],
+                    spec_id=spec_id,
+                    spec_slug=spec_slug,
+                    command=command,
+                    claude_session_id=item["claude_session_id"],
+                    resume=True,
+                    reuse_existing=False,
+                    cols=cols,
+                    rows=rows,
+                    hook_base_url=hook_base_url,
+                    output_dir=item["output_dir"],
+                )
+            except Exception:
+                continue
+            # Retire the superseded DB row so a future restart restores only the new row.
+            try:
+                self.mark_session_closed_by_user(prior_id)
+            except Exception:
+                pass
+            restored.append(sess)
+        return restored
+
+    def stop_session(self, session_id: str, *, closed_by_user: bool = True) -> bool:
         session = self.get_session(session_id)
         if not session:
             return False
@@ -1085,7 +1227,12 @@ class SessionManager:
                     else:
                         self._spec_side_sessions.pop(session.spec_slug, None)
         try:
-            self._record_status(session_id, "exited", ended=True)
+            self._record_status(
+                session_id,
+                "exited",
+                ended=True,
+                closed_by_user=True if closed_by_user else None,
+            )
         except Exception:
             pass
         return True
@@ -1097,6 +1244,10 @@ class SessionManager:
         except Exception:
             pass
         with self._lock:
-            sids = list(self._sessions.keys())
-        for sid in sids:
-            self.stop_session(sid)
+            live_sids = [
+                sid
+                for sid, sess in self._sessions.items()
+                if sess.compute_live_status() != "exited"
+            ]
+        for sid in live_sids:
+            self.stop_session(sid, closed_by_user=False)

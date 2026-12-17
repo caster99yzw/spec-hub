@@ -118,6 +118,12 @@ class StartVerifySessionsReq(BaseModel):
     rows: int = 32
 
 
+class RestoreVerifySessionsReq(BaseModel):
+    command: str | None = None
+    cols: int = 120
+    rows: int = 32
+
+
 class StartChatSessionReq(BaseModel):
     label: str = ""
     command: str | None = None
@@ -162,6 +168,11 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         sess = sessions.get_session_for_spec(sp["slug"])
         sp["session"] = sess.to_summary() if sess else None
         sp["sessions"] = sessions.list_sessions_for_spec(sp["slug"])
+        sp["resumable_verify_count"] = (
+            len(sessions.list_resumable_verify_sessions(sp["id"]))
+            if sp.get("status") not in ("archived", "done") and sp.get("id") is not None
+            else 0
+        )
         return sp
 
     @app.exception_handler(HookBlockedError)
@@ -364,11 +375,12 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
     @app.post("/api/specs/{slug}/archive")
     def archive_spec(slug: str, req: ArchiveReq | None = None):
         try:
-            return _with_session(
-                service.archive_spec(slug, no_hooks=req.no_hooks if req else False)
-            )
+            archived = service.archive_spec(slug, no_hooks=req.no_hooks if req else False)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        if archived.get("id") is not None:
+            sessions.mark_spec_verify_sessions_closed(archived["id"])
+        return _with_session(archived)
 
     @app.post("/api/specs/{slug}/open-dir")
     def open_dir(slug: str):
@@ -716,6 +728,34 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         return {
             "spec_slug": spec["slug"],
             "sessions": started_summaries,
+        }
+
+    @app.post("/api/specs/{slug}/verify-sessions/restore")
+    def restore_verify_sessions(
+        slug: str,
+        request: Request,
+        req: RestoreVerifySessionsReq | None = None,
+    ):
+        body = req or RestoreVerifySessionsReq()
+        try:
+            spec = service.show_spec(slug, include_content=False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        if spec.get("status") in ("archived", "done"):
+            return {"spec_slug": spec["slug"], "sessions": []}
+
+        restored = sessions.restore_verify_sessions_for_spec(
+            spec_id=spec["id"],
+            spec_slug=spec["slug"],
+            command=body.command,
+            cols=body.cols,
+            rows=body.rows,
+            hook_base_url=_request_hook_base(request),
+        )
+        return {
+            "spec_slug": spec["slug"],
+            "sessions": [s.to_summary() for s in restored],
         }
 
     @app.post("/api/specs/{slug}/chat-sessions")

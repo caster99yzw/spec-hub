@@ -758,6 +758,40 @@ function renderSpecGroups() {
 
 // ── Select Spec & State-Driven Claude Lifecycle ──────────────────────────
 
+async function restoreVerifySessionsForSpec(sp, { showAgentIfRestored = false } = {}) {
+  if (!sp || sp.status === "archived" || sp.status === "done") return 0;
+  if (!sp.resumable_verify_count) return 0;
+  try {
+    const dims = estimateTerminalDims();
+    const res = await api(
+      `/api/specs/${encodeURIComponent(sp.slug)}/verify-sessions/restore`,
+      {
+        method: "POST",
+        body: JSON.stringify({ ...dims }),
+      }
+    );
+    const restored = (res && Array.isArray(res.sessions) ? res.sessions : []);
+    if (restored.length === 0) return 0;
+    if (state.selectedSlug === sp.slug && state.selectedSpec) {
+      for (const s of restored) {
+        upsertSpecSession(state.selectedSpec, s);
+      }
+      state.selectedSpec.resumable_verify_count = 0;
+      renderTerminalTabs();
+      if (showAgentIfRestored && !state.showAgent) {
+        state.activeTabBySpec[sp.slug] = restored[0].session_id;
+        renderTerminalTabs();
+        applyPaneVisibility({ showAgent: true, showDoc: sp.status !== "in_progress" });
+        attachTerminal(restored[0].session_id);
+      }
+    }
+    return restored.length;
+  } catch (err) {
+    showBanner(`自动恢复验证会话失败: ${err.message}`, "warn");
+    return 0;
+  }
+}
+
 async function selectSpec(slug) {
   state.selectedSlug = slug;
   state.selectedPhaseId = null;
@@ -767,52 +801,61 @@ async function selectSpec(slug) {
   renderWorkspace();
 
   const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
-  if (hasLiveSession) return;
+  let restoredMain = false;
 
-  // Draft stage: auto-resume prior drafting conversation if one exists, otherwise start fresh
-  if (sp.status === "draft") {
-    try {
-      const dims = estimateTerminalDims();
-      const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
-        method: "POST",
-        body: JSON.stringify({ resume: true, ...dims }),
-      });
-      if (state.selectedSlug === sp.slug) {
-        upsertSpecSession(state.selectedSpec, sess);
-        state.activeTabBySpec[sp.slug] = "main";
-        renderTerminalTabs();
-        applyPaneVisibility({ showAgent: true, showDoc: true });
-        attachTerminal(sess.session_id);
-        if (sess.resumed) {
-          showBanner(`已自动恢复 ${sp.code} 的草稿 Claude 会话`, "info");
+  if (!hasLiveSession) {
+    const isDraft = sp.status === "draft";
+    const shouldResumeMain = isDraft || (sp.status === "in_progress" && !!sp.claude_session_id);
+    if (shouldResumeMain) {
+      try {
+        const dims = estimateTerminalDims();
+        const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
+          method: "POST",
+          body: JSON.stringify({ resume: true, ...dims }),
+        });
+        if (state.selectedSlug === sp.slug) {
+          upsertSpecSession(state.selectedSpec, sess);
+          state.activeTabBySpec[sp.slug] = "main";
+          renderTerminalTabs();
+          applyPaneVisibility({ showAgent: true, showDoc: isDraft });
+          attachTerminal(sess.session_id);
+          restoredMain = isDraft ? !!sess.resumed : true;
         }
-        await loadSpecs();
+      } catch (err) {
+        showBanner(
+          isDraft ? `启动草稿 Claude 失败: ${err.message}` : `自动恢复会话失败: ${err.message}`,
+          "warn"
+        );
       }
-    } catch (err) {
-      showBanner(`启动草稿 Claude 失败: ${err.message}`, "warn");
     }
-    return;
   }
 
-  // In-progress stage: auto-resume the remembered Claude session in Agent-focused primary view
-  if (sp.status === "in_progress" && sp.claude_session_id) {
-    try {
-      const dims = estimateTerminalDims();
-      const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
-        method: "POST",
-        body: JSON.stringify({ resume: true, ...dims }),
-      });
-      if (state.selectedSlug === sp.slug) {
-        upsertSpecSession(state.selectedSpec, sess);
-        state.activeTabBySpec[sp.slug] = "main";
-        renderTerminalTabs();
-        applyPaneVisibility({ showAgent: true, showDoc: false });
-        attachTerminal(sess.session_id);
-        showBanner(`已自动恢复 ${sp.code} 的 Claude 会话`, "info");
-        await loadSpecs();
-      }
-    } catch (err) {
-      showBanner(`自动恢复会话失败: ${err.message}`, "warn");
+  // Restore any unclosed Verify tabs that were running before workbench shutdown
+  const restoredVerifyCount = await restoreVerifySessionsForSpec(sp, {
+    showAgentIfRestored: !hasLiveSession && !restoredMain,
+  });
+
+  if (state.selectedSlug === sp.slug) {
+    if (restoredMain && restoredVerifyCount > 0) {
+      showBanner(
+        `已自动恢复 ${sp.code} 的主会话与 ${restoredVerifyCount} 个验证会话`,
+        "info"
+      );
+    } else if (restoredMain) {
+      showBanner(
+        sp.status === "draft"
+          ? `已自动恢复 ${sp.code} 的草稿 Claude 会话`
+          : `已自动恢复 ${sp.code} 的 Claude 会话`,
+        "info"
+      );
+    } else if (restoredVerifyCount > 0) {
+      showBanner(
+        `已自动恢复 ${sp.code} 的 ${restoredVerifyCount} 个验证会话`,
+        "info"
+      );
+    }
+    if (restoredMain || restoredVerifyCount > 0 || (!hasLiveSession && sp.status === "draft")) {
+      await loadSpecs();
     }
   }
 }
