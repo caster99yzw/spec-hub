@@ -10,6 +10,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+from spec_hub import __version_display__
 from spec_hub.storage import HubPaths, resolve_paths
 
 BUNDLED_ICON_PATH = Path(__file__).resolve().parent / "static" / "spechub.ico"
@@ -74,7 +75,7 @@ def launch_desktop(paths: HubPaths | None = None, *, port: int = 8770) -> int:
         server.should_exit = True
 
     window = webview.create_window(
-        title="Spec Hub",
+        title=f"Spec Hub {__version_display__}",
         url=base_url,
         width=1440,
         height=900,

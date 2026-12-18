@@ -1024,3 +1024,27 @@ def test_verify_restore_skips_deleted_cwd_and_restores_multiple_tabs_in_order(
             s1["claude_session_id"],
             s2["claude_session_id"],
         ]
+
+
+def test_health_and_cli_expose_version_with_release_date(tmp_path: Path) -> None:
+    import re
+    from spec_hub import __release_date__, __version__, __version_display__
+    from spec_hub.cli import build_parser
+
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", __release_date__)
+    assert __version_display__ == f"v{__version__}-{__release_date__}"
+
+    app = create_app(resolve_paths(tmp_path / "hub-data"))
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+        assert health["ok"] is True
+        assert health["version"] == __version__
+        assert health["release_date"] == __release_date__
+        assert health["version_display"] == __version_display__
+
+        html = client.get("/").text
+        assert 'id="app-version"' in html
+
+    parser = build_parser()
+    version_action = next(a for a in parser._actions if "--version" in a.option_strings)
+    assert version_action.version == f"spechub {__version__}"

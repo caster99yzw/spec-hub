@@ -2548,8 +2548,25 @@ function wireEvents() {
   });
 }
 
+async function loadAppMeta() {
+  try {
+    const health = await api("/api/health");
+    const versionDisplay = health && health.version_display;
+    if (!versionDisplay) return;
+    const versionEl = document.getElementById("app-version");
+    if (versionEl) {
+      versionEl.textContent = versionDisplay;
+      versionEl.title = `Spec Hub ${versionDisplay}`;
+    }
+    document.title = `Spec Hub ${versionDisplay}`;
+  } catch (_) {
+    // Non-fatal: version badge stays blank if health probe fails
+  }
+}
+
 async function boot() {
   wireEvents();
+  loadAppMeta();
   await loadProjects();
   await loadSpecs();
   setInterval(async () => {

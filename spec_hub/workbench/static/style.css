@@ -75,10 +75,12 @@ html, body {
 .resizer { width: 4px; margin-left: -2px; cursor: col-resize; z-index: 10; transition: background 0.15s; }
 .resizer:hover, .resizer.dragging { background: var(--accent); }
 
-.sidebar-top { display: flex; align-items: center; justify-content: space-between; padding: 14px 14px 10px; }
-.brand { display: flex; align-items: center; gap: 10px; }
+.sidebar-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 14px 10px; }
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .brand-logo { width: 26px; height: 26px; flex-shrink: 0; }
+.brand-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.15; }
 .brand-name { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+.brand-version { font-family: var(--mono); font-size: 11px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
 
 .sidebar-controls {
   padding: 4px 12px 12px;

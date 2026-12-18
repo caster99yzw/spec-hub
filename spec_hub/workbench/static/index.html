@@ -6,7 +6,7 @@
   <title>Spec Hub</title>
   <link rel="icon" type="image/x-icon" href="/static/spechub.ico" />
   <link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
-  <link rel="stylesheet" href="/static/style.css?v=16" />
+  <link rel="stylesheet" href="/static/style.css?v=17" />
 </head>
 <body>
   <div id="app" class="shell">
@@ -27,7 +27,10 @@
               </linearGradient>
             </defs>
           </svg>
-          <span class="brand-name">Spec Hub</span>
+          <div class="brand-text">
+            <span class="brand-name">Spec Hub</span>
+            <span id="app-version" class="brand-version"></span>
+          </div>
         </div>
         <button id="btn-create-spec" class="btn btn-primary" title="新建草稿（Ctrl+N）">
           <svg viewBox="0 0 16 16" fill="none"><path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
@@ -346,6 +349,6 @@
   <script src="/static/vendor/marked/marked.min.js"></script>
   <script src="/static/vendor/xterm/xterm.js"></script>
   <script src="/static/vendor/xterm/addon-fit.js"></script>
-  <script src="/static/app.js?v=21"></script>
+  <script src="/static/app.js?v=22"></script>
 </body>
 </html>

@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from spec_hub import __version__
+from spec_hub import __release_date__, __version__, __version_display__
 from spec_hub.plugins import HookBlockedError, PluginRegistry
 from spec_hub.specs import SpecService
 from spec_hub.storage import HubPaths, resolve_paths
@@ -201,7 +201,13 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health():
-        return {"ok": True, "data_dir": str(cfg.data_dir)}
+        return {
+            "ok": True,
+            "data_dir": str(cfg.data_dir),
+            "version": __version__,
+            "release_date": __release_date__,
+            "version_display": __version_display__,
+        }
 
     # ── Projects ──────────────────────────────────────────────────────────
 
