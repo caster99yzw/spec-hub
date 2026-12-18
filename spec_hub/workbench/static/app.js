@@ -1178,11 +1178,11 @@ async function startClaudeSession({ markInProgress, preserveLayout = false }) {
 }
 
 const TEMPLATE_PLACEHOLDER_PATTERNS = [
-  { re: /<要解决的问题/, label: "「背景」仍包含默认模板占位符" },
-  { re: /<本次交付应达到的结果>/, label: "「目标」仍包含默认模板占位符" },
-  { re: /<明确且可验收的需求>/, label: "「需求详述」仍包含默认模板占位符" },
+  { re: /<3~5 句话说清/, label: "「目标」仍包含默认模板占位符" },
+  { re: /<核心范围>/, label: "「边界与契约」仍包含默认模板占位符 <核心范围>" },
+  { re: /<高层架构、数据流或关键取舍/, label: "「方案概览」仍包含默认模板占位符" },
   { re: /<阶段名称>/, label: "阶段标题仍包含默认模板占位符 <阶段名称>" },
-  { re: /<具体动作与预期产物>/, label: "阶段 TODO 仍包含默认模板占位符 <具体动作与预期产物>" },
+  { re: /<具体动作>/, label: "阶段 TODO 仍包含默认模板占位符 <具体动作>" },
 ];
 
 function checkSaveGate(sp) {

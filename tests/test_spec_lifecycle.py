@@ -38,7 +38,7 @@ def test_spec_full_lifecycle_from_draft_to_central_archive(tmp_path: Path, capsy
     assert code == 0
     assert checked["todo"]["checked"] is True
     assert checked["phase_just_completed"] is True
-    assert "  - [x] <具体动作与预期产物>" in spec_file.read_text(encoding="utf-8")
+    assert "- [x] <具体动作>" in spec_file.read_text(encoding="utf-8")
 
     code, unchecked = _run_json(hub_data, "todo", "uncheck", "fast-distill", "P1", "1", capsys=capsys)
     assert code == 0
@@ -149,7 +149,7 @@ def test_archive_from_draft_marks_header_and_excludes_from_search(tmp_path: Path
     assert "草稿直接归档" in text
     assert "不参与搜索检索" in text
     # Checkboxes from draft are not falsely marked completed
-    assert "  - [ ] <具体动作与预期产物>" in text
+    assert "- [ ] <具体动作>" in text
 
     # Completely excluded from full-text search (both title and slug)
     _, hits_title = _run_json(hub_data, "search", "废弃的探索草稿唯一词", capsys=capsys)
