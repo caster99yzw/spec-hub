@@ -1,0 +1,199 @@
+"""Unit tests for silent Session -> LESSON distiller (transcript cleaning, thresholds, idempotency, worker)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from spec_hub.specs import SpecService
+from spec_hub.storage import resolve_paths
+from spec_hub.workbench.distiller import (
+    LessonDistiller,
+    clean_claude_transcript,
+    parse_distill_response,
+)
+
+
+def _write_transcript(path: Path, turns: list[tuple[str, str]], *, with_tool_noise: bool = True) -> None:
+    lines: list[str] = []
+    for role, text in turns:
+        content: list[dict] = [{"type": "text", "text": text}]
+        if with_tool_noise and role == "assistant":
+            content.append(
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "Read",
+                    "input": {"file_path": "huge.txt"},
+                }
+            )
+        if with_tool_noise and role == "user":
+            content.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": "X" * 5000,
+                    "is_error": False,
+                }
+            )
+            content.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_2",
+                    "content": "sqlite3.OperationalError: no such column: kind",
+                    "is_error": True,
+                }
+            )
+        lines.append(json.dumps({"type": role, "message": {"role": role, "content": content}}))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+class TestDistiller(unittest.TestCase):
+    def test_clean_claude_transcript_strips_tool_noise_and_keeps_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tfile = Path(td) / "sess.jsonl"
+            _write_transcript(
+                tfile,
+                [
+                    ("user", "请帮我加 kind 列 <system-reminder>internal</system-reminder>"),
+                    ("assistant", "好的，我去修改 sqlite.py"),
+                    ("user", "报错了，旧库没有 kind 列却提前建了索引"),
+                    ("assistant", "确认根因：SCHEMA_SQL 里不能在迁移前对新列建索引"),
+                    ("user", "以后迁移新列的索引必须放到 _migrate() 里建"),
+                ],
+            )
+            digest = clean_claude_transcript(tfile)
+            assert digest.user_turns == 3
+            assert digest.assistant_turns == 2
+            assert "internal" not in digest.digest_text
+            assert "X" * 100 not in digest.digest_text
+            assert "sqlite3.OperationalError: no such column: kind" in digest.digest_text
+            assert "迁移新列的索引必须放到 _migrate() 里建" in digest.digest_text
+
+    def test_parse_distill_response_handles_no_lesson_and_json(self) -> None:
+        assert parse_distill_response("NO_LESSON") is None
+        assert parse_distill_response("no_lesson\n") is None
+
+        payload = {
+            "category": "环境与平台陷阱",
+            "title": "SQLite 迁移新增列的索引必须放在 _migrate 中",
+            "trigger_scene": "为已有 SQLite 表新增列并加索引时",
+            "redlines": "- 禁止在 SCHEMA_SQL 中直接为新增列 CREATE INDEX",
+            "pitfalls": "- 曾导致老库启动报 no such column 错误",
+            "touched_paths": ["spec_hub/storage/sqlite.py"],
+        }
+        parsed = parse_distill_response(f"```json\n{json.dumps(payload, ensure_ascii=False)}\n```")
+        assert parsed is not None
+        assert parsed["category"] == "环境与平台陷阱"
+        assert parsed["title"] == payload["title"]
+        assert parsed["touched_paths"] == ["spec_hub/storage/sqlite.py"]
+
+    def test_distiller_skips_short_sessions_handles_no_lesson_and_persists_lesson_idempotently(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            hub_data = tmp_path / "hub-data"
+            proj_dir = tmp_path / "demo-proj"
+            proj_dir.mkdir()
+
+            svc = SpecService(resolve_paths(hub_data))
+            svc.add_project("demo", proj_dir)
+            spec = svc.new_spec("demo-spec", project_name="demo", title="演示规格", no_hooks=True)
+
+            # 1. Short session (< 3 user turns) -> skipped without invoking LLM
+            short_t = tmp_path / "short.jsonl"
+            _write_transcript(short_t, [("user", "hi"), ("assistant", "hello")], with_tool_noise=False)
+            svc.specs.record_spec_claude_session(
+                spec_id=spec["id"],
+                claude_session_id="uuid-short",
+                transcript_path=str(short_t),
+                mode="implement",
+                cwd=str(proj_dir),
+            )
+
+            # 2. Normal session returning NO_LESSON -> skipped
+            no_les_t = tmp_path / "no-lesson.jsonl"
+            _write_transcript(
+                no_les_t,
+                [("user", "第一步"), ("assistant", "done"), ("user", "第二步"), ("user", "第三步")],
+                with_tool_noise=False,
+            )
+            svc.specs.record_spec_claude_session(
+                spec_id=spec["id"],
+                claude_session_id="uuid-no-lesson",
+                transcript_path=str(no_les_t),
+                mode="implement",
+                cwd=str(proj_dir),
+            )
+
+            # 3. Valuable session -> generates LESSON-001 and enters unified catalog
+            good_t = tmp_path / "good.jsonl"
+            _write_transcript(
+                good_t,
+                [
+                    ("user", "实现迁移"),
+                    ("assistant", "已修改"),
+                    ("user", "旧库报错 no such column"),
+                    ("assistant", "定位根因"),
+                    ("user", "记住红线：新增列索引放 _migrate"),
+                ],
+            )
+            svc.specs.record_spec_claude_session(
+                spec_id=spec["id"],
+                claude_session_id="uuid-good",
+                transcript_path=str(good_t),
+                mode="implement",
+                cwd=str(proj_dir),
+            )
+
+            calls: list[str] = []
+
+            def fake_llm(prompt: str, _cwd: str | None) -> str:
+                calls.append(prompt)
+                if "uuid-no-lesson" in prompt:
+                    return "NO_LESSON"
+                return json.dumps(
+                    {
+                        "category": "环境与平台陷阱",
+                        "title": "SQLite 新增列索引必须在 _migrate 中创建",
+                        "trigger_scene": "给既有 SQLite 表增量加列并建索引时",
+                        "redlines": "- 新增列的 CREATE INDEX 必须位于 ALTER TABLE 之后",
+                        "pitfalls": "- 放在 SCHEMA_SQL 顶部会导致老库启动直接崩溃",
+                        "touched_paths": ["spec_hub/storage/sqlite.py"],
+                    },
+                    ensure_ascii=False,
+                )
+
+            distiller = LessonDistiller(svc, llm_runner=fake_llm, auto_start=True)
+            try:
+                assert distiller.enqueue_pending_for_spec(spec["id"]) == 3
+                assert distiller.wait_idle(timeout=5.0)
+            finally:
+                distiller.stop()
+
+            # Short session never called LLM; only no-lesson and good called LLM
+            assert len(calls) == 2
+
+            links = {r["claude_session_id"]: r for r in svc.list_spec_sessions("demo-spec")}
+            assert links["uuid-short"]["distill_status"] == "skipped"
+            assert links["uuid-no-lesson"]["distill_status"] == "skipped"
+            assert links["uuid-good"]["distill_status"] == "done"
+            assert links["uuid-good"]["lesson_code"] == "LESSON-001"
+
+            # Idempotency: calling distill_session again without force does not re-run LLM
+            res_again = distiller.distill_session(spec["id"], "uuid-good", force=False)
+            assert res_again["idempotent"] is True
+            assert len(calls) == 2
+
+            # Generated LESSON-001 is immediately searchable via unified `catalog()`
+            cat_lessons = svc.catalog(kind="lesson")
+            assert [c["code"] for c in cat_lessons] == ["LESSON-001"]
+            assert "CREATE INDEX" in cat_lessons[0]["boundary_summary"]
+            assert "spec_hub/storage/sqlite.py" in cat_lessons[0]["touched_paths"]
+
+
+if __name__ == "__main__":
+    unittest.main()

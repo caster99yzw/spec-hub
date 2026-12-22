@@ -13,23 +13,44 @@ def render_create_spec_prompt(
     project_name: str,
     project_root: str,
     idea: str,
-    reference_specs: list[dict[str, Any]],
 ) -> str:
     template = (PROMPTS_DIR / "create_spec.md").read_text(encoding="utf-8")
-    if reference_specs:
-        ref_block = "\n".join(
-            f"- [{sp['project']}] `{sp['slug']}` — {sp['title']} "
-            f"(status: {sp['status']}, file: `{sp['file_path']}`)"
-            for sp in reference_specs
-        )
-    else:
-        ref_block = "（无选中参考 Spec，必要时可运行 `spechub search <关键词> --json` 检索历史 Spec）"
-
     return (
         template.replace("{{PROJECT_NAME}}", project_name)
         .replace("{{PROJECT_ROOT}}", project_root)
         .replace("{{IDEA}}", idea or "（用户尚未输入具体想法，请先询问需求）")
-        .replace("{{REFERENCE_SPECS}}", ref_block)
+    )
+
+
+def render_enhance_spec_prompt(*, spec: dict[str, Any]) -> str:
+    template = (PROMPTS_DIR / "enhance_spec.md").read_text(encoding="utf-8")
+    return (
+        template.replace("{{CODE}}", spec.get("code") or "")
+        .replace("{{SLUG}}", spec["slug"])
+        .replace("{{TITLE}}", spec["title"])
+        .replace("{{PROJECT_NAME}}", spec["project"])
+        .replace("{{PROJECT_ROOT}}", spec.get("project_root_path") or "")
+        .replace("{{FILE_PATH}}", spec["file_path"])
+        .replace("{{STATUS}}", spec["status"])
+    )
+
+
+def render_distill_lesson_prompt(
+    *,
+    spec: dict[str, Any],
+    spec_content: str,
+    claude_session_id: str,
+    transcript_digest: str,
+) -> str:
+    template = (PROMPTS_DIR / "distill_lesson.md").read_text(encoding="utf-8")
+    return (
+        template.replace("{{SPEC_CODE}}", spec.get("code") or "")
+        .replace("{{SPEC_SLUG}}", spec["slug"])
+        .replace("{{SPEC_TITLE}}", spec["title"])
+        .replace("{{PROJECT_NAME}}", spec["project"])
+        .replace("{{CLAUDE_SESSION_ID}}", claude_session_id)
+        .replace("{{SPEC_CONTENT}}", spec_content[:24_000])
+        .replace("{{TRANSCRIPT_DIGEST}}", transcript_digest)
     )
 
 

@@ -15,7 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from spec_hub.storage import SQLiteStore, utc_now_iso
 from spec_hub.verifies import VERIFY_OUTPUT_DIR_ENV
@@ -548,8 +548,14 @@ def _spawn_pty(
 class SessionManager:
     """Manages multiple concurrent Claude CLI sessions with clean process teardown."""
 
-    def __init__(self, store: SQLiteStore) -> None:
+    def __init__(
+        self,
+        store: SQLiteStore,
+        *,
+        on_session_end: Callable[[int, str], None] | None = None,
+    ) -> None:
         self.store = store
+        self.on_session_end = on_session_end
         self._sessions: dict[str, ClaudeSession] = {}
         self._spec_session_index: dict[str, str] = {}
         self._spec_side_sessions: dict[str, list[str]] = {}
@@ -601,6 +607,14 @@ class SessionManager:
                     session.spec_slug,
                     persist_to_spec=persist_to_spec,
                 )
+                if session.spec_id is not None:
+                    self._record_spec_claude_session(
+                        spec_id=session.spec_id,
+                        claude_session_id=real_sid,
+                        transcript_path=session.transcript_path,
+                        mode=session.mode,
+                        cwd=session.cwd,
+                    )
             except Exception:
                 pass
             if changed:
@@ -712,6 +726,53 @@ class SessionManager:
                     (claude_session_id, spec_slug),
                 )
 
+    def _record_spec_claude_session(
+        self,
+        *,
+        spec_id: int,
+        claude_session_id: str,
+        transcript_path: str | None = None,
+        mode: str = "",
+        cwd: str = "",
+    ) -> None:
+        csid = (claude_session_id or "").strip()
+        if not csid:
+            return
+        now = utc_now_iso()
+        tpath = (transcript_path or "").strip()
+        with self.store.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO spec_claude_sessions(
+                    spec_id, claude_session_id, transcript_path, mode, cwd,
+                    first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(spec_id, claude_session_id) DO UPDATE SET
+                    transcript_path = CASE
+                        WHEN excluded.transcript_path != '' THEN excluded.transcript_path
+                        ELSE spec_claude_sessions.transcript_path
+                    END,
+                    mode = CASE
+                        WHEN excluded.mode != '' THEN excluded.mode
+                        ELSE spec_claude_sessions.mode
+                    END,
+                    cwd = CASE
+                        WHEN excluded.cwd != '' THEN excluded.cwd
+                        ELSE spec_claude_sessions.cwd
+                    END,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (spec_id, csid, tpath, mode or "", cwd or "", now, now),
+            )
+
+    def _notify_session_end(self, spec_id: int | None, claude_session_id: str | None) -> None:
+        if self.on_session_end is None or spec_id is None or not claude_session_id:
+            return
+        try:
+            self.on_session_end(spec_id, claude_session_id)
+        except Exception:
+            pass
+
     def resolve_resumable_claude_session_id(
         self,
         *,
@@ -763,6 +824,15 @@ class SessionManager:
             )
             csid = str(result.get("claude_session_id") or "").strip()
             if csid:
+                # Always append-only record into `spec_claude_sessions` so `/clear` never loses prior UUIDs.
+                if session.spec_id is not None:
+                    self._record_spec_claude_session(
+                        spec_id=session.spec_id,
+                        claude_session_id=csid,
+                        transcript_path=session.transcript_path,
+                        mode=session.mode,
+                        cwd=session.cwd,
+                    )
                 # Only overwrite `specs.claude_session_id` once the session actually has
                 # real conversation activity or a persisted transcript on disk, so opening
                 # an empty session and closing it never clobbers a prior resumable session.
@@ -787,6 +857,8 @@ class SessionManager:
                         session.spec_slug,
                         persist_to_spec=persist_to_spec,
                     )
+                if event_name == "SessionEnd":
+                    self._notify_session_end(session.spec_id, csid)
         except Exception:
             pass
         return {"ok": True, **result}
@@ -965,6 +1037,16 @@ class SessionManager:
             cwd=cwd,
             output_dir=resolved_output_dir,
         )
+        if spec_id is not None and eff_claude_sid:
+            try:
+                self._record_spec_claude_session(
+                    spec_id=spec_id,
+                    claude_session_id=eff_claude_sid,
+                    mode=mode,
+                    cwd=cwd,
+                )
+            except Exception:
+                pass
 
         t = threading.Thread(
             target=self._reader_loop,
@@ -1013,6 +1095,15 @@ class SessionManager:
             session.notify_exit()
             try:
                 self._record_status(session.session_id, "exited", ended=True)
+                if session.spec_id is not None and session.claude_session_id:
+                    self._record_spec_claude_session(
+                        spec_id=session.spec_id,
+                        claude_session_id=session.claude_session_id,
+                        transcript_path=session.transcript_path,
+                        mode=session.mode,
+                        cwd=session.cwd,
+                    )
+                    self._notify_session_end(session.spec_id, session.claude_session_id)
                 if (
                     not session.is_side_tab
                     and session.spec_slug

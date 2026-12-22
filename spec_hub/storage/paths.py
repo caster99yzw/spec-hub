@@ -24,6 +24,10 @@ class HubPaths:
         return self.data_dir / "archive"
 
     @property
+    def lessons_dir(self) -> Path:
+        return self.data_dir / "lessons"
+
+    @property
     def plugins_file(self) -> Path:
         return self.data_dir / "plugins.json"
 
@@ -35,6 +39,7 @@ class HubPaths:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.specs_dir.mkdir(parents=True, exist_ok=True)
         self.archive_dir.mkdir(parents=True, exist_ok=True)
+        self.lessons_dir.mkdir(parents=True, exist_ok=True)
         self.plugins_dir.mkdir(parents=True, exist_ok=True)
 
 

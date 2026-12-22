@@ -8,6 +8,8 @@
 {{PHASE_INSTRUCTION}}
 
 ## 可用 Spec Hub CLI 工具
+- 跨项目语义目录（SPEC + LESSON）：`spechub catalog --json`（遇到历史红线、架构约定或同类方案疑问时可随时查询）
+- 查看某条 Spec / Lesson 全文：`spechub show <slug> --json` / `spechub lesson show <LESSON-NNN> --json`
 - 查看阶段与 TODO：`spechub phases {{SLUG}} --json`
 - 勾选完成项：`spechub todo check {{SLUG}} <P1|P2|...> <index>`
 - 更新状态：`spechub status {{SLUG}} in_progress|done`

@@ -117,6 +117,76 @@ def build_parser() -> argparse.ArgumentParser:
     p_show.add_argument("--no-content", action="store_true")
     p_show.add_argument("--json", action="store_true", dest="as_json")
 
+    # ── catalog / lesson ─────────────────────────────────────────────────────
+    p_cat = sub.add_parser(
+        "catalog",
+        help="Compact cross-project semantic catalog of SPEC + LESSON assets",
+    )
+    p_cat.add_argument("--project", default=None)
+    p_cat.add_argument(
+        "--kind",
+        choices=["all", "spec", "lesson"],
+        default="all",
+        help="Filter asset kind (default: all)",
+    )
+    p_cat.add_argument("--status", default=None)
+    p_cat.add_argument(
+        "--path",
+        default=None,
+        dest="path_substr",
+        help="Filter items whose touched_paths contain this substring",
+    )
+    p_cat.add_argument(
+        "--query",
+        "-q",
+        default=None,
+        help="Case-insensitive keyword filter across title, summaries, category, and paths",
+    )
+    p_cat.add_argument(
+        "--compact",
+        action="store_true",
+        help="Emit compact fields only (omit boundary_summary and verbose metadata to save tokens)",
+    )
+    p_cat.add_argument("--json", action="store_true", dest="as_json")
+
+    p_les = sub.add_parser("lesson", help="Inspect independent LESSON-NNN assets")
+    p_les_sub = p_les.add_subparsers(dest="lesson_cmd", required=True)
+
+    p_les_list = p_les_sub.add_parser("list", help="List lessons")
+    p_les_list.add_argument("--project", default=None)
+    p_les_list.add_argument("--status", default=None)
+    p_les_list.add_argument("--json", action="store_true", dest="as_json")
+
+    p_les_show = p_les_sub.add_parser("show", help="Show a lesson by code or slug")
+    p_les_show.add_argument("ref", help="Lesson code (e.g. LESSON-001) or slug")
+    p_les_show.add_argument("--no-content", action="store_true")
+    p_les_show.add_argument("--json", action="store_true", dest="as_json")
+
+    p_les_distill = p_les_sub.add_parser(
+        "distill",
+        help="Distill linked Claude sessions of a spec into LESSON-NNN assets (for prompt tuning / backfill)",
+    )
+    p_les_distill.add_argument("slug", help="Spec slug or code (e.g. SPEC-042)")
+    p_les_distill.add_argument(
+        "--session",
+        default=None,
+        dest="claude_session_id",
+        help="Specific Claude session UUID to distill (defaults to all linked sessions)",
+    )
+    p_les_distill.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-distill even if session was already marked done/skipped",
+    )
+    p_les_distill.add_argument("--json", action="store_true", dest="as_json")
+
+    p_sess = sub.add_parser(
+        "sessions",
+        help="List all Claude sessions linked to a spec (append-only, survives /clear)",
+    )
+    p_sess.add_argument("slug", help="Spec slug or code")
+    p_sess.add_argument("--json", action="store_true", dest="as_json")
+
     # ── phases / todo ─────────────────────────────────────────────────────
     p_phases = sub.add_parser("phases", help="Show P1/P2/P3 phases and TODO counts")
     p_phases.add_argument("slug")
@@ -183,11 +253,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cs = sub.add_parser(
         "create-session",
-        help="Search related specs then launch a create-spec Claude session",
+        help="Launch a create-spec Claude session with autonomous `spechub catalog` recall",
     )
     p_cs.add_argument("--project", required=True)
     p_cs.add_argument("--query", default="")
-    p_cs.add_argument("--limit", type=int, default=5)
     p_cs.add_argument("--print-prompt", action="store_true")
     p_cs.add_argument("--json", action="store_true", dest="as_json")
 
@@ -364,6 +433,116 @@ def main(argv: list[str] | None = None) -> int:
                     print("\n" + res["content"])
             return 0
 
+        elif cmd == "catalog":
+            res = service.catalog(
+                project=args.project,
+                kind=args.kind,
+                status=args.status,
+                path_substr=args.path_substr,
+                query=args.query,
+                compact=bool(args.compact),
+            )
+            if as_json:
+                _print_json(res)
+            else:
+                if not res:
+                    print("No catalog entries found.")
+                for item in res:
+                    print(
+                        f"[{item['kind'].upper():6}] [{item['code']}] [{item['project']}] "
+                        f"[{item['status']}] {item['title']}"
+                    )
+                    if item.get("goal_summary"):
+                        print(f"    Goal: {item['goal_summary']}")
+                    if item.get("boundary_summary"):
+                        print(f"    Boundary: {item['boundary_summary']}")
+                    if item.get("touched_paths"):
+                        shown = ", ".join(item["touched_paths"][:6])
+                        extra = (
+                            f" (+{len(item['touched_paths']) - 6})"
+                            if len(item["touched_paths"]) > 6
+                            else ""
+                        )
+                        print(f"    Paths: {shown}{extra}")
+            return 0
+
+        elif cmd == "lesson":
+            lc = args.lesson_cmd
+            if lc == "list":
+                res = service.list_lessons(project=args.project, status=args.status)
+                if as_json:
+                    _print_json(res)
+                else:
+                    if not res:
+                        print("No lessons found.")
+                    for r in res:
+                        print(
+                            f"[{r['code']}] [{r['project']}] [{r['status']}] "
+                            f"{r['doc_date']} {r['title']}"
+                        )
+                return 0
+            if lc == "show":
+                res = service.show_lesson(args.ref, include_content=not args.no_content)
+                if as_json:
+                    _print_json(res)
+                else:
+                    print(f"# {res['title']} ({res['code']})")
+                    print(f"Project: {res['project']} | Status: {res['status']}")
+                    print(f"File: {res['file_path']}")
+                    if not args.no_content and res.get("content"):
+                        print("\n" + res["content"])
+                return 0
+            if lc == "distill":
+                from spec_hub.workbench.distiller import LessonDistiller
+
+                spec = service.specs.get_by_ref(args.slug)
+                if not spec:
+                    raise KeyError(f"Spec '{args.slug}' not found")
+                linked = service.specs.list_spec_claude_sessions(spec["id"])
+                if args.claude_session_id:
+                    targets = [
+                        r for r in linked if r["claude_session_id"] == args.claude_session_id.strip()
+                    ]
+                    if not targets:
+                        raise KeyError(
+                            f"Claude session '{args.claude_session_id}' not linked to '{spec['slug']}'"
+                        )
+                else:
+                    targets = linked
+
+                distiller = LessonDistiller(service, auto_start=False)
+                results = [
+                    distiller.distill_session(
+                        spec["id"], t["claude_session_id"], force=bool(args.force)
+                    )
+                    for t in targets
+                ]
+                if as_json:
+                    _print_json({"spec_slug": spec["slug"], "results": results})
+                else:
+                    if not results:
+                        print(f"No linked Claude sessions found for '{spec['slug']}'.")
+                    for r in results:
+                        extra = r.get("lesson_code") or r.get("reason") or r.get("error") or ""
+                        print(f"[{r['status']:7}] {r['claude_session_id']} {extra}".strip())
+                return 0
+
+        elif cmd == "sessions":
+            res = service.list_spec_sessions(args.slug)
+            if as_json:
+                _print_json(res)
+            else:
+                if not res:
+                    print(f"No linked Claude sessions for '{args.slug}'.")
+                for r in res:
+                    dstat = r.get("distill_status") or "pending"
+                    lcode = f" -> {r['lesson_code']}" if r.get("lesson_code") else ""
+                    print(
+                        f"[{r['mode'] or 'main':9}] {r['claude_session_id']} "
+                        f"[{dstat}]{lcode} ({r['first_seen_at']})"
+                    )
+            return 0
+
         elif cmd == "phases":
             res = service.get_phases(args.slug)
             if as_json:
@@ -480,26 +659,16 @@ def main(argv: list[str] | None = None) -> int:
 
         elif cmd == "create-session":
             proj = service.projects.require(args.project)
-            related = (
-                service.search_specs(args.query, limit=args.limit)
-                if args.query.strip()
-                else []
-            )
             prompt = render_create_spec_prompt(
                 project_name=proj["name"],
                 project_root=proj["root_path"],
                 idea=args.query,
-                reference_specs=related,
             )
             if args.print_prompt or as_json:
                 payload = {
                     "project": proj["name"],
                     "cwd": proj["root_path"],
                     "query": args.query,
-                    "related_specs": [
-                        {"slug": r["slug"], "title": r["title"], "project": r["project"]}
-                        for r in related
-                    ],
                     "prompt": prompt,
                 }
                 _print_json(payload) if as_json else print(prompt)

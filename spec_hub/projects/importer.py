@@ -109,6 +109,7 @@ def import_existing_specs(
             storage_mode=storage_mode,
             file_path=target_path,
             phases=parsed.phases_as_dicts(),
+            facets=parsed.facets,
             content=content,
             file_mtime_ns=mtime_ns,
             doc_date=parsed.doc_date or None,

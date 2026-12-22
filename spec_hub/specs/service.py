@@ -12,6 +12,7 @@ from typing import Any
 
 from spec_hub.projects import ProjectRegistry, import_existing_specs
 from spec_hub.specs.document import (
+    default_lesson_template,
     default_spec_template,
     normalize_archived_spec_header,
     parse_spec_file,
@@ -19,7 +20,7 @@ from spec_hub.specs.document import (
     update_status_in_file,
     update_todo_in_file,
 )
-from spec_hub.specs.repository import VALID_STATUSES, SpecRepository, normalize_slug
+from spec_hub.specs.repository import VALID_KINDS, VALID_STATUSES, SpecRepository, normalize_slug
 from spec_hub.storage import HubPaths, SQLiteStore, resolve_paths, utc_now_iso
 
 
@@ -103,14 +104,15 @@ class SpecService:
     # ── Incremental File Sync ─────────────────────────────────────────────
 
     def sync_spec(self, slug: str, *, force: bool = False) -> dict[str, Any]:
-        spec = self.specs.get(slug)
+        spec = self.specs.get_by_ref(slug)
         if not spec:
             raise KeyError(f"Spec '{slug}' not found")
         path = Path(spec["file_path"])
         if not path.exists():
             return spec
         mtime_ns = path.stat().st_mtime_ns
-        if not force and mtime_ns == spec["file_mtime_ns"]:
+        facets_missing = not spec.get("facets")
+        if not force and not facets_missing and mtime_ns == spec["file_mtime_ns"]:
             return spec
 
         parsed = parse_spec_file(path)
@@ -124,17 +126,22 @@ class SpecService:
             storage_mode=spec["storage_mode"],
             file_path=str(path),
             phases=parsed.phases_as_dicts(),
+            facets=parsed.facets,
             content=content,
             file_mtime_ns=mtime_ns,
             archived_at=spec["archived_at"],
             doc_date=parsed.doc_date or None,
+            kind=spec.get("kind") or "spec",
         )
 
-    def sync_all(self, *, project: str | None = None) -> int:
+    def sync_all(self, *, project: str | None = None, kind: str = "all") -> int:
         updated = 0
-        for sp in self.specs.list_all(project=project):
+        for sp in self.specs.list_all(project=project, kind=kind):
             p = Path(sp["file_path"])
-            if p.exists() and p.stat().st_mtime_ns != sp["file_mtime_ns"]:
+            if not p.exists():
+                continue
+            facets_missing = not sp.get("facets")
+            if facets_missing or p.stat().st_mtime_ns != sp["file_mtime_ns"]:
                 self.sync_spec(sp["slug"], force=True)
                 updated += 1
         return updated
@@ -199,6 +206,7 @@ class SpecService:
             storage_mode="central",
             file_path=str(target.resolve()),
             phases=parsed.phases_as_dicts(),
+            facets=parsed.facets,
             content=body,
             file_mtime_ns=target.stat().st_mtime_ns,
             doc_date=parsed.doc_date or date_str,
@@ -268,6 +276,7 @@ class SpecService:
             storage_mode="linked",
             file_path=str(p),
             phases=parsed.phases_as_dicts(),
+            facets=parsed.facets,
             content=content,
             file_mtime_ns=p.stat().st_mtime_ns,
             doc_date=parsed.doc_date or None,
@@ -290,11 +299,12 @@ class SpecService:
         *,
         project: str | None = None,
         status: str | None = None,
+        kind: str = "spec",
         sync: bool = True,
     ) -> list[dict[str, Any]]:
         if sync:
-            self.sync_all(project=project)
-        return self.specs.list_all(project=project, status=status)
+            self.sync_all(project=project, kind=kind)
+        return self.specs.list_all(project=project, status=status, kind=kind)
 
     def search_specs(
         self,
@@ -302,12 +312,13 @@ class SpecService:
         *,
         project: str | None = None,
         status: str | None = None,
+        kind: str = "spec",
         limit: int = 20,
         sync: bool = True,
     ) -> list[dict[str, Any]]:
         if sync:
-            self.sync_all(project=project)
-        return self.specs.search(query, project=project, status=status, limit=limit)
+            self.sync_all(project=project, kind=kind)
+        return self.specs.search(query, project=project, status=status, kind=kind, limit=limit)
 
     def show_spec(self, slug: str, *, include_content: bool = True) -> dict[str, Any]:
         rec = self.sync_spec(slug)
@@ -315,6 +326,192 @@ class SpecService:
             p = Path(rec["file_path"])
             rec["content"] = p.read_text(encoding="utf-8") if p.exists() else ""
         return rec
+
+    # ── Unified Semantic Catalog & LESSON Assets ────────────────────────────────
+
+    def catalog(
+        self,
+        *,
+        project: str | None = None,
+        kind: str = "all",
+        status: str | None = None,
+        path_substr: str | None = None,
+        query: str | None = None,
+        compact: bool = False,
+        include_excluded: bool = False,
+        sync: bool = True,
+    ) -> list[dict[str, Any]]:
+        if kind not in ("all", *VALID_KINDS):
+            raise ValueError(f"Invalid kind: {kind} (expected spec | lesson | all)")
+        if sync:
+            self.sync_all(project=project, kind=kind)
+        rows = self.specs.list_all(project=project, status=status, kind=kind)
+        needle = (path_substr or "").strip().replace("\\", "/").lower()
+        q_tokens = [tok.lower() for tok in (query or "").strip().split() if tok.strip()]
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            if not include_excluded and (r.get("ext_data") or {}).get("exclude_from_search"):
+                continue
+            facets = r.get("facets") or {}
+            touched_paths = list(facets.get("touched_paths") or [])
+            if needle and not any(needle in str(tp).lower() for tp in touched_paths):
+                continue
+            category = (r.get("ext_data") or {}).get("category") or ""
+            goal_summary = facets.get("goal_summary") or ""
+            boundary_summary = facets.get("boundary_summary") or ""
+            if q_tokens:
+                haystack = " ".join(
+                    [
+                        r["code"],
+                        r["slug"],
+                        r["project"],
+                        r["title"],
+                        category,
+                        goal_summary,
+                        boundary_summary,
+                        " ".join(str(tp) for tp in touched_paths),
+                    ]
+                ).lower()
+                if not all(tok in haystack for tok in q_tokens):
+                    continue
+            if compact:
+                item: dict[str, Any] = {
+                    "kind": r.get("kind") or "spec",
+                    "code": r["code"],
+                    "slug": r["slug"],
+                    "project": r["project"],
+                    "status": r["status"],
+                    "doc_date": r["doc_date"],
+                    "title": r["title"],
+                    "goal_summary": (
+                        goal_summary[:119].rstrip() + "…"
+                        if len(goal_summary) > 120
+                        else goal_summary
+                    ),
+                    "touched_paths": touched_paths[:5],
+                }
+                if category:
+                    item["category"] = category
+                items.append(item)
+            else:
+                items.append(
+                    {
+                        "kind": r.get("kind") or "spec",
+                        "code": r["code"],
+                        "slug": r["slug"],
+                        "project": r["project"],
+                        "status": r["status"],
+                        "doc_date": r["doc_date"],
+                        "title": r["title"],
+                        "category": category,
+                        "file_path": r["file_path"],
+                        "goal_summary": goal_summary,
+                        "boundary_summary": boundary_summary,
+                        "touched_paths": touched_paths,
+                        "source_spec_id": r.get("source_spec_id"),
+                        "source_session_id": r.get("source_session_id"),
+                    }
+                )
+        return items
+
+    def create_lesson(
+        self,
+        *,
+        project_name: str,
+        title: str,
+        content: str | None = None,
+        category: str = "",
+        source_spec_slug: str | None = None,
+        source_session_id: str | None = None,
+        trigger_scene: str = "",
+        redlines: str = "",
+        pitfalls: str = "",
+        touched_paths: list[str] | None = None,
+        existing_code: str | None = None,
+    ) -> dict[str, Any]:
+        project = self.projects.require(project_name)
+        source_spec: dict[str, Any] | None = None
+        if source_spec_slug:
+            source_spec = self.specs.get_by_ref(source_spec_slug)
+            if not source_spec:
+                raise KeyError(f"Source spec '{source_spec_slug}' not found")
+
+        code = existing_code.strip().upper() if existing_code else self.specs.next_code(kind="lesson")
+        slug = code.lower()
+        date_str = datetime.now().strftime("%Y-%m-%d")
+
+        proj_dir = self.paths.lessons_dir / project["name"]
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        target = proj_dir / f"{code}.md"
+
+        body = (
+            content
+            if content is not None
+            else default_lesson_template(
+                code=code,
+                title=title.strip() or code,
+                project_name=project["name"],
+                project_root=project["root_path"],
+                date_str=date_str,
+                category=category.strip(),
+                source_spec_code=source_spec["code"] if source_spec else "",
+                source_spec_slug=source_spec["slug"] if source_spec else "",
+                source_session_id=source_session_id or "",
+                trigger_scene=trigger_scene,
+                redlines=redlines,
+                pitfalls=pitfalls,
+                touched_paths=touched_paths,
+            )
+        )
+        target.write_text(body, encoding="utf-8")
+        parsed = parse_spec_file(target)
+        ext_data = {"category": category.strip()} if category.strip() else None
+        return self.specs.save(
+            slug=slug,
+            code=code,
+            kind="lesson",
+            title=parsed.title or title.strip() or code,
+            project_id=project["id"],
+            project_name=project["name"],
+            status="saved",
+            storage_mode="central",
+            file_path=str(target.resolve()),
+            phases=parsed.phases_as_dicts(),
+            facets=parsed.facets,
+            ext_data=ext_data,
+            content=body,
+            file_mtime_ns=target.stat().st_mtime_ns,
+            doc_date=parsed.doc_date or date_str,
+            source_spec_id=source_spec["id"] if source_spec else None,
+            source_session_id=source_session_id,
+        )
+
+    def list_lessons(
+        self,
+        *,
+        project: str | None = None,
+        status: str | None = None,
+        sync: bool = True,
+    ) -> list[dict[str, Any]]:
+        if sync:
+            self.sync_all(project=project, kind="lesson")
+        return self.specs.list_all(project=project, status=status, kind="lesson")
+
+    def show_lesson(self, ref: str, *, include_content: bool = True) -> dict[str, Any]:
+        rec = self.specs.get_by_ref(ref)
+        if not rec or rec.get("kind") != "lesson":
+            raise KeyError(f"Lesson '{ref}' not found")
+        rec = self.sync_spec(rec["slug"])
+        if include_content:
+            p = Path(rec["file_path"])
+            rec["content"] = p.read_text(encoding="utf-8") if p.exists() else ""
+        return rec
+
+    def list_spec_sessions(self, ref: str) -> list[dict[str, Any]]:
+        spec = self.specs.get_by_ref(ref)
+        if not spec:
+            raise KeyError(f"Spec '{ref}' not found")
+        return self.specs.list_spec_claude_sessions(spec["id"])
 
     def get_phases(self, slug: str) -> dict[str, Any]:
         rec = self.sync_spec(slug)
@@ -436,9 +633,13 @@ class SpecService:
         src_path = Path(rec["file_path"])
         if rec["storage_mode"] == "central":
             base_dir = (
-                self.paths.archive_dir
-                if rec["status"] == "archived"
-                else self.paths.specs_dir
+                self.paths.lessons_dir
+                if rec.get("kind") == "lesson"
+                else (
+                    self.paths.archive_dir
+                    if rec["status"] == "archived"
+                    else self.paths.specs_dir
+                )
             )
             dest_dir = base_dir / target_project["name"]
             dest_path = dest_dir / src_path.name
@@ -489,10 +690,12 @@ class SpecService:
             storage_mode=rec["storage_mode"],
             file_path=str(dest_path.resolve()),
             phases=parsed.phases_as_dicts() if parsed else rec["phases"],
+            facets=parsed.facets if parsed else rec.get("facets"),
             content=content,
             file_mtime_ns=mtime_ns,
             archived_at=rec["archived_at"],
             doc_date=(parsed.doc_date if parsed and parsed.doc_date else rec["doc_date"]) or None,
+            kind=rec.get("kind") or "spec",
         )
         with self.store.connect() as conn:
             conn.execute(
@@ -585,6 +788,7 @@ class SpecService:
             storage_mode="central",
             file_path=str(dest_path.resolve()),
             phases=parsed.phases_as_dicts() if parsed else rec["phases"],
+            facets=parsed.facets if parsed else rec.get("facets"),
             content=content,
             file_mtime_ns=mtime_ns,
             ext_data=ext_data,

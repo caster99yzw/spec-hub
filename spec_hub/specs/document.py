@@ -78,9 +78,293 @@ class ParsedSpec:
     inferred_status: str | None
     doc_date: str
     phases: list[PhaseInfo]
+    facets: dict[str, Any] = field(default_factory=dict)
 
     def phases_as_dicts(self) -> list[dict[str, Any]]:
         return [p.to_dict() for p in self.phases]
+
+
+_GOAL_HEADING_KEYWORDS = (
+    "目标",
+    "背景",
+    "触发场景",
+    "场景",
+    "问题",
+    "摘要",
+    "概述",
+    "goal",
+    "background",
+    "summary",
+    "context",
+)
+_BOUNDARY_HEADING_KEYWORDS = (
+    "边界",
+    "契约",
+    "范围",
+    "非目标",
+    "红线",
+    "约束",
+    "教训",
+    "踩坑",
+    "禁区",
+    "取舍",
+    "boundary",
+    "scope",
+    "constraint",
+    "lesson",
+    "redline",
+)
+_PATHS_HEADING_KEYWORDS = (
+    "实现目录结构",
+    "目录结构",
+    "涉及路径",
+    "涉及文件",
+    "受影响文件",
+    "改动文件",
+    "目录与文件",
+    "touched",
+    "files",
+    "directory",
+)
+_TREE_GLYPHS_RE = re.compile(r"^[\s│├└─|+\-*]+")
+_BACKTICK_PATH_RE = re.compile(r"`([^`\r\n]+)`")
+_PATH_TOKEN_RE = re.compile(
+    r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.*-]+(?:\.[A-Za-z0-9_]+)?|[A-Za-z0-9_.-]+\.(?:py|ts|tsx|js|jsx|css|html|md|json|yaml|yml|toml|cpp|hpp|h|c|cs|go|rs|sh|ps1|bat|sql)"
+)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+
+
+def _clean_markdown_text(raw: str) -> str:
+    text = _MD_LINK_RE.sub(r"\1", raw)
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    lines: list[str] = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#") or s.startswith(">") or s.startswith("```"):
+            continue
+        if s.startswith("|") and set(s.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
+            continue
+        s = re.sub(r"^[-*+]\s+", "", s)
+        s = re.sub(r"^\d+\.\s+", "", s)
+        if s:
+            lines.append(s)
+    return re.sub(r"\s+", " ", " ".join(lines)).strip()
+
+
+def _truncate_summary(text: str, max_chars: int = 240) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 1].rstrip() + "…"
+
+
+def _extract_paths_from_tree(section_lines: list[str]) -> list[str]:
+    """Parse indented ASCII tree blocks (like `## 实现目录结构`) and inline path mentions."""
+    paths: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: str) -> None:
+        norm = p.strip().replace("\\", "/").strip("/")
+        if not norm or len(norm) > 160 or " " in norm:
+            return
+        if norm.startswith(("http://", "https://", "file://")):
+            return
+        if norm not in seen:
+            seen.add(norm)
+            paths.append(norm)
+
+    # Stack of (indent_level, dir_name) for tree parsing
+    dir_stack: list[tuple[int, str]] = []
+    for raw_line in section_lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("```"):
+            dir_stack.clear()
+            continue
+
+        # Inline backtick or path tokens on prose/bullet lines
+        if stripped.startswith(("-", "*", "+")) and not any(ch in raw_line for ch in ("├", "└", "│")):
+            for m in _BACKTICK_PATH_RE.finditer(raw_line):
+                cand = m.group(1).strip()
+                if "/" in cand or "." in cand:
+                    _add(cand)
+            for m in _PATH_TOKEN_RE.finditer(raw_line):
+                _add(m.group(0))
+            continue
+
+        # Tree-style line: e.g. `├── specs/` or `│   └── document.py  # comment`
+        no_comment = raw_line.split("#", 1)[0].rstrip()
+        if not no_comment.strip():
+            continue
+        m_glyph = _TREE_GLYPHS_RE.match(no_comment)
+        prefix_len = len(m_glyph.group(0)) if m_glyph else (len(no_comment) - len(no_comment.lstrip()))
+        token = no_comment[prefix_len:].strip()
+        if not token:
+            continue
+        # Strip trailing annotation separated by whitespace or Chinese punctuation
+        token = re.split(r"[\s（(—–:]", token, maxsplit=1)[0].strip("`")
+        if not token:
+            continue
+
+        is_dir = token.endswith("/")
+        clean_tok = token.rstrip("/")
+        if not re.match(r"^[A-Za-z0-9_.\-/@]+$", clean_tok):
+            continue
+
+        while dir_stack and dir_stack[-1][0] >= prefix_len:
+            dir_stack.pop()
+
+        full_path = "/".join([*(d for _, d in dir_stack), clean_tok])
+        if is_dir:
+            dir_stack.append((prefix_len, clean_tok))
+            # Only record top-level or nested dir if it's a concrete path
+            if "/" in full_path:
+                _add(full_path)
+        else:
+            if "/" in full_path or "." in clean_tok:
+                _add(full_path)
+
+    return paths[:40]
+
+
+def extract_semantic_facets(text: str) -> dict[str, Any]:
+    """Extract compact high-signal semantic facets from a Spec or LESSON Markdown document."""
+    lines = text.splitlines()
+    _, start_idx = _parse_yaml_frontmatter(lines)
+
+    sections: list[tuple[str, list[str]]] = []
+    current_heading = ""
+    current_lines: list[str] = []
+    in_fence = False
+
+    for line in lines[start_idx:]:
+        if CODE_FENCE_RE.match(line):
+            in_fence = not in_fence
+            current_lines.append(line)
+            continue
+        if not in_fence:
+            m_h2 = SECTION_H2_RE.match(line)
+            if m_h2:
+                if current_heading or current_lines:
+                    sections.append((current_heading, current_lines))
+                current_heading = m_h2.group(1).strip()
+                current_lines = []
+                continue
+        current_lines.append(line)
+    if current_heading or current_lines:
+        sections.append((current_heading, current_lines))
+
+    goal_parts: list[str] = []
+    boundary_parts: list[str] = []
+    touched_paths: list[str] = []
+    seen_paths: set[str] = set()
+
+    def _merge_paths(items: list[str]) -> None:
+        for p in items:
+            if p not in seen_paths and len(touched_paths) < 40:
+                seen_paths.add(p)
+                touched_paths.append(p)
+
+    for heading, sec_lines in sections:
+        if not heading:
+            continue
+        h_low = heading.lower()
+        body_text = _clean_markdown_text("\n".join(sec_lines))
+
+        if any(k in h_low for k in _PATHS_HEADING_KEYWORDS):
+            _merge_paths(_extract_paths_from_tree(sec_lines))
+            continue
+
+        if any(k in h_low for k in _GOAL_HEADING_KEYWORDS):
+            if body_text:
+                goal_parts.append(body_text)
+
+        if any(k in h_low for k in _BOUNDARY_HEADING_KEYWORDS):
+            if body_text:
+                boundary_parts.append(body_text)
+
+    # Fallback: if no dedicated path section was found, scan backticked paths across the document
+    if not touched_paths:
+        in_fence = False
+        for line in lines[start_idx:]:
+            if CODE_FENCE_RE.match(line):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for m in _BACKTICK_PATH_RE.finditer(line):
+                cand = m.group(1).strip().replace("\\", "/")
+                if "/" in cand and " " not in cand and not cand.startswith(("http://", "https://")):
+                    _merge_paths([cand.strip("/")])
+            if len(touched_paths) >= 20:
+                break
+
+    # Fallback goal_summary: first non-empty body paragraph if no goal/background heading matched
+    if not goal_parts:
+        for heading, sec_lines in sections:
+            cleaned = _clean_markdown_text("\n".join(sec_lines))
+            if cleaned:
+                goal_parts.append(cleaned)
+                break
+
+    return {
+        "goal_summary": _truncate_summary(" ".join(goal_parts), 260) if goal_parts else "",
+        "boundary_summary": _truncate_summary(" ".join(boundary_parts), 260) if boundary_parts else "",
+        "touched_paths": touched_paths,
+    }
+
+
+def default_lesson_template(
+    *,
+    code: str,
+    title: str,
+    project_name: str,
+    project_root: str = "",
+    date_str: str,
+    category: str = "",
+    source_spec_code: str = "",
+    source_spec_slug: str = "",
+    source_session_id: str = "",
+    trigger_scene: str = "",
+    redlines: str = "",
+    pitfalls: str = "",
+    touched_paths: list[str] | None = None,
+) -> str:
+    """Standard Markdown format for an independent LESSON-NNN asset."""
+    root_part = f" (`{project_root}`)" if project_root else ""
+    meta_lines = [
+        f"> 编号：{code}",
+        f"> 状态：已保存（saved） · 创建于 {date_str}",
+        f"> 项目：{project_name}{root_part}",
+    ]
+    if category:
+        meta_lines.append(f"> 分类：{category}")
+    if source_spec_code or source_spec_slug:
+        spec_ref = (
+            f"{source_spec_code} (`{source_spec_slug}`)"
+            if source_spec_code and source_spec_slug
+            else (source_spec_code or f"`{source_spec_slug}`")
+        )
+        meta_lines.append(f"> 来源 Spec：{spec_ref}")
+    if source_session_id:
+        meta_lines.append(f"> 来源会话：`{source_session_id}`")
+
+    paths_block = (
+        "\n".join(f"- `{p}`" for p in touched_paths)
+        if touched_paths
+        else "- （无特定路径限制）"
+    )
+    return (
+        f"# {title}\n\n"
+        + "\n".join(meta_lines)
+        + "\n\n"
+        "## 触发场景\n"
+        f"{(trigger_scene or '').strip() or '（待补充）'}\n\n"
+        "## 红线与约束\n"
+        f"{(redlines or '').strip() or '（待补充）'}\n\n"
+        "## 踩坑与教训\n"
+        f"{(pitfalls or '').strip() or '（待补充）'}\n\n"
+        "## 涉及路径\n"
+        f"{paths_block}\n"
+    )
 
 
 def default_spec_template(
@@ -244,6 +528,7 @@ def parse_spec_text(text: str, fallback_title: str = "") -> ParsedSpec:
         inferred_status=inferred_status,
         doc_date=doc_date,
         phases=phases,
+        facets=extract_semantic_facets(text),
     )
 
 

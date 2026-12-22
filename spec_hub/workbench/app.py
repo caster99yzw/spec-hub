@@ -24,8 +24,10 @@ from spec_hub.verifies import (
     parse_csv_names,
     prepare_verify_output_dir,
 )
+from spec_hub.workbench.distiller import LessonDistiller
 from spec_hub.workbench.prompts import (
     render_create_spec_prompt,
+    render_enhance_spec_prompt,
     render_implement_phase_prompt,
     render_verify_case_prompt,
 )
@@ -92,7 +94,12 @@ class CreateSessionReq(BaseModel):
     project: str
     title: str = ""
     idea: str = ""
-    reference_slugs: list[str] = []
+    command: str | None = None
+    cols: int = 120
+    rows: int = 32
+
+
+class StartEnhanceSessionReq(BaseModel):
     command: str | None = None
     cols: int = 120
     rows: int = 32
@@ -146,7 +153,11 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
     cfg = paths or resolve_paths()
     service = SpecService(cfg)
     plugins = PluginRegistry(cfg)
-    sessions = SessionManager(service.store)
+    distiller = LessonDistiller(service, auto_start=True)
+    sessions = SessionManager(
+        service.store,
+        on_session_end=lambda spec_id, csid: distiller.enqueue(spec_id, csid),
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -154,12 +165,14 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             yield
         finally:
             sessions.close_all()
+            distiller.stop()
 
     app = FastAPI(title="Spec Hub", version=__version__, lifespan=lifespan)
     app.state.paths = cfg
     app.state.service = service
     app.state.plugins = plugins
     app.state.sessions = sessions
+    app.state.distiller = distiller
 
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -296,14 +309,17 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
     def list_specs(
         project: str | None = Query(default=None),
         status: str | None = Query(default=None),
+        kind: str = Query(default="spec"),
         q: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
     ):
         try:
             rows = (
-                service.search_specs(q.strip(), project=project, status=status, limit=limit)
+                service.search_specs(
+                    q.strip(), project=project, status=status, kind=kind, limit=limit
+                )
                 if q and q.strip()
-                else service.list_specs(project=project, status=status)
+                else service.list_specs(project=project, status=status, kind=kind)
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -370,13 +386,14 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
     @app.post("/api/specs/{slug}/status")
     def update_status(slug: str, req: StatusUpdateReq):
         try:
-            return _with_session(
-                service.set_status(slug, req.status, no_hooks=req.no_hooks)
-            )
+            updated = service.set_status(slug, req.status, no_hooks=req.no_hooks)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        if updated.get("status") == "done" and updated.get("id") is not None:
+            distiller.enqueue_pending_for_spec(updated["id"])
+        return _with_session(updated)
 
     @app.post("/api/specs/{slug}/archive")
     def archive_spec(slug: str, req: ArchiveReq | None = None):
@@ -386,6 +403,8 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc))
         if archived.get("id") is not None:
             sessions.mark_spec_verify_sessions_closed(archived["id"])
+            if not (archived.get("ext_data") or {}).get("exclude_from_search"):
+                distiller.enqueue_pending_for_spec(archived["id"])
         return _with_session(archived)
 
     @app.post("/api/specs/{slug}/open-dir")
@@ -411,6 +430,10 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         if host in ("127.0.0.1", "localhost") and request.url.port:
             return f"{request.url.scheme}://{host}:{request.url.port}"
         return None
+
+    @app.get("/api/distiller/status")
+    def get_distiller_status():
+        return distiller.get_status()
 
     @app.get("/api/sessions")
     def list_sessions():
@@ -542,8 +565,6 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         if not proj:
             raise HTTPException(status_code=404, detail=f"Project '{req.project}' not found")
 
-        refs = [rec for s in req.reference_slugs if (rec := service.specs.get(s))]
-
         # Immediately materialize a draft Spec record so it appears under "草稿" in the sidebar
         draft_title = (req.title or req.idea or f"{proj['name']} 新草稿").strip().splitlines()[0][:60]
         base_slug = f"{proj['name'].lower()}-draft-{_uuid.uuid4().hex[:6]}"
@@ -557,16 +578,11 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             project_name=proj["name"],
             project_root=proj["root_path"],
             idea=req.idea,
-            reference_specs=refs,
-        )
-        ref_hint = (
-            "；参考历史 Spec：" + ", ".join(r["file_path"] for r in refs)
-            if refs
-            else ""
         )
         kickstart = (
-            f"请帮我起草并完善 Spec「{draft_spec['code']}」（文件路径：{draft_spec['file_path']}），"
-            f"初步想法：{req.idea or '待讨论'}{ref_hint}。"
+            f"请先运行 `spechub catalog --json` 自主检索跨项目历史 SPEC 与 LESSON（精读 0~3 篇最相关条目），"
+            f"再帮我起草并完善 Spec「{draft_spec['code']}」（文件路径：{draft_spec['file_path']}），"
+            f"初步想法：{req.idea or '待讨论'}。"
             f"注意：当前为草稿阶段，不要实现正式业务代码，仅限需求澄清、完善文档与必要的临时原型验证。\r"
         )
         try:
@@ -592,10 +608,6 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         return {
             "spec": draft_spec,
             "session": sess.to_summary(),
-            "reference_specs": [
-                {"slug": r["slug"], "title": r["title"], "file_path": r["file_path"]}
-                for r in refs
-            ],
             "prompt": prompt,
         }
 
@@ -805,6 +817,60 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         return {
             "spec_slug": spec["slug"],
             "session": sess.to_summary(),
+        }
+
+    @app.post("/api/specs/{slug}/enhance-session")
+    def start_enhance_session(
+        slug: str,
+        request: Request,
+        req: StartEnhanceSessionReq | None = None,
+    ):
+        body = req or StartEnhanceSessionReq()
+        try:
+            spec = service.show_spec(slug, include_content=False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        if spec.get("kind") == "lesson" or spec.get("status") in ("done", "archived"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Cannot enhance a LESSON asset"
+                    if spec.get("kind") == "lesson"
+                    else f"Cannot enhance spec in '{spec['status']}' status"
+                ),
+            )
+
+        prompt = render_enhance_spec_prompt(spec=spec)
+        kickstart = (
+            f"请对 Spec「{spec['code']}」（{spec['file_path']}）执行跨项目语义增强："
+            "先读取该 Spec 原文并运行 `spechub catalog --json` 扫描历史 SPEC 与 LESSON，"
+            "自主精读 0~3 篇最相关条目，输出红线/冲突/复用与修改建议；"
+            "注意先给出建议，等我在终端确认后再写回文档。\r"
+        )
+        try:
+            sess = sessions.start_session(
+                project_id=spec["project_id"],
+                project_name=spec["project"],
+                cwd=spec["project_root_path"],
+                mode="chat",
+                label="语义增强",
+                spec_id=spec["id"],
+                spec_slug=spec["slug"],
+                command=body.command,
+                resume=False,
+                reuse_existing=False,
+                initial_input=kickstart,
+                cols=body.cols,
+                rows=body.rows,
+                hook_base_url=_request_hook_base(request),
+                append_system_prompt=prompt,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "spec_slug": spec["slug"],
+            "session": sess.to_summary(),
+            "prompt": prompt,
         }
 
     @app.websocket("/ws/terminal/{session_id}")

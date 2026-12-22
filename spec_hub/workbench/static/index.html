@@ -6,7 +6,7 @@
   <title>Spec Hub</title>
   <link rel="icon" type="image/x-icon" href="/static/spechub.ico" />
   <link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
-  <link rel="stylesheet" href="/static/style.css?v=17" />
+  <link rel="stylesheet" href="/static/style.css?v=19" />
 </head>
 <body>
   <div id="app" class="shell">
@@ -176,6 +176,15 @@
                   <button id="btn-doc-raw" class="mini-seg-btn">源码</button>
                 </div>
               </div>
+              <div class="doc-pane-actions">
+                <button
+                  id="btn-enhance-spec"
+                  class="btn btn-ghost btn-sm hidden"
+                  title="新开独立 Claude 页签，对照跨项目历史 SPEC 与 LESSON 给出红线/冲突/复用增强建议"
+                >
+                  语义增强
+                </button>
+              </div>
             </div>
             <article id="doc-rendered" class="markdown-body"></article>
             <pre id="doc-raw" class="doc-raw hidden"></pre>
@@ -228,14 +237,14 @@
     </div>
   </div>
 
-  <!-- Create Spec Modal (Search-First Workflow) -->
+  <!-- Create Spec Modal -->
   <div id="create-modal" class="modal hidden">
     <div class="modal-backdrop"></div>
     <div class="modal-card">
       <header class="modal-header">
         <div>
           <h3>创建 Spec</h3>
-          <p class="modal-sub">先检索历史 Spec 延续上下文，再在目标项目目录启动创建专用 Claude</p>
+          <p class="modal-sub">在目标项目目录启动创建专用 Claude，起手通过 <code>spechub catalog</code> 自主召回历史 SPEC 与 LESSON</p>
         </div>
         <button id="btn-close-modal" class="icon-btn" title="关闭 (Esc)">
           <svg viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
@@ -247,22 +256,13 @@
           <select id="create-project" class="field"></select>
         </div>
         <div class="form-row">
-          <label for="create-idea">初步想法 / 需求关键词</label>
+          <label for="create-idea">初步想法 / 需求描述</label>
           <textarea
             id="create-idea"
             class="field"
-            rows="3"
-            placeholder="例如：为全文检索增加增量索引与多维度过滤..."
+            rows="4"
+            placeholder="例如：为全文检索增加增量语义索引与跨项目知识召回..."
           ></textarea>
-        </div>
-        <div class="form-row">
-          <div class="related-header">
-            <label>相关历史 Spec（勾选后作为参考上下文注入）</label>
-            <span id="related-count" class="muted">0 条命中</span>
-          </div>
-          <div id="related-list" class="related-list">
-            <div class="muted">输入想法后自动触发 FTS5 跨项目检索...</div>
-          </div>
         </div>
       </div>
       <footer class="modal-footer">
@@ -349,6 +349,6 @@
   <script src="/static/vendor/marked/marked.min.js"></script>
   <script src="/static/vendor/xterm/xterm.js"></script>
   <script src="/static/vendor/xterm/addon-fit.js"></script>
-  <script src="/static/app.js?v=22"></script>
+  <script src="/static/app.js?v=24"></script>
 </body>
 </html>

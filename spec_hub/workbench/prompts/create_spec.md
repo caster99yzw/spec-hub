@@ -10,8 +10,12 @@
 - 允许只读勘探代码库（Glob / Grep / Read）以澄清设计与核实路径；如确实需要验证技术可行性，**仅限临时性的原型验证（prototype / PoC）**（如独立临时脚本或内存实验，验证完毕须说明为原型并避免污染正式业务目录），不要把业务功能直接实现进项目仓库。
 - 所有正式代码实现均须在 Spec 定稿（`saved`）并进入开发阶段后另行执行。
 
-## 已选中的相关历史 Spec（供延续架构、避免重复造轮子）
-{{REFERENCE_SPECS}}
+## 起手必做：跨项目语义召回（SPEC + LESSON）
+在正式起草前，请先执行一次：
+```bash
+spechub catalog --compact --json
+```
+（可按需搭配 `--query <关键词>` / `--project <项目>` / `--path <路径片段>` / `--kind spec|lesson|all` 精准过滤），浏览跨项目历史 `SPEC-NNN` 与 `LESSON-NNN`，**自主挑选 0~3 篇**与当前需求最相关的条目，再用 `spechub show <slug>`（或 `spechub lesson show <LESSON-NNN>`）精读原文，以延续既有架构范式、避开已踩过的红线与冲突、避免重复造轮子。
 
 ## 标准 Spec 文档格式（轻量契约，重方向、概念与结构，不写过度实现细节）
 起草/定稿时请沿用以下结构（头部务必标明项目来源，不适用项直接省略）：
@@ -27,10 +31,11 @@
 - `## 待澄清 / 变更记录`（草稿期放未定问题；施工中途改主意时随手补一行同步图纸）
 
 ## 可用 Spec Hub CLI 工具
-- 检索历史 Spec：`spechub search "<关键词>" --json`
-- 查看某条 Spec 全文：`spechub show <slug> --json`
+- 跨项目语义目录（SPEC + LESSON）：`spechub catalog --json`（支持 `--project` / `--kind spec|lesson|all` / `--path`）
+- 关键词检索：`spechub search "<关键词>" --json`
+- 查看某条 Spec / Lesson 全文：`spechub show <slug> --json` / `spechub lesson show <LESSON-NNN> --json`
 - 新建集中式 Spec 草稿：`spechub new <slug> --project {{PROJECT_NAME}} --title "<标题>"`
 - 纳管项目内已有 Spec：`spechub register <file_path> --project {{PROJECT_NAME}}`
 - 更新状态：`spechub status <slug> draft|saved|in_progress|done`
 
-请先阅读上述参考 Spec（如有），结合项目代码与用户想法协助起草并保存 Spec。
+请先调用 `spechub catalog --json` 完成历史知识召回，再结合项目代码与用户想法协助起草并保存 Spec。

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from typing import Iterator
 
 from spec_hub.storage.paths import HubPaths, resolve_paths
 
@@ -21,6 +23,7 @@ CREATE TABLE IF NOT EXISTS projects (
 CREATE TABLE IF NOT EXISTS specs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     code TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'spec' CHECK(kind IN ('spec', 'lesson')),
     slug TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -28,8 +31,11 @@ CREATE TABLE IF NOT EXISTS specs (
     storage_mode TEXT NOT NULL CHECK(storage_mode IN ('central', 'linked')),
     file_path TEXT NOT NULL,
     phases_json TEXT NOT NULL DEFAULT '[]',
+    facets_json TEXT NOT NULL DEFAULT '{}',
     ext_data_json TEXT NOT NULL DEFAULT '{}',
     claude_session_id TEXT,
+    source_spec_id INTEGER REFERENCES specs(id) ON DELETE SET NULL,
+    source_session_id TEXT,
     doc_date TEXT NOT NULL DEFAULT '',
     file_mtime_ns INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -58,6 +64,23 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_spec_id ON sessions(spec_id);
 
+CREATE TABLE IF NOT EXISTS spec_claude_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    spec_id INTEGER NOT NULL REFERENCES specs(id) ON DELETE CASCADE,
+    claude_session_id TEXT NOT NULL,
+    transcript_path TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    distill_status TEXT,
+    distill_error TEXT,
+    lesson_id INTEGER REFERENCES specs(id) ON DELETE SET NULL,
+    UNIQUE(spec_id, claude_session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_spec_claude_sessions_spec_id ON spec_claude_sessions(spec_id);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS specs_fts USING fts5(
     spec_id UNINDEXED,
     slug,
@@ -81,22 +104,36 @@ class SQLiteStore:
             conn.executescript(SCHEMA_SQL)
             self._migrate(conn)
 
-    def connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA journal_mode = WAL;")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
         spec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(specs)").fetchall()}
         if "code" not in spec_cols:
             conn.execute("ALTER TABLE specs ADD COLUMN code TEXT NOT NULL DEFAULT ''")
+        if "kind" not in spec_cols:
+            conn.execute("ALTER TABLE specs ADD COLUMN kind TEXT NOT NULL DEFAULT 'spec'")
+        if "facets_json" not in spec_cols:
+            conn.execute("ALTER TABLE specs ADD COLUMN facets_json TEXT NOT NULL DEFAULT '{}'")
         if "claude_session_id" not in spec_cols:
             conn.execute("ALTER TABLE specs ADD COLUMN claude_session_id TEXT")
+        if "source_spec_id" not in spec_cols:
+            conn.execute("ALTER TABLE specs ADD COLUMN source_spec_id INTEGER")
+        if "source_session_id" not in spec_cols:
+            conn.execute("ALTER TABLE specs ADD COLUMN source_session_id TEXT")
         if "doc_date" not in spec_cols:
             conn.execute("ALTER TABLE specs ADD COLUMN doc_date TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_specs_kind ON specs(kind)")
 
         sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
         if "claude_session_id" not in sess_cols:
@@ -162,6 +199,7 @@ class SQLiteStore:
                 CREATE TABLE specs_new (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     code TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT 'spec' CHECK(kind IN ('spec', 'lesson')),
                     slug TEXT NOT NULL UNIQUE,
                     title TEXT NOT NULL,
                     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -169,8 +207,11 @@ class SQLiteStore:
                     storage_mode TEXT NOT NULL CHECK(storage_mode IN ('central', 'linked')),
                     file_path TEXT NOT NULL,
                     phases_json TEXT NOT NULL DEFAULT '[]',
+                    facets_json TEXT NOT NULL DEFAULT '{}',
                     ext_data_json TEXT NOT NULL DEFAULT '{}',
                     claude_session_id TEXT,
+                    source_spec_id INTEGER REFERENCES specs(id) ON DELETE SET NULL,
+                    source_session_id TEXT,
                     doc_date TEXT NOT NULL DEFAULT '',
                     file_mtime_ns INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
@@ -178,13 +219,15 @@ class SQLiteStore:
                     archived_at TEXT
                 );
                 INSERT INTO specs_new(
-                    id, code, slug, title, project_id, status, storage_mode, file_path,
-                    phases_json, ext_data_json, claude_session_id, doc_date,
+                    id, code, kind, slug, title, project_id, status, storage_mode, file_path,
+                    phases_json, facets_json, ext_data_json, claude_session_id,
+                    source_spec_id, source_session_id, doc_date,
                     file_mtime_ns, created_at, updated_at, archived_at
                 )
                 SELECT
-                    id, code, slug, title, project_id, status, storage_mode, file_path,
-                    phases_json, ext_data_json, claude_session_id, doc_date,
+                    id, code, kind, slug, title, project_id, status, storage_mode, file_path,
+                    phases_json, facets_json, ext_data_json, claude_session_id,
+                    source_spec_id, source_session_id, doc_date,
                     file_mtime_ns, created_at, updated_at, archived_at
                 FROM specs;
                 DROP TABLE specs;
@@ -192,6 +235,7 @@ class SQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_specs_project_id ON specs(project_id);
                 CREATE INDEX IF NOT EXISTS idx_specs_status ON specs(status);
                 CREATE INDEX IF NOT EXISTS idx_specs_file_path ON specs(file_path);
+                CREATE INDEX IF NOT EXISTS idx_specs_kind ON specs(kind);
                 """
             )
             conn.execute("PRAGMA foreign_keys = ON;")

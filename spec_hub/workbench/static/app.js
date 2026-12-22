@@ -5,6 +5,7 @@ const STATUS_GROUPS = [
   { key: "saved", label: "创建" },
   { key: "in_progress", label: "开发中" },
   { key: "archived", label: "归档" },
+  { key: "lesson", label: "教训" },
 ];
 
 const state = {
@@ -33,6 +34,7 @@ const state = {
   },
   paletteItems: [],
   paletteIndex: 0,
+  distillTasks: [],
 };
 
 function getSpecSessions(sp) {
@@ -187,7 +189,7 @@ function applyPaneVisibility({ showAgent, showDoc }) {
 async function toggleAgentPane() {
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
-  if (sp.status === "archived" || sp.status === "done") return;
+  if (sp.kind === "lesson" || sp.status === "archived" || sp.status === "done") return;
 
   if (state.showAgent) {
     // Closing Agent falls back to Doc-only
@@ -216,8 +218,8 @@ async function toggleAgentPane() {
 function toggleDocPane() {
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
-  const isArchived = sp.status === "archived" || sp.status === "done";
-  if (isArchived) return;
+  const isReadOnly = sp.kind === "lesson" || sp.status === "archived" || sp.status === "done";
+  if (isReadOnly) return;
 
   if (state.showDoc) {
     // Closing Doc requires Agent to stay visible
@@ -631,9 +633,16 @@ async function handleAddProject() {
 async function loadSpecs({ syncSelected = false } = {}) {
   const q = document.getElementById("search-input").value.trim();
   const params = new URLSearchParams();
+  params.set("kind", "all");
   if (state.selectedProject) params.set("project", state.selectedProject);
   if (q) params.set("q", q);
-  state.specs = await api(`/api/specs?${params.toString()}`);
+  const [specsRes, distillRes] = await Promise.all([
+    api(`/api/specs?${params.toString()}`),
+    api("/api/distiller/status").catch(() => ({ active_count: 0, tasks: [] })),
+  ]);
+  state.specs = specsRes;
+  state.distillTasks = Array.isArray(distillRes && distillRes.tasks) ? distillRes.tasks : [];
+  scheduleFastDistillPoll();
 
   const activeCount = state.specs.reduce(
     (sum, s) => sum + getSpecSessions(s).filter((sess) => sess.status !== "exited").length,
@@ -651,6 +660,20 @@ async function loadSpecs({ syncSelected = false } = {}) {
 
 let isSyncingAll = false;
 let idleSyncTimer = null;
+let fastDistillPollTimer = null;
+
+function scheduleFastDistillPoll() {
+  if (fastDistillPollTimer) {
+    clearTimeout(fastDistillPollTimer);
+    fastDistillPollTimer = null;
+  }
+  if (state.distillTasks.length > 0 && !document.hidden) {
+    fastDistillPollTimer = setTimeout(() => {
+      fastDistillPollTimer = null;
+      syncAllData();
+    }, 1500);
+  }
+}
 
 async function syncAllData({ refreshProjects = false } = {}) {
   if (isSyncingAll) return;
@@ -681,20 +704,33 @@ function renderSpecGroups() {
   const isSearching = document.getElementById("search-input").value.trim().length > 0;
 
   for (const grp of STATUS_GROUPS) {
-    // Merge any legacy 'done' specs into 'archived' visually if present
-    const items = state.specs.filter((s) =>
-      grp.key === "archived"
+    // Separate LESSON items into their own group; merge legacy 'done' specs into 'archived'
+    const items = state.specs.filter((s) => {
+      if (grp.key === "lesson") return s.kind === "lesson";
+      if (s.kind === "lesson") return false;
+      return grp.key === "archived"
         ? s.status === "archived" || s.status === "done"
-        : s.status === grp.key
-    );
+        : s.status === grp.key;
+    });
     const block = document.createElement("div");
     block.className = "group-block";
+
+    const isLessonGroup = grp.key === "lesson";
+    const pendingLessons = isLessonGroup
+      ? state.distillTasks.filter(
+          (t) => !state.selectedProject || t.project === state.selectedProject
+        )
+      : [];
 
     const collapsed = isSearching ? false : !!state.collapsedGroups[grp.key];
     const header = document.createElement("div");
     header.className = `group-header group-${grp.key}`;
+    const pendingBadge =
+      pendingLessons.length > 0
+        ? `<span class="distill-badge"><span class="status-dot dot-running"></span>提炼中 ${pendingLessons.length}</span>`
+        : "";
     header.innerHTML = `
-      <span class="group-title-left"><span>${collapsed ? "▸" : "▾"}</span><span>${grp.label}</span></span>
+      <span class="group-title-left"><span>${collapsed ? "▸" : "▾"}</span><span>${grp.label}</span>${pendingBadge}</span>
       <span class="group-count">${items.length}</span>
     `;
     header.addEventListener("click", () => {
@@ -703,9 +739,28 @@ function renderSpecGroups() {
     });
     block.appendChild(header);
 
-    if (!collapsed && items.length > 0) {
+    if (!collapsed && (items.length > 0 || pendingLessons.length > 0)) {
       const list = document.createElement("div");
       list.className = "group-list";
+
+      for (const task of pendingLessons) {
+        const pendingCard = document.createElement("div");
+        pendingCard.className = "spec-card lesson-pending-card";
+        pendingCard.dataset.distillSession = task.claude_session_id;
+        const statusLabel = task.state === "running" ? "正在提炼教训..." : "排队提炼教训...";
+        pendingCard.innerHTML = `
+          <div class="spec-card-row1">
+            <span class="spec-code">${escapeHtml(task.spec_code || "LESSON")}</span>
+            <span class="spec-card-title">${escapeHtml(statusLabel)}</span>
+            <span class="status-dot dot-running" title="${escapeHtml(statusLabel)}"></span>
+          </div>
+          <div class="spec-card-row2">
+            <span class="spec-card-proj">${escapeHtml(task.project || "")}</span>
+            <span class="spec-card-date">${escapeHtml(task.spec_title || "")}</span>
+          </div>
+        `;
+        list.appendChild(pendingCard);
+      }
 
       for (const sp of items) {
         const card = document.createElement("div");
@@ -759,7 +814,7 @@ function renderSpecGroups() {
 // ── Select Spec & State-Driven Claude Lifecycle ──────────────────────────
 
 async function restoreVerifySessionsForSpec(sp, { showAgentIfRestored = false } = {}) {
-  if (!sp || sp.status === "archived" || sp.status === "done") return 0;
+  if (!sp || sp.kind === "lesson" || sp.status === "archived" || sp.status === "done") return 0;
   if (!sp.resumable_verify_count) return 0;
   try {
     const dims = estimateTerminalDims();
@@ -803,7 +858,7 @@ async function selectSpec(slug) {
   const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
   let restoredMain = false;
 
-  if (!hasLiveSession) {
+  if (!hasLiveSession && sp.kind !== "lesson") {
     const isDraft = sp.status === "draft";
     const shouldResumeMain = isDraft || (sp.status === "in_progress" && !!sp.claude_session_id);
     if (shouldResumeMain) {
@@ -907,9 +962,14 @@ function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
 
   // Stage-specific primary button in topbar:
   //   draft -> 保存 (+ 强制归档) | saved -> 开始执行 (+ 强制归档) | in_progress -> 归档 | archived -> none
+  const isLesson = sp.kind === "lesson";
   const stageBtn = document.getElementById("btn-stage-action");
   const quickArchiveBtn = document.getElementById("btn-quick-archive");
-  if (sp.status === "draft") {
+  if (isLesson) {
+    stageBtn.className = "btn btn-primary hidden";
+    stageBtn.dataset.action = "";
+    quickArchiveBtn.classList.add("hidden");
+  } else if (sp.status === "draft") {
     stageBtn.textContent = "保存";
     stageBtn.className = "btn btn-primary";
     stageBtn.dataset.action = "save";
@@ -945,9 +1005,11 @@ function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
   renderMarkdown(sp.content || "", { preserveScroll, slug: sp.slug });
   renderPhasesBar(sp);
 
-  const isArchived = sp.status === "archived" || sp.status === "done";
+  const hideAgentActions = isLesson || sp.status === "archived" || sp.status === "done";
   const agentToggleBtn = document.getElementById("btn-toggle-agent");
-  if (agentToggleBtn) agentToggleBtn.classList.toggle("hidden", isArchived);
+  if (agentToggleBtn) agentToggleBtn.classList.toggle("hidden", hideAgentActions);
+  const enhanceBtn = document.getElementById("btn-enhance-spec");
+  if (enhanceBtn) enhanceBtn.classList.toggle("hidden", hideAgentActions);
 }
 
 function specSummaryChanged(cur, summary) {
@@ -1885,7 +1947,7 @@ async function closeSideTab(sessionId) {
 
 async function launchChatSession() {
   const sp = state.selectedSpec;
-  if (!sp || sp.status === "archived" || sp.status === "done") return;
+  if (!sp || sp.kind === "lesson" || sp.status === "archived" || sp.status === "done") return;
   const btn = document.getElementById("btn-open-chat");
   if (btn) btn.disabled = true;
   try {
@@ -1917,7 +1979,7 @@ async function launchChatSession() {
 async function openVerifyModal() {
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
-  if (sp.status === "archived" || sp.status === "done") return;
+  if (sp.kind === "lesson" || sp.status === "archived" || sp.status === "done") return;
 
   state.verifyModal.repos = [];
   state.verifyModal.selectedProjects = new Set();
@@ -2158,9 +2220,39 @@ async function launchVerifySessions() {
   }
 }
 
-// ── Create Spec Modal ────────────────────────────────────────────────────
+// ── Semantic Enhance Session ───────────────────────────────────────────────
 
-let relatedSearchTimer = null;
+async function launchEnhanceSession() {
+  const sp = state.selectedSpec;
+  if (!sp) return;
+  if (sp.kind === "lesson" || sp.status === "archived" || sp.status === "done") return;
+  const btn = document.getElementById("btn-enhance-spec");
+  const dims = estimateTerminalDims();
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(
+      `/api/specs/${encodeURIComponent(sp.slug)}/enhance-session`,
+      {
+        method: "POST",
+        body: JSON.stringify({ ...dims }),
+      }
+    );
+    const created = res.session;
+    if (created) {
+      upsertSpecSession(sp, created);
+      applyPaneVisibility({ showAgent: true, showDoc: true });
+      switchTerminalTab(created.session_id);
+      showBanner(`已启动「${created.label || "语义增强"}」独立会话，正在对照历史 SPEC + LESSON 分析`, "info");
+    }
+    await loadSpecs();
+  } catch (err) {
+    showBanner(`启动语义增强失败: ${err.message}`, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ── Create Spec Modal ────────────────────────────────────────────────────
 
 function openCreateModal() {
   document.getElementById("create-modal").classList.remove("hidden");
@@ -2171,40 +2263,9 @@ function closeCreateModal() {
   document.getElementById("create-modal").classList.add("hidden");
 }
 
-async function searchRelatedForCreate() {
-  const idea = document.getElementById("create-idea").value.trim();
-  const listEl = document.getElementById("related-list");
-  const countEl = document.getElementById("related-count");
-  if (!idea) {
-    countEl.textContent = "0 条命中";
-    listEl.innerHTML = '<div class="muted">输入想法后自动触发 FTS5 跨项目检索...</div>';
-    return;
-  }
-  const rows = await api(`/api/specs?q=${encodeURIComponent(idea)}&limit=8`);
-  countEl.textContent = `${rows.length} 条命中`;
-  if (rows.length === 0) {
-    listEl.innerHTML = '<div class="muted">未检索到相关历史 Spec，可直接启动创建会话。</div>';
-    return;
-  }
-  listEl.innerHTML = "";
-  for (const r of rows) {
-    const label = document.createElement("label");
-    label.className = "related-item";
-    label.innerHTML = `
-      <input type="checkbox" class="related-cb" value="${escapeHtml(r.slug)}" checked />
-      <div>
-        <div><span class="spec-code">${escapeHtml(r.code)}</span> <strong>${escapeHtml(r.title)}</strong></div>
-        <div class="muted">${escapeHtml(r.project)} · ${escapeHtml((r.doc_date || "").slice(0, 10))}</div>
-      </div>
-    `;
-    listEl.appendChild(label);
-  }
-}
-
 async function launchCreateSession() {
   const project = document.getElementById("create-project").value;
   const idea = document.getElementById("create-idea").value.trim();
-  const checked = Array.from(document.querySelectorAll(".related-cb:checked")).map((el) => el.value);
   if (!project) {
     showBanner("请先选择目标项目", "warn");
     return;
@@ -2212,7 +2273,7 @@ async function launchCreateSession() {
   try {
     const res = await api("/api/sessions/create-spec", {
       method: "POST",
-      body: JSON.stringify({ project, idea, reference_slugs: checked }),
+      body: JSON.stringify({ project, idea }),
     });
     closeCreateModal();
     document.getElementById("create-idea").value = "";
@@ -2246,8 +2307,8 @@ function closePalette() {
 
 async function queryPalette(q) {
   const url = q.trim()
-    ? `/api/specs?q=${encodeURIComponent(q.trim())}&limit=15`
-    : `/api/specs?limit=15`;
+    ? `/api/specs?kind=all&q=${encodeURIComponent(q.trim())}&limit=15`
+    : `/api/specs?kind=all&limit=15`;
   state.paletteItems = await api(url);
   state.paletteIndex = 0;
   renderPalette();
@@ -2407,6 +2468,7 @@ function wireEvents() {
   document.getElementById("btn-launch-create").addEventListener("click", launchCreateSession);
   document.querySelector("#create-modal .modal-backdrop").addEventListener("click", closeCreateModal);
   document.getElementById("btn-open-chat").addEventListener("click", launchChatSession);
+  document.getElementById("btn-enhance-spec").addEventListener("click", launchEnhanceSession);
   document.getElementById("btn-open-verify").addEventListener("click", openVerifyModal);
   document.getElementById("btn-refresh-verify-diff").addEventListener("click", loadVerifyWorkspaceContext);
   document.getElementById("btn-close-verify").addEventListener("click", closeVerifyModal);
@@ -2414,11 +2476,6 @@ function wireEvents() {
   document.getElementById("btn-launch-verify").addEventListener("click", launchVerifySessions);
   document.querySelector("#verify-modal .modal-backdrop").addEventListener("click", closeVerifyModal);
   document.querySelector("#palette-modal .modal-backdrop").addEventListener("click", closePalette);
-
-  document.getElementById("create-idea").addEventListener("input", () => {
-    clearTimeout(relatedSearchTimer);
-    relatedSearchTimer = setTimeout(searchRelatedForCreate, 160);
-  });
 
   let palTimer = null;
   document.getElementById("palette-input").addEventListener("input", (e) => {

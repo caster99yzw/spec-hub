@@ -23,7 +23,7 @@ class FakeGit:
 
     @staticmethod
     def _norm(path: str | Path) -> str:
-        return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+        return os.path.normcase(os.path.normpath(str(Path(path).resolve())))
 
     def init_repo(self, directory: str | Path, files: dict[str, str]) -> Path:
         root = Path(directory)
