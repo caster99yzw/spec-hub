@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from spec_hub.specs import SpecService
 from spec_hub.storage import resolve_paths
 from spec_hub.workbench.distiller import (
+    DEFAULT_DISTILL_MODEL,
+    DISTILL_MODEL_ENV,
     LessonDistiller,
+    _build_headless_claude_env,
     clean_claude_transcript,
     parse_distill_response,
+    resolve_distill_model,
+    run_headless_claude_distill,
 )
 
 
@@ -193,6 +201,89 @@ class TestDistiller(unittest.TestCase):
             assert [c["code"] for c in cat_lessons] == ["LESSON-001"]
             assert "CREATE INDEX" in cat_lessons[0]["boundary_summary"]
             assert "spec_hub/storage/sqlite.py" in cat_lessons[0]["touched_paths"]
+
+    def test_headless_claude_env_falls_back_to_codemaker_hub_proxy_and_defaults_to_gemini_4_neon(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td)
+            hub_dir = fake_home / ".codemaker-hub"
+            hub_dir.mkdir()
+            (hub_dir / "proxy.port").write_text("15721\n", encoding="utf-8")
+            (hub_dir / "settings.json").write_text(
+                json.dumps({"claudeModelConfig": {"model": "gemini-4-neon[1m]"}}),
+                encoding="utf-8",
+            )
+
+            # Desktop shortcut process has no ANTHROPIC_* env vars at all
+            env = _build_headless_claude_env(
+                base_env={"PATH": "/usr/bin", "CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli"},
+                home_dir=fake_home,
+            )
+            assert "CLAUDECODE" not in env
+            assert "CLAUDE_CODE_ENTRYPOINT" not in env
+            assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:15721"
+            assert env["ANTHROPIC_AUTH_TOKEN"] == "codemaker-hub-local"
+            assert env["ANTHROPIC_MODEL"] == DEFAULT_DISTILL_MODEL
+            assert DEFAULT_DISTILL_MODEL.startswith("gemini-4-neon")
+
+            # Explicit SPECHUB_DISTILL_MODEL overrides default model
+            env_override = _build_headless_claude_env(
+                base_env={
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:9999",
+                    "ANTHROPIC_AUTH_TOKEN": "custom-tok",
+                    DISTILL_MODEL_ENV: "gemini-4-neon",
+                },
+                home_dir=fake_home,
+            )
+            assert env_override["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9999"
+            assert env_override["ANTHROPIC_AUTH_TOKEN"] == "custom-tok"
+            assert env_override["ANTHROPIC_MODEL"] == "gemini-4-neon"
+            assert resolve_distill_model(env_override) == "gemini-4-neon"
+
+    def test_run_headless_claude_distill_passes_explicit_model_flag_and_proxy_env(self) -> None:
+        captured: dict = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["env"] = dict(kwargs.get("env") or {})
+            captured["creationflags"] = kwargs.get("creationflags", 0)
+            res = MagicMock()
+            res.returncode = 0
+            res.stdout = "NO_LESSON"
+            res.stderr = ""
+            return res
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td)
+            hub_dir = fake_home / ".codemaker-hub"
+            hub_dir.mkdir()
+            (hub_dir / "proxy.port").write_text("15721\n", encoding="utf-8")
+
+            isolated_env = _build_headless_claude_env(
+                base_env={"PATH": "/usr/bin"},
+                home_dir=fake_home,
+            )
+
+            with (
+                patch("spec_hub.workbench.distiller.shutil.which", return_value="/usr/bin/claude"),
+                patch(
+                    "spec_hub.workbench.distiller._build_headless_claude_env",
+                    return_value=isolated_env,
+                ),
+                patch("spec_hub.workbench.distiller.subprocess.run", side_effect=_fake_run),
+            ):
+                out = run_headless_claude_distill("hello prompt")
+
+        assert out == "NO_LESSON"
+        assert "--model" in captured["cmd"]
+        model_idx = captured["cmd"].index("--model")
+        assert captured["cmd"][model_idx + 1] == DEFAULT_DISTILL_MODEL
+        assert captured["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:15721"
+        assert captured["env"]["ANTHROPIC_AUTH_TOKEN"] == "codemaker-hub-local"
+        assert captured["env"]["ANTHROPIC_MODEL"] == DEFAULT_DISTILL_MODEL
+        if os.name == "nt":
+            assert captured["creationflags"] & subprocess.CREATE_NO_WINDOW
 
 
 if __name__ == "__main__":

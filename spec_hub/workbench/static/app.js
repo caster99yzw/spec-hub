@@ -727,7 +727,7 @@ function renderSpecGroups() {
     header.className = `group-header group-${grp.key}`;
     const pendingBadge =
       pendingLessons.length > 0
-        ? `<span class="distill-badge"><span class="status-dot dot-running"></span>提炼中 ${pendingLessons.length}</span>`
+        ? `<span class="distill-badge"><span class="status-dot dot-running"></span>提炼中</span>`
         : "";
     header.innerHTML = `
       <span class="group-title-left"><span>${collapsed ? "▸" : "▾"}</span><span>${grp.label}</span>${pendingBadge}</span>
@@ -739,28 +739,9 @@ function renderSpecGroups() {
     });
     block.appendChild(header);
 
-    if (!collapsed && (items.length > 0 || pendingLessons.length > 0)) {
+    if (!collapsed && items.length > 0) {
       const list = document.createElement("div");
       list.className = "group-list";
-
-      for (const task of pendingLessons) {
-        const pendingCard = document.createElement("div");
-        pendingCard.className = "spec-card lesson-pending-card";
-        pendingCard.dataset.distillSession = task.claude_session_id;
-        const statusLabel = task.state === "running" ? "正在提炼教训..." : "排队提炼教训...";
-        pendingCard.innerHTML = `
-          <div class="spec-card-row1">
-            <span class="spec-code">${escapeHtml(task.spec_code || "LESSON")}</span>
-            <span class="spec-card-title">${escapeHtml(statusLabel)}</span>
-            <span class="status-dot dot-running" title="${escapeHtml(statusLabel)}"></span>
-          </div>
-          <div class="spec-card-row2">
-            <span class="spec-card-proj">${escapeHtml(task.project || "")}</span>
-            <span class="spec-card-date">${escapeHtml(task.spec_title || "")}</span>
-          </div>
-        `;
-        list.appendChild(pendingCard);
-      }
 
       for (const sp of items) {
         const card = document.createElement("div");

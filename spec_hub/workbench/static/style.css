@@ -192,13 +192,6 @@ html, body {
   color: #d8b4fe;
   background: rgba(192, 132, 252, 0.14);
 }
-.lesson-pending-card {
-  cursor: default;
-  border-style: dashed;
-  border-color: rgba(192, 132, 252, 0.35);
-  background: rgba(192, 132, 252, 0.06);
-}
-.lesson-pending-card:hover { background: rgba(192, 132, 252, 0.08); }
 
 .group-title-left { display: flex; align-items: center; gap: 7px; }
 .group-count {

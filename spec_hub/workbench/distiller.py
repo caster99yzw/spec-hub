@@ -20,6 +20,8 @@ MIN_USER_TURNS = 3
 MAX_DIGEST_CHARS = 32_000
 MAX_ENTRY_CHARS = 1_200
 NO_LESSON_SENTINEL = "NO_LESSON"
+DEFAULT_DISTILL_MODEL = "gemini-4-neon[1m]"
+DISTILL_MODEL_ENV = "SPECHUB_DISTILL_MODEL"
 
 _SYSTEM_TAG_RE = re.compile(r"<(?:system-reminder|command-name|command-message|local-command-stdout)[^>]*>.*?</(?:system-reminder|command-name|command-message|local-command-stdout)>", re.DOTALL)
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE)
@@ -213,15 +215,45 @@ def parse_distill_response(raw_output: str) -> dict[str, Any] | None:
     }
 
 
-def _build_headless_claude_env() -> dict[str, str]:
-    """Prepare subprocess env for headless `claude -p`, refreshing Windows User env if needed."""
-    env = os.environ.copy()
+def _detect_local_codemaker_hub_proxy(home_dir: Path | None = None) -> tuple[str | None, str | None]:
+    """Read local CodeMaker Hub proxy port and preferred Claude model if present on disk."""
+    root = (home_dir or Path(os.path.expanduser("~"))) / ".codemaker-hub"
+    base_url: str | None = None
+    model: str | None = None
+    port_file = root / "proxy.port"
+    try:
+        if port_file.is_file():
+            port_text = port_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if port_text.isdigit() and 1 <= int(port_text) <= 65535:
+                base_url = f"http://127.0.0.1:{int(port_text)}"
+    except OSError:
+        pass
+    settings_file = root / "settings.json"
+    try:
+        if settings_file.is_file():
+            cfg = json.loads(settings_file.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(cfg, dict):
+                cm = cfg.get("claudeModelConfig")
+                if isinstance(cm, dict) and isinstance(cm.get("model"), str) and cm["model"].strip():
+                    model = cm["model"].strip()
+    except (OSError, json.JSONDecodeError):
+        pass
+    return base_url, model
+
+
+def _build_headless_claude_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    home_dir: Path | None = None,
+) -> dict[str, str]:
+    """Prepare subprocess env for headless `claude -p`, refreshing Windows User env and local proxy if needed."""
+    env = dict(os.environ if base_env is None else base_env)
     env.pop("CLAUDECODE", None)
     env.pop("CLAUDE_CODE_ENTRYPOINT", None)
     env.setdefault("PYTHONUTF8", "1")
     # On Windows, a long-running desktop workbench launched before a local proxy/provider
     # updated User env vars (HKCU\Environment) may miss `ANTHROPIC_*` / `CLAUDE_*` keys.
-    if os.name == "nt" and not env.get("ANTHROPIC_BASE_URL"):
+    if base_env is None and os.name == "nt" and not env.get("ANTHROPIC_BASE_URL"):
         try:
             import winreg
 
@@ -239,7 +271,33 @@ def _build_headless_claude_env() -> dict[str, str]:
                             env[name] = os.path.expandvars(val)
         except OSError:
             pass
+
+    # Fallback: when launched from Desktop shortcut (`spechub-desktop.exe`) outside CodeMaker Hub,
+    # inherit the active local CodeMaker Hub proxy so headless `claude -p` does not fail with `Not logged in`.
+    proxy_url, hub_model = _detect_local_codemaker_hub_proxy(home_dir=home_dir)
+    if not env.get("ANTHROPIC_BASE_URL") and proxy_url:
+        env["ANTHROPIC_BASE_URL"] = proxy_url
+    if env.get("ANTHROPIC_BASE_URL") and not env.get("ANTHROPIC_AUTH_TOKEN") and not env.get("ANTHROPIC_API_KEY"):
+        env["ANTHROPIC_AUTH_TOKEN"] = "codemaker-hub-local"
+
+    # Resolve distillation model (explicit override > DEFAULT_DISTILL_MODEL > hub config)
+    distill_model = (
+        env.get(DISTILL_MODEL_ENV, "").strip()
+        or DEFAULT_DISTILL_MODEL
+        or (hub_model or "")
+    )
+    if distill_model:
+        env["ANTHROPIC_MODEL"] = distill_model
     return env
+
+
+def resolve_distill_model(env: dict[str, str] | None = None) -> str:
+    """Resolve the model name passed to headless `claude -p --model`."""
+    src = os.environ if env is None else env
+    explicit = (src.get(DISTILL_MODEL_ENV) or "").strip()
+    if explicit:
+        return explicit
+    return DEFAULT_DISTILL_MODEL
 
 
 def run_headless_claude_distill(
@@ -247,11 +305,14 @@ def run_headless_claude_distill(
     *,
     cwd: str | None = None,
     timeout: int = 180,
+    model: str | None = None,
 ) -> str:
-    """Invoke headless `claude -p --no-session-persistence --tools \"\"` safely via stdin."""
+    """Invoke headless `claude -p --no-session-persistence --tools \"\" --model <model>` safely via stdin."""
     claude_bin = shutil.which("claude")
     if not claude_bin:
         raise FileNotFoundError("claude CLI not found in PATH")
+    env = _build_headless_claude_env()
+    eff_model = (model or "").strip() or resolve_distill_model(env)
     cmd = [
         claude_bin,
         "-p",
@@ -259,17 +320,21 @@ def run_headless_claude_distill(
         "--tools",
         "",
     ]
-    proc = subprocess.run(
-        cmd,
-        input=prompt,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        cwd=cwd if (cwd and os.path.isdir(cwd)) else None,
-        env=_build_headless_claude_env(),
-        timeout=timeout,
-    )
+    if eff_model:
+        cmd.extend(["--model", eff_model])
+    run_kwargs: dict[str, Any] = {
+        "input": prompt,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "cwd": cwd if (cwd and os.path.isdir(cwd)) else None,
+        "env": env,
+        "timeout": timeout,
+    }
+    if os.name == "nt":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    proc = subprocess.run(cmd, **run_kwargs)
     if proc.returncode != 0:
         out = (proc.stdout or "").strip()
         err_raw = (proc.stderr or "").strip()

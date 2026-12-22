@@ -229,7 +229,7 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
         assert page.locator("#btn-enhance-spec").is_hidden()
         assert page.locator("#btn-toggle-agent").is_hidden()
 
-        # 10. In-flight LESSON distillation renders "提炼中 1" badge & dashed pending card under "教训"
+        # 10. In-flight LESSON distillation renders "提炼中" badge on "教训" header (no pending card)
         def _mock_distiller_running(route):
             route.fulfill(
                 status=200,
@@ -245,15 +245,13 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
         page.reload(wait_until="networkidle")
         distill_badge = page.locator(".group-header.group-lesson .distill-badge")
         distill_badge.wait_for(state="visible", timeout=5_000)
-        assert "提炼中 1" in distill_badge.inner_text()
-        pending_card = page.locator('.lesson-pending-card[data-distill-session="e2e-distill-1"]')
-        pending_card.wait_for(state="visible", timeout=5_000)
-        assert "正在提炼教训" in pending_card.inner_text()
+        assert distill_badge.inner_text().strip() == "提炼中"
+        assert page.locator(".lesson-pending-card").count() == 0
         page.screenshot(path=str(live_workbench.screenshots_dir / "05-lesson-distilling.png"))
 
-        # Once backend finishes, fast polling clears the pending badge and card automatically
+        # Once backend finishes, fast polling clears the "提炼中" badge automatically
         page.unroute("**/api/distiller/status", _mock_distiller_running)
-        pending_card.wait_for(state="detached", timeout=5_000)
+        distill_badge.wait_for(state="detached", timeout=5_000)
         assert page.locator(".group-header.group-lesson .distill-badge").count() == 0
 
         assert console_errors == [], f"Unexpected browser console errors: {console_errors}"
