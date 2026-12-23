@@ -610,9 +610,14 @@ html, body {
 .mini-seg-btn.active { background: var(--bg-3); color: var(--text-1); }
 
 .xterm-container { position: relative; flex: 1; min-width: 0; min-height: 0; padding: 0; background: #0c0c0c; overflow: hidden; }
-.xterm-slot { position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: 0; }
+.xterm-slot { position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: 0; overflow: hidden; }
 .xterm-slot.slot-active { visibility: visible; pointer-events: auto; z-index: 1; }
-.xterm-container .xterm { padding: 8px 10px; height: 100%; }
+.xterm-container .xterm { padding: 8px 10px; height: 100%; overflow: hidden; }
+.xterm-container .xterm-screen { overflow: hidden; }
+.xterm-container .xterm-viewport { overflow-x: hidden !important; }
+/* Prevent long IME composition strings from expanding xterm-helpers past the right edge and triggering horizontal scroll */
+.xterm-container .xterm-helpers { left: 0; right: 0; overflow: hidden; pointer-events: none; }
+.xterm-container .composition-view { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 
 /* ── Markdown Typography ──────────────────────────────────────────────── */
 

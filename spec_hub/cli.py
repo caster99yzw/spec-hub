@@ -684,7 +684,14 @@ def main(argv: list[str] | None = None) -> int:
             url = f"http://127.0.0.1:{args.port}"
             if not args.no_browser:
                 webbrowser.open(url)
-            uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="info")
+            uvicorn.run(
+                app,
+                host="127.0.0.1",
+                port=args.port,
+                log_level="info",
+                ws_ping_interval=None,
+                ws_ping_timeout=None,
+            )
             return 0
 
         elif cmd == "desktop":

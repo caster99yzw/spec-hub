@@ -58,6 +58,10 @@ def launch_desktop(paths: HubPaths | None = None, *, port: int = 8770) -> int:
         host="127.0.0.1",
         port=actual_port,
         log_level="warning",
+        # Local 127.0.0.1 loopback: never kill WebSockets on WebView2 sleep / background throttling;
+        # liveness & reconnection are managed by application-level ping/pong in app.js.
+        ws_ping_interval=None,
+        ws_ping_timeout=None,
     )
     server = uvicorn.Server(uv_config)
     server.install_signal_handlers = lambda: None  # type: ignore[method-assign]

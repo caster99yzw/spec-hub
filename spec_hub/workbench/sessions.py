@@ -272,9 +272,10 @@ class ClaudeSession:
     _log_fh: Any = field(default=None, repr=False)
     last_output_ts: float = field(default_factory=time.monotonic)
     created_at: float = field(default_factory=time.time)
-    ring_buffer: collections.deque[str] = field(
+    ring_buffer: collections.deque[tuple[int, str]] = field(
         default_factory=lambda: collections.deque(maxlen=20_000)
     )
+    output_seq: int = 0
     buffer_chars: int = 0
     max_buffer_chars: int = 2_000_000
     subscribers: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
@@ -304,10 +305,13 @@ class ClaudeSession:
         if not chunk:
             return
         with self.lock:
-            self.ring_buffer.append(chunk)
+            self.output_seq += 1
+            seq = self.output_seq
+            self.ring_buffer.append((seq, chunk))
             self.buffer_chars += len(chunk)
             while self.buffer_chars > self.max_buffer_chars and len(self.ring_buffer) > 1:
-                self.buffer_chars -= len(self.ring_buffer.popleft())
+                _, dropped = self.ring_buffer.popleft()
+                self.buffer_chars -= len(dropped)
             self.last_output_ts = time.monotonic()
             clean_text: str | None = None
             if self._log_fh is not None:
@@ -323,7 +327,7 @@ class ClaudeSession:
                 self.status = (
                     "waiting" if any(h in clean for h in WAITING_HINTS) else "running"
                 )
-        self._broadcast({"type": "output", "data": chunk})
+        self._broadcast({"type": "output", "data": chunk, "seq": seq})
 
     def apply_hook_event(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Update deterministic session state from an official Claude Code hook payload."""
@@ -449,7 +453,26 @@ class ClaudeSession:
 
     def snapshot_buffer(self) -> str:
         with self.lock:
-            return "".join(self.ring_buffer)
+            return "".join(chunk for _, chunk in self.ring_buffer)
+
+    def snapshot_since(self, since_seq: int) -> tuple[str, int, bool]:
+        """Return `(data, latest_seq, truncated)` for chunks strictly newer than `since_seq`.
+
+        If `since_seq <= 0`, returns the full ring buffer with `truncated=False`.
+        If `since_seq` is older than the earliest retained chunk, returns the full
+        retained ring buffer with `truncated=True` so the client can reset and repaint.
+        """
+        with self.lock:
+            latest = self.output_seq
+            if since_seq <= 0:
+                return "".join(chunk for _, chunk in self.ring_buffer), latest, False
+            if since_seq >= latest or not self.ring_buffer:
+                return "", latest, False
+            earliest_seq = self.ring_buffer[0][0]
+            if since_seq < earliest_seq - 1:
+                return "".join(chunk for _, chunk in self.ring_buffer), latest, True
+            chunks = [chunk for seq, chunk in self.ring_buffer if seq > since_seq]
+            return "".join(chunks), latest, False
 
     def subscribe(
         self, loop: asyncio.AbstractEventLoop

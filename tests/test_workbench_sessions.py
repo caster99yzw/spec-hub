@@ -660,6 +660,72 @@ class TestWorkbenchSessions(unittest.TestCase):
         for sess_obj in app.state.sessions._sessions.values():
             assert not sess_obj.pty.isalive()
 
+    def test_ws_incremental_reconnect_and_health_platform_meta(self) -> None:
+        tmp_path = self.tmp_path
+        proj = tmp_path / "proj-ws"
+        proj.mkdir()
+
+        app = create_app(resolve_paths(tmp_path / "hub-data-ws"))
+
+        with TestClient(app) as client:
+            health = client.get("/api/health").json()
+            assert health["ok"] is True
+            assert health["platform"] == sys.platform
+            if sys.platform == "win32":
+                assert isinstance(health["windows_build"], int) and health["windows_build"] > 0
+
+            assert client.post("/api/projects", json={"name": "proj-ws", "root_path": str(proj)}).status_code == 200
+            assert client.post("/api/specs", json={"slug": "ws-spec", "project": "proj-ws", "title": "WS Reconnect"}).status_code == 200
+            sess = client.post("/api/specs/ws-spec/session", json={"command": _shell_cmd()}).json()
+            sid = sess["session_id"]
+
+            # First connection receives sequenced output and responds to ping/pong
+            last_seq = 0
+            with client.websocket_connect(f"/ws/terminal/{sid}") as ws1:
+                ws1.send_text(json.dumps({"type": "ping"}))
+                ws1.send_text(json.dumps({"type": "input", "data": "echo FIRST_CHUNK_MARKER\r\n"}))
+                buf1 = ""
+                saw_pong = False
+                deadline = time.time() + 5.0
+                while time.time() < deadline and ("FIRST_CHUNK_MARKER" not in buf1 or not saw_pong):
+                    msg = json.loads(ws1.receive_text())
+                    if msg.get("type") == "pong":
+                        saw_pong = True
+                    elif msg.get("type") == "output":
+                        buf1 += msg["data"]
+                        last_seq = max(last_seq, int(msg.get("seq") or 0))
+                assert saw_pong
+                assert "FIRST_CHUNK_MARKER" in buf1
+                assert last_seq > 0
+
+            # Emit new output while disconnected
+            app.state.sessions.write_input(sid, "echo SECOND_CHUNK_MARKER\r\n")
+            sess_obj = app.state.sessions.get_session(sid)
+            assert sess_obj is not None
+            deadline = time.time() + 5.0
+            while time.time() < deadline and "SECOND_CHUNK_MARKER" not in sess_obj.snapshot_buffer():
+                time.sleep(0.05)
+
+            # Reconnect with `since=last_seq`: receives ONLY incremental delta (no duplicate FIRST_CHUNK_MARKER)
+            with client.websocket_connect(f"/ws/terminal/{sid}?since={last_seq}") as ws2:
+                delta_msg = json.loads(ws2.receive_text())
+                assert delta_msg["type"] == "output"
+                assert delta_msg["reset"] is False
+                assert "SECOND_CHUNK_MARKER" in delta_msg["data"]
+                assert "FIRST_CHUNK_MARKER" not in delta_msg["data"]
+                assert int(delta_msg["seq"]) > last_seq
+
+            # When ring buffer evicted older chunks, snapshot_since reports truncated=True
+            sess_obj.max_buffer_chars = 64
+            sess_obj.append_output("A" * 50)
+            sess_obj.append_output("B" * 50)
+            data_trunc, latest_trunc, truncated = sess_obj.snapshot_since(1)
+            assert truncated is True
+            assert "B" * 50 in data_trunc
+            assert latest_trunc >= sess_obj.output_seq
+        for sess_obj in app.state.sessions._sessions.values():
+            assert not sess_obj.pty.isalive()
+
     def test_hook_bridge_forwards_hook_output_json_in_utf8(self) -> None:
         from spec_hub.workbench import hook_bridge
 

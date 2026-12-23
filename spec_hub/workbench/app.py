@@ -6,6 +6,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
+import sys
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -214,12 +215,20 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health():
+        win_build = None
+        if sys.platform == "win32":
+            try:
+                win_build = int(sys.getwindowsversion().build)
+            except Exception:
+                win_build = None
         return {
             "ok": True,
             "data_dir": str(cfg.data_dir),
             "version": __version__,
             "release_date": __release_date__,
             "version_display": __version_display__,
+            "platform": sys.platform,
+            "windows_build": win_build,
         }
 
     # ── Projects ──────────────────────────────────────────────────────────
@@ -874,7 +883,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         }
 
     @app.websocket("/ws/terminal/{session_id}")
-    async def ws_terminal(websocket: WebSocket, session_id: str):
+    async def ws_terminal(websocket: WebSocket, session_id: str, since: int = 0):
         session = sessions.get_session(session_id)
         if not session:
             await websocket.close(code=4404, reason="Session not found")
@@ -883,9 +892,20 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         await websocket.accept()
         queue = session.subscribe(asyncio.get_running_loop())
 
-        snapshot = session.snapshot_buffer()
+        snapshot, latest_seq, truncated = session.snapshot_since(max(0, int(since or 0)))
         if snapshot:
-            await websocket.send_text(json.dumps({"type": "output", "data": snapshot}))
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "output",
+                        "data": snapshot,
+                        "seq": latest_seq,
+                        "reset": truncated,
+                    }
+                )
+            )
+        if session.compute_live_status() == "exited":
+            await websocket.send_text(json.dumps({"type": "exit", "status": "exited"}))
 
         async def _sender() -> None:
             try:
@@ -896,6 +916,8 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                             json.dumps({"type": "exit", "status": "exited"})
                         )
                         break
+                    if event.get("type") == "output" and int(event.get("seq") or 0) <= latest_seq:
+                        continue
                     await websocket.send_text(json.dumps(event))
             except Exception:
                 pass

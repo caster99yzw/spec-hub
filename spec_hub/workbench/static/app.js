@@ -23,6 +23,8 @@ const state = {
   termResizeObserver: null,
   activeSessionId: null,
   activeTabBySpec: {},
+  hostPlatform: "",
+  windowsBuild: null,
   verifyModal: {
     repos: [],
     selectedProjects: new Set(),
@@ -1448,6 +1450,20 @@ function estimateTerminalDims() {
   return { cols, rows };
 }
 
+function resetHorizontalScroll(slot) {
+  const container = document.getElementById("xterm-container");
+  if (container && container.scrollLeft !== 0) container.scrollLeft = 0;
+  if (slot) {
+    if (slot.scrollLeft !== 0) slot.scrollLeft = 0;
+    const xtermEl = slot.querySelector(".xterm");
+    if (xtermEl && xtermEl.scrollLeft !== 0) xtermEl.scrollLeft = 0;
+    const screenEl = slot.querySelector(".xterm-screen");
+    if (screenEl && screenEl.scrollLeft !== 0) screenEl.scrollLeft = 0;
+    const vpEl = slot.querySelector(".xterm-viewport");
+    if (vpEl && vpEl.scrollLeft !== 0) vpEl.scrollLeft = 0;
+  }
+}
+
 function createTerminalEntry(sessionId) {
   ensureTerminalResizeObserver();
   const container = document.getElementById("xterm-container");
@@ -1456,7 +1472,7 @@ function createTerminalEntry(sessionId) {
   slot.dataset.sessionId = sessionId;
   container.appendChild(slot);
 
-  const term = new window.Terminal({
+  const termOptions = {
     cursorBlink: true,
     cursorStyle: "bar",
     scrollback: 10000,
@@ -1491,10 +1507,32 @@ function createTerminalEntry(sessionId) {
       brightCyan: "#61d6d6",
       brightWhite: "#f2f2f2",
     },
-  });
+  };
+  if (state.hostPlatform === "win32" || navigator.platform.toLowerCase().includes("win")) {
+    termOptions.windowsPty = {
+      backend: "conpty",
+      buildNumber: state.windowsBuild || 22621,
+    };
+  }
+  const term = new window.Terminal(termOptions);
   const fitAddon = new window.FitAddon.FitAddon();
   term.loadAddon(fitAddon);
   term.open(slot);
+
+  // Prevent browser/WebView2 IME auto-scroll from shifting xterm horizontally off the left edge
+  slot.addEventListener(
+    "scroll",
+    () => resetHorizontalScroll(slot),
+    true
+  );
+  if (term.textarea) {
+    term.textarea.addEventListener("input", () => resetHorizontalScroll(slot));
+    term.textarea.addEventListener("compositionupdate", () => resetHorizontalScroll(slot));
+    term.textarea.addEventListener("compositionend", () => {
+      resetHorizontalScroll(slot);
+      requestAnimationFrame(() => resetHorizontalScroll(slot));
+    });
+  }
 
   const entry = {
     sessionId,
@@ -1504,13 +1542,100 @@ function createTerminalEntry(sessionId) {
     ws: null,
     lastSentCols: 0,
     lastSentRows: 0,
+    lastSeq: 0,
+    pendingInput: [],
+    reconnectAttempts: 0,
+    reconnectTimer: null,
+    heartbeatTimer: null,
+    awaitingPong: false,
+    disposed: false,
     exited: false,
   };
 
-  term.onData((data) => {
-    if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
-      entry.ws.send(JSON.stringify({ type: "input", data }));
+  function clearTimers() {
+    if (entry.reconnectTimer) {
+      clearTimeout(entry.reconnectTimer);
+      entry.reconnectTimer = null;
     }
+    if (entry.heartbeatTimer) {
+      clearInterval(entry.heartbeatTimer);
+      entry.heartbeatTimer = null;
+    }
+    entry.awaitingPong = false;
+  }
+
+  function flushPendingInput() {
+    if (!entry.ws || entry.ws.readyState !== WebSocket.OPEN) return;
+    while (entry.pendingInput.length > 0) {
+      const chunk = entry.pendingInput.shift();
+      try {
+        entry.ws.send(JSON.stringify({ type: "input", data: chunk }));
+      } catch {
+        entry.pendingInput.unshift(chunk);
+        break;
+      }
+    }
+  }
+
+  function scheduleReconnect(immediate = false) {
+    if (entry.disposed || entry.exited) return;
+    if (entry.reconnectTimer) {
+      if (!immediate) return;
+      clearTimeout(entry.reconnectTimer);
+      entry.reconnectTimer = null;
+    }
+    const delay = immediate
+      ? 0
+      : Math.min(8000, 400 * Math.pow(1.6, Math.min(entry.reconnectAttempts, 6)));
+    entry.reconnectAttempts += 1;
+    entry.reconnectTimer = setTimeout(() => {
+      entry.reconnectTimer = null;
+      connectWs();
+    }, delay);
+  }
+
+  function ensureConnected() {
+    if (entry.disposed || entry.exited) return;
+    const rs = entry.ws ? entry.ws.readyState : WebSocket.CLOSED;
+    if (rs === WebSocket.OPEN) {
+      // Probe liveness immediately after wake/focus so half-open sockets recover fast
+      if (!entry.awaitingPong) {
+        try {
+          entry.awaitingPong = true;
+          entry.ws.send(JSON.stringify({ type: "ping" }));
+        } catch {
+          try {
+            entry.ws.close();
+          } catch {}
+          scheduleReconnect(true);
+        }
+      }
+      return;
+    }
+    if (rs === WebSocket.CONNECTING) return;
+    scheduleReconnect(true);
+  }
+
+  entry.ensureConnected = ensureConnected;
+  entry.clearTimers = clearTimers;
+
+  term.onData((data) => {
+    resetHorizontalScroll(slot);
+    if (entry.disposed || entry.exited) return;
+    if (entry.ws && entry.ws.readyState === WebSocket.OPEN) {
+      try {
+        entry.ws.send(JSON.stringify({ type: "input", data }));
+        return;
+      } catch {
+        // Fall through to queue + reconnect
+      }
+    }
+    // Queue keystrokes briefly while WebSocket auto-reconnects instead of silently dropping them
+    entry.pendingInput.push(data);
+    if (entry.pendingInput.length > 256) {
+      entry.pendingInput.splice(0, entry.pendingInput.length - 256);
+    }
+    scheduleReconnect(true);
   });
 
   function copyTextToClipboard(text) {
@@ -1571,96 +1696,169 @@ function createTerminalEntry(sessionId) {
     }
   });
 
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws/terminal/${sessionId}`);
-  entry.ws = ws;
-
-  ws.onopen = () => {
-    if (state.activeSessionId === sessionId) {
-      fitTerminal();
-      term.focus();
+  function connectWs() {
+    if (entry.disposed || entry.exited) return;
+    if (entry.ws && (entry.ws.readyState === WebSocket.OPEN || entry.ws.readyState === WebSocket.CONNECTING)) {
+      return;
     }
-  };
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const sinceParam = entry.lastSeq > 0 ? `?since=${entry.lastSeq}` : "";
+    const ws = new WebSocket(`${proto}//${location.host}/ws/terminal/${sessionId}${sinceParam}`);
+    entry.ws = ws;
 
-  ws.onmessage = (evt) => {
-    try {
-      const msg = JSON.parse(evt.data);
-      if (msg.type === "output" && msg.data) {
-        term.write(msg.data);
-      } else if (msg.type === "status") {
-        // Real-time deterministic status push from Claude Code hooks (works for main & side tabs)
-        if (state.selectedSpec) {
-          let matchedSelected = false;
-          for (const s of getSpecSessions(state.selectedSpec)) {
-            if (s.session_id === sessionId) {
-              s.status = msg.status;
-              s.active_tool = msg.active_tool || null;
-              if (msg.claude_session_id) {
-                s.claude_session_id = msg.claude_session_id;
-                if (!isSideTabSession(s)) {
-                  state.selectedSpec.claude_session_id = msg.claude_session_id;
+    ws.onopen = () => {
+      if (entry.ws !== ws) return;
+      entry.reconnectAttempts = 0;
+      entry.awaitingPong = false;
+      // Force resize sync on reconnect so PTY dimensions always match xterm
+      entry.lastSentCols = 0;
+      entry.lastSentRows = 0;
+      if (state.activeSessionId === sessionId) {
+        fitTerminal();
+        term.focus();
+      }
+      flushPendingInput();
+      if (entry.heartbeatTimer) clearInterval(entry.heartbeatTimer);
+      entry.heartbeatTimer = setInterval(() => {
+        if (entry.disposed || entry.exited || entry.ws !== ws) return;
+        if (ws.readyState !== WebSocket.OPEN) return;
+        if (entry.awaitingPong) {
+          // Missed prior pong: force close so onclose triggers clean reconnect
+          try {
+            ws.close();
+          } catch {}
+          return;
+        }
+        try {
+          entry.awaitingPong = true;
+          ws.send(JSON.stringify({ type: "ping" }));
+        } catch {
+          try {
+            ws.close();
+          } catch {}
+        }
+      }, 25000);
+    };
+
+    ws.onmessage = (evt) => {
+      if (entry.ws !== ws) return;
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.type === "pong") {
+          entry.awaitingPong = false;
+          return;
+        }
+        if (msg.type === "output" && msg.data) {
+          if (msg.reset) {
+            term.reset();
+          }
+          if (typeof msg.seq === "number" && msg.seq > entry.lastSeq) {
+            entry.lastSeq = msg.seq;
+          }
+          term.write(msg.data);
+          resetHorizontalScroll(slot);
+        } else if (msg.type === "status") {
+          // Real-time deterministic status push from Claude Code hooks (works for main & side tabs)
+          if (state.selectedSpec) {
+            let matchedSelected = false;
+            for (const s of getSpecSessions(state.selectedSpec)) {
+              if (s.session_id === sessionId) {
+                s.status = msg.status;
+                s.active_tool = msg.active_tool || null;
+                if (msg.claude_session_id) {
+                  s.claude_session_id = msg.claude_session_id;
+                  if (!isSideTabSession(s)) {
+                    state.selectedSpec.claude_session_id = msg.claude_session_id;
+                  }
                 }
+                matchedSelected = true;
+              }
+            }
+            if (state.selectedSpec.session && state.selectedSpec.session.session_id === sessionId) {
+              state.selectedSpec.session.status = msg.status;
+              state.selectedSpec.session.active_tool = msg.active_tool || null;
+              if (msg.claude_session_id) {
+                state.selectedSpec.session.claude_session_id = msg.claude_session_id;
+                state.selectedSpec.claude_session_id = msg.claude_session_id;
               }
               matchedSelected = true;
             }
-          }
-          if (state.selectedSpec.session && state.selectedSpec.session.session_id === sessionId) {
-            state.selectedSpec.session.status = msg.status;
-            state.selectedSpec.session.active_tool = msg.active_tool || null;
-            if (msg.claude_session_id) {
-              state.selectedSpec.session.claude_session_id = msg.claude_session_id;
-              state.selectedSpec.claude_session_id = msg.claude_session_id;
+            if (matchedSelected) {
+              renderTerminalTabs();
             }
-            matchedSelected = true;
           }
-          if (matchedSelected) {
-            renderTerminalTabs();
-          }
-        }
-        // Sync sidebar aggregated status dot immediately without waiting for 5s poll
-        let sidebarUpdated = false;
-        for (const spItem of state.specs) {
-          for (const s of getSpecSessions(spItem)) {
-            if (s.session_id === sessionId) {
-              s.status = msg.status;
-              s.active_tool = msg.active_tool || null;
+          // Sync sidebar aggregated status dot immediately without waiting for 5s poll
+          let sidebarUpdated = false;
+          for (const spItem of state.specs) {
+            for (const s of getSpecSessions(spItem)) {
+              if (s.session_id === sessionId) {
+                s.status = msg.status;
+                s.active_tool = msg.active_tool || null;
+                sidebarUpdated = true;
+              }
+            }
+            if (spItem.session && spItem.session.session_id === sessionId) {
+              spItem.session.status = msg.status;
               sidebarUpdated = true;
             }
           }
-          if (spItem.session && spItem.session.session_id === sessionId) {
-            spItem.session.status = msg.status;
-            sidebarUpdated = true;
+          if (sidebarUpdated) {
+            renderSpecGroups();
           }
-        }
-        if (sidebarUpdated) {
-          renderSpecGroups();
-        }
-        // When Claude returns to idle after a turn, refresh doc/phases immediately
-        if (msg.status === "idle") {
-          scheduleIdleSync();
-        }
-      } else if (msg.type === "exit") {
-        entry.exited = true;
-        term.write("\r\n\x1b[90m[会话已退出]\x1b[0m\r\n");
-        if (state.selectedSpec) {
-          for (const s of getSpecSessions(state.selectedSpec)) {
-            if (s.session_id === sessionId) {
-              s.status = "exited";
-              s.active_tool = null;
+          // When Claude returns to idle after a turn, refresh doc/phases immediately
+          if (msg.status === "idle") {
+            scheduleIdleSync();
+          }
+        } else if (msg.type === "exit") {
+          entry.exited = true;
+          clearTimers();
+          term.write("\r\n\x1b[90m[会话已退出]\x1b[0m\r\n");
+          if (state.selectedSpec) {
+            for (const s of getSpecSessions(state.selectedSpec)) {
+              if (s.session_id === sessionId) {
+                s.status = "exited";
+                s.active_tool = null;
+              }
             }
+            if (state.selectedSpec.session && state.selectedSpec.session.session_id === sessionId) {
+              state.selectedSpec.session.status = "exited";
+            }
+            renderTerminalTabs();
           }
-          if (state.selectedSpec.session && state.selectedSpec.session.session_id === sessionId) {
-            state.selectedSpec.session.status = "exited";
-          }
-          renderTerminalTabs();
+          syncAllData();
         }
-        syncAllData();
+      } catch {
+        term.write(evt.data);
       }
-    } catch {
-      term.write(evt.data);
-    }
-  };
+    };
 
+    ws.onerror = () => {
+      if (entry.ws !== ws) return;
+      try {
+        ws.close();
+      } catch {}
+    };
+
+    ws.onclose = (evt) => {
+      if (entry.ws !== ws) return;
+      if (entry.heartbeatTimer) {
+        clearInterval(entry.heartbeatTimer);
+        entry.heartbeatTimer = null;
+      }
+      entry.awaitingPong = false;
+      if (entry.disposed || entry.exited) return;
+      // 4404 means the backend session no longer exists (e.g. server restarted or session killed)
+      if (evt && evt.code === 4404) {
+        entry.exited = true;
+        term.write("\r\n\x1b[90m[会话已结束或已失效]\x1b[0m\r\n");
+        syncAllData();
+        return;
+      }
+      scheduleReconnect(false);
+    };
+  }
+
+  connectWs();
   state.termPool[sessionId] = entry;
   return entry;
 }
@@ -1681,6 +1879,7 @@ function fitTerminal() {
   if (!container || container.clientWidth <= 0 || container.clientHeight <= 0) return;
   try {
     entry.fitAddon.fit();
+    resetHorizontalScroll(entry.slot);
     const cols = entry.term.cols;
     const rows = entry.term.rows;
     entry.term.refresh(0, Math.max(0, rows - 1));
@@ -1699,6 +1898,8 @@ function fitTerminal() {
 function disposeTerminal(sessionId) {
   const entry = state.termPool[sessionId];
   if (!entry) return;
+  entry.disposed = true;
+  if (entry.clearTimers) entry.clearTimers();
   try {
     if (entry.ws) entry.ws.close();
   } catch {}
@@ -1723,9 +1924,10 @@ function detachTerminal() {
 
 function attachTerminal(sessionId) {
   let entry = state.termPool[sessionId];
-  if (!entry || (!entry.exited && entry.ws && entry.ws.readyState === WebSocket.CLOSED)) {
-    if (entry) disposeTerminal(sessionId);
+  if (!entry) {
     entry = createTerminalEntry(sessionId);
+  } else if (!entry.exited && entry.ensureConnected) {
+    entry.ensureConnected();
   }
 
   for (const [sid, item] of Object.entries(state.termPool)) {
@@ -1740,6 +1942,14 @@ function attachTerminal(sessionId) {
       entry.term.focus();
     } catch {}
   });
+}
+
+function reconnectActiveTerminals() {
+  for (const entry of Object.values(state.termPool)) {
+    if (!entry.disposed && !entry.exited && entry.ensureConnected) {
+      entry.ensureConnected();
+    }
+  }
 }
 
 function formatSessionHint(session, specStatus) {
@@ -2589,6 +2799,10 @@ function wireEvents() {
 async function loadAppMeta() {
   try {
     const health = await api("/api/health");
+    if (health) {
+      if (health.platform) state.hostPlatform = health.platform;
+      if (typeof health.windows_build === "number") state.windowsBuild = health.windows_build;
+    }
     const versionDisplay = health && health.version_display;
     if (!versionDisplay) return;
     const versionEl = document.getElementById("app-version");
@@ -2604,7 +2818,19 @@ async function loadAppMeta() {
 
 async function boot() {
   wireEvents();
-  loadAppMeta();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      reconnectActiveTerminals();
+      scheduleFitTerminal();
+    }
+  });
+  window.addEventListener("focus", () => {
+    reconnectActiveTerminals();
+  });
+  window.addEventListener("online", () => {
+    reconnectActiveTerminals();
+  });
+  await loadAppMeta();
   await loadProjects();
   await loadSpecs();
   setInterval(async () => {
