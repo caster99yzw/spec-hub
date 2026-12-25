@@ -1,0 +1,197 @@
+"""Real-process E2E tests for Coding workflow automation against live `spechub ui`.
+
+Verifies the full Coding domain (`P1..Pn`) automation contract:
+1. Dispatching P1 starts `P1/exec`; Stop transitions `P1/review(1/3)`.
+2. L2 safety gate blocks forbidden `[NEXT_CMD]` (e.g. `git commit` / editing preferences) -> `escalated`.
+3. Human `UserPromptSubmit` re-arms `P1/exec`, and clean `[TASK:passed]` automatically advances `P1 -> P2/exec`.
+4. Final phase `P2` passing with no remaining phases settles cleanly at `P2/passed`.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import httpx
+
+
+def _write_transcript(path: Path, records: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return path
+
+
+def _wait_workflow(
+    client: httpx.Client,
+    slug: str,
+    *,
+    expected_wf: str,
+    expected_task: str,
+    expected_round: int | None = None,
+    timeout: float = 5.0,
+) -> dict:
+    deadline = time.time() + timeout
+    last: dict = {}
+    while time.time() < deadline:
+        last = client.get(f"/api/specs/{slug}/workflow").json()
+        if (
+            last.get("wf") == expected_wf
+            and last.get("task") == expected_task
+            and (expected_round is None or last.get("review_round") == expected_round)
+        ):
+            return last
+        time.sleep(0.05)
+    raise AssertionError(
+        f"Workflow for {slug} did not reach wf={expected_wf!r} task={expected_task!r} round={expected_round!r}: {last}"
+    )
+
+
+def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbench) -> None:
+    tp_dir = live_workbench.output_dir / "e2e-transcripts"
+    tp = tp_dir / "coding-e2e.jsonl"
+
+    with httpx.Client(base_url=live_workbench.base_url, timeout=15.0) as client:
+        slug = "e2e-wf-coding"
+        content = (
+            "# Coding Workflow E2E\n\n"
+            "> 状态：已定稿（saved） · 创建于 2026-12-25\n"
+            "> 项目：alpha-app\n\n"
+            "## 阶段计划\n\n"
+            "### P1：核心实现\n"
+            "- [ ] 完成模块 A\n\n"
+            "### P2：集成验收\n"
+            "- [ ] 补齐测试\n"
+        )
+        created = client.post(
+            "/api/specs",
+            json={
+                "slug": slug,
+                "project": "alpha-app",
+                "title": "Coding Workflow E2E",
+                "no_hooks": True,
+            },
+        )
+        assert created.status_code == 200
+        Path(created.json()["file_path"]).write_text(content, encoding="utf-8")
+        # Trigger mtime sync so phases (P1, P2) are indexed
+        assert client.get(f"/api/specs/{slug}/phases").status_code == 200
+
+        # 1. Dispatch P1 -> P1/exec
+        disp = client.post(f"/api/specs/{slug}/dispatch-phase", json={"phase": "P1"}).json()
+        sid = disp["session"]["session_id"]
+        assert disp["workflow"]["wf"] == "P1"
+        assert disp["workflow"]["task"] == "exec"
+
+        # 2. P1 finishes exec -> enters P1/review(1/3)
+        _write_transcript(
+            tp,
+            [
+                {"type": "user", "uuid": "cu-1", "message": {"role": "user", "content": "实现 P1"}},
+                {
+                    "type": "assistant",
+                    "uuid": "ca-1",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "name": "Edit", "input": {"file_path": "a.py"}},
+                            {"type": "text", "text": "P1 已实现并通过单测。"},
+                        ],
+                    },
+                },
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-coding-e2e", "transcript_path": str(tp)},
+        )
+        _wait_workflow(client, slug, expected_wf="P1", expected_task="review", expected_round=1)
+
+        # 3. Review emits forbidden L2 [NEXT_CMD] (`git commit`) -> blocked into P1/escalated
+        _write_transcript(
+            tp,
+            [
+                {"type": "user", "uuid": "cu-2", "message": {"role": "user", "content": "Review 1/3"}},
+                {
+                    "type": "assistant",
+                    "uuid": "ca-2",
+                    "message": {
+                        "role": "assistant",
+                        "content": "准备提交。\n[TASK:review]\n[NEXT_CMD] git commit -m auto",
+                    },
+                },
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-coding-e2e", "transcript_path": str(tp)},
+        )
+        wf_blk = _wait_workflow(client, slug, expected_wf="P1", expected_task="escalated")
+        assert "L2 门禁拦截" in wf_blk["gate_reason"]
+
+        # 4. Human intervenes via UserPromptSubmit -> re-arms P1/exec
+        time.sleep(0.35)
+        for _ in range(2):
+            client.post(
+                f"/api/sessions/{sid}/hook",
+                json={"hook_event_name": "UserPromptSubmit", "session_id": "csid-coding-e2e"},
+            )
+            if client.get(f"/api/specs/{slug}/workflow").json()["task"] == "exec":
+                break
+        _wait_workflow(client, slug, expected_wf="P1", expected_task="exec", expected_round=0)
+
+        # 5. Re-run P1 exec -> review 1/3 -> zero-edit [TASK:passed] -> auto-advances to P2/exec!
+        _write_transcript(
+            tp,
+            [
+                {"type": "user", "uuid": "cu-3", "message": {"role": "user", "content": "继续复验，不要提交"}},
+                {"type": "assistant", "uuid": "ca-3", "message": {"role": "assistant", "content": "已按要求只复验。"}},
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-coding-e2e", "transcript_path": str(tp)},
+        )
+        _wait_workflow(client, slug, expected_wf="P1", expected_task="review", expected_round=1)
+
+        _write_transcript(
+            tp,
+            [
+                {"type": "user", "uuid": "cu-4", "message": {"role": "user", "content": "Review 1/3"}},
+                {"type": "assistant", "uuid": "ca-4", "message": {"role": "assistant", "content": "P1 零缺陷。\n[TASK:passed]"}},
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-coding-e2e", "transcript_path": str(tp)},
+        )
+        _wait_workflow(client, slug, expected_wf="P2", expected_task="exec", expected_round=0)
+
+        # 6. P2 exec -> review 1/3 -> [TASK:passed] -> settles at P2/passed (no P3)
+        _write_transcript(
+            tp,
+            [
+                {"type": "user", "uuid": "cu-5", "message": {"role": "user", "content": "实现 P2"}},
+                {"type": "assistant", "uuid": "ca-5", "message": {"role": "assistant", "content": "P2 已完成。"}},
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-coding-e2e", "transcript_path": str(tp)},
+        )
+        _wait_workflow(client, slug, expected_wf="P2", expected_task="review", expected_round=1)
+
+        _write_transcript(
+            tp,
+            [
+                {"type": "user", "uuid": "cu-6", "message": {"role": "user", "content": "Review 1/3"}},
+                {"type": "assistant", "uuid": "ca-6", "message": {"role": "assistant", "content": "P2 全绿。\n[TASK:passed]"}},
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-coding-e2e", "transcript_path": str(tp)},
+        )
+        _wait_workflow(client, slug, expected_wf="P2", expected_task="passed")

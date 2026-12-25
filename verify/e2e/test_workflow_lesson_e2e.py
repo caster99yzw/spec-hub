@@ -1,0 +1,181 @@
+"""Real-process E2E tests for Lesson distillation & 2-round Review automation against live `spechub ui`.
+
+Verifies the full Lesson domain (`L1`) automation contract:
+1. Two-round Lesson Review budget (`max_rounds = 2`):
+   - Distill finishes -> enters `L1/review(1/2)`.
+   - Round 1 L1 polish (`mutated=True`) + `[TASK:review]` -> advances to `L1/review(2/2)` (never stalls at max_rounds=1!).
+   - Round 2 zero-edit `[TASK:passed]` -> automatically promotes `draft` ('提炼中') -> `saved` ('教训') and locks out new sessions.
+2. Empty/smooth session path:
+   - `[TASK:escalated]` stops cleanly in `draft` ('提炼中') without entering Review.
+   - Discarding via `DELETE /api/specs/{slug}` physically removes the lesson file & DB row.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import httpx
+
+from spec_hub.specs import SpecService
+from spec_hub.storage import resolve_paths
+
+
+def _write_transcript(path: Path, records: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return path
+
+
+def _wait_workflow(
+    client: httpx.Client,
+    slug: str,
+    *,
+    expected_task: str,
+    expected_round: int | None = None,
+    timeout: float = 5.0,
+) -> dict:
+    deadline = time.time() + timeout
+    last: dict = {}
+    while time.time() < deadline:
+        last = client.get(f"/api/specs/{slug}/workflow").json()
+        if last.get("task") == expected_task and (
+            expected_round is None or last.get("review_round") == expected_round
+        ):
+            return last
+        time.sleep(0.05)
+    raise AssertionError(
+        f"Workflow for {slug} did not reach task={expected_task!r} round={expected_round!r}: {last}"
+    )
+
+
+def test_lesson_workflow_e2e_two_round_polish_promote_and_discard_empty(live_workbench) -> None:
+    tp_dir = live_workbench.output_dir / "e2e-transcripts"
+    svc = SpecService(resolve_paths(live_workbench.data_dir))
+
+    with httpx.Client(base_url=live_workbench.base_url, timeout=15.0) as client:
+        # Path A: Distill -> Round 1 L1 edit -> Round 2 zero-edit [TASK:passed] -> auto-promote to saved
+        les_ok = svc.create_lesson(
+            project_name="alpha-app",
+            title="E2E 两轮 Review 自动升格教训",
+            status="draft",
+            trigger_scene="处理自动化 Review 轮次预算时",
+            redlines="- 改过文档必须进入下一轮零改动复核。",
+            pitfalls="- 轮次设为 1 导致 L1 修订后直接卡 max_rounds。",
+        )
+        slug_ok = les_ok["slug"]
+        sess_ok = client.post(f"/api/specs/{slug_ok}/session", json={}).json()
+        sid_ok = sess_ok["session_id"]
+
+        tp_ok = tp_dir / "lesson-ok.jsonl"
+        _write_transcript(
+            tp_ok,
+            [
+                {"type": "user", "uuid": "lu-1", "message": {"role": "user", "content": "提炼教训"}},
+                {
+                    "type": "assistant",
+                    "uuid": "la-1",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "name": "Write", "input": {"file_path": f"{slug_ok}.md"}},
+                            {"type": "text", "text": "已完成初版教训提炼。"},
+                        ],
+                    },
+                },
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sid_ok}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-les-ok", "transcript_path": str(tp_ok)},
+        )
+        wf_r1 = _wait_workflow(client, slug_ok, expected_task="review", expected_round=1)
+        assert wf_r1["wf"] == "L1"
+        assert wf_r1["max_rounds"] == 2
+
+        # Round 1: L1 polish (mutated=True) -> [TASK:review] advances cleanly to round 2/2
+        _write_transcript(
+            tp_ok,
+            [
+                {"type": "user", "uuid": "lu-2", "message": {"role": "user", "content": "Lesson Review 1/2"}},
+                {
+                    "type": "assistant",
+                    "uuid": "la-2",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "name": "Edit", "input": {"file_path": f"{slug_ok}.md"}},
+                            {"type": "text", "text": "已完成 L1 精简。\n[TASK:review]\n[NEXT_CMD] 核对终稿零缺陷后通过"},
+                        ],
+                    },
+                },
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sid_ok}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-les-ok", "transcript_path": str(tp_ok)},
+        )
+        _wait_workflow(client, slug_ok, expected_task="review", expected_round=2)
+
+        # Round 2: zero-edit [TASK:passed] -> auto-promoted to saved & sessions locked out
+        _write_transcript(
+            tp_ok,
+            [
+                {"type": "user", "uuid": "lu-3", "message": {"role": "user", "content": "Lesson Review 2/2"}},
+                {
+                    "type": "assistant",
+                    "uuid": "la-3",
+                    "message": {"role": "assistant", "content": "终稿核验零缺陷。\n[TASK:passed]"},
+                },
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sid_ok}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-les-ok", "transcript_path": str(tp_ok)},
+        )
+        _wait_workflow(client, slug_ok, expected_task="passed")
+        doc_after = client.get(f"/api/specs/{slug_ok}").json()
+        assert doc_after["status"] == "saved"
+        assert client.post(f"/api/specs/{slug_ok}/session", json={}).status_code == 400
+
+        # Path B: Smooth/empty session -> [TASK:escalated] stops cleanly -> physical DELETE discard
+        les_empty = svc.create_lesson(
+            project_name="alpha-app",
+            title="E2E 顺风局空教训",
+            status="draft",
+            trigger_scene="提炼中",
+            redlines="- （提炼中…）",
+            pitfalls="- （提炼中…）",
+        )
+        slug_empty = les_empty["slug"]
+        empty_file = Path(les_empty["file_path"])
+        assert empty_file.is_file()
+
+        sess_empty = client.post(f"/api/specs/{slug_empty}/session", json={}).json()
+        tp_empty = tp_dir / "lesson-empty.jsonl"
+        _write_transcript(
+            tp_empty,
+            [
+                {"type": "user", "uuid": "eu-1", "message": {"role": "user", "content": "提炼教训"}},
+                {
+                    "type": "assistant",
+                    "uuid": "ea-1",
+                    "message": {"role": "assistant", "content": "源会话为顺风局，建议丢弃。\n[TASK:escalated]"},
+                },
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sess_empty['session_id']}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-les-empty", "transcript_path": str(tp_empty)},
+        )
+        wf_empty = _wait_workflow(client, slug_empty, expected_task="escalated")
+        assert wf_empty["status"] == "draft"
+        assert wf_empty["review_round"] == 0
+
+        del_res = client.delete(f"/api/specs/{slug_empty}")
+        assert del_res.status_code == 200
+        assert not empty_file.exists()
+        assert client.get(f"/api/specs/{slug_empty}").status_code == 404

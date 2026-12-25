@@ -24,6 +24,6 @@
 - **禁止（L2）**：未经用户明确确认，严禁修改 `spec_hub/reviews/preferences/`、严禁修改任何外部 Skill / Prompt、严禁删除或改写其他既有 `LESSON`、严禁执行 `git commit` / `git push`。
 
 ## 任务状态与下一步指令输出协议（必须在回复末尾单独行输出）
-- `[TASK:passed]`：当前 Lesson 已修订达标且无需跨边界修改外部文件（系统将自动归入「教训」）。
-- `[TASK:review]`：当前 Lesson 仍需进一步精简或复查（可紧跟一行 `[NEXT_CMD] <具体精简/核对指令>`，严禁包含修改 preferences/其他 Lesson 等 L2 越权动作）。
+- `[TASK:passed]`：本轮审查零明确缺陷、**本轮一行未改**且无需跨边界修改外部文件（系统将自动归入「教训」）。
+- `[TASK:review]`：本轮对 Lesson 做了 L1 精简/修订，或仍需进一步复查（只要本轮改过文档，**必须**输出此状态推进下一轮零改动核验，严禁同轮自判通过；可紧跟一行 `[NEXT_CMD] <具体精简/核对指令>`，严禁包含修改 preferences/其他 Lesson 等 L2 越权动作）。
 - `[TASK:escalated]`：需要合并/删除其他 Lesson，或建议上提修改 `spec_hub/reviews/preferences/` / 外部 Skill（列出精炼提案后输出）。

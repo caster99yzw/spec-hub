@@ -1,4 +1,4 @@
-"""L3 integration tests: WorkflowAdapter, Hook translation, Subagent guard, Lesson & Reviewer workspace."""
+"""L3 integration tests: WorkflowEngine, Hook translation, Subagent guard, Lesson & Reviewer workspace."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from spec_hub.storage import resolve_paths
 from spec_hub.workbench import create_app
-from spec_hub.workbench.reviewer import inspect_transcript_tail
+from spec_hub.workflow import inspect_transcript_tail
 from tests.fakes import FakePtyProcess
 
 
@@ -186,7 +186,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
         proj_dir.mkdir()
         paths = resolve_paths(self.tmp_path / "hub-data")
         app = create_app(paths)
-        app.state.workflow_adapter.inject_delay = 0.0
+        app.state.workflow_engine.inject_delay = 0.0
 
         injected: list[tuple[str, str]] = []
         orig_submit = app.state.sessions.submit_line
@@ -211,11 +211,35 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 ).json()
                 sid = sess["session_id"]
 
-                # Spec draft: 1st Stop -> reviewing(1/2), 2nd Stop with PASS -> passed
+                # Spec draft: pure clarifying turn (no file mutation) MUST stay in exec without premature review
                 tp = self.tmp_path / "wf.jsonl"
                 _write_jsonl(
                     tp,
-                    [{"type": "assistant", "uuid": "s-1", "message": {"role": "assistant", "content": "草稿写完"}}],
+                    [{"type": "assistant", "uuid": "s-0", "message": {"role": "assistant", "content": "请先确认 3 个边界问题"}}],
+                )
+                client.post(
+                    f"/api/sessions/{sid}/hook",
+                    json={"hook_event_name": "Stop", "session_id": "csid-1", "transcript_path": str(tp)},
+                )
+                self.assertEqual(len(injected), 0)
+
+                # Once draft is actually written (Edit/Write tool_use), Stop triggers review(1/2)
+                _write_jsonl(
+                    tp,
+                    [
+                        {"type": "user", "uuid": "u-1", "message": {"role": "user", "content": "按方案 A 写"}},
+                        {
+                            "type": "assistant",
+                            "uuid": "s-1",
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "tool_use", "name": "Write", "input": {"file_path": "wf-spec.md"}},
+                                    {"type": "text", "text": "草稿写完"},
+                                ],
+                            },
+                        },
+                    ],
                 )
                 client.post(
                     f"/api/sessions/{sid}/hook",
@@ -227,7 +251,10 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
 
                 _write_jsonl(
                     tp,
-                    [{"type": "assistant", "uuid": "s-2", "message": {"role": "assistant", "content": "OK\n[TASK:passed]"}}],
+                    [
+                        {"type": "user", "uuid": "u-rev", "message": {"role": "user", "content": "Review"}},
+                        {"type": "assistant", "uuid": "s-2", "message": {"role": "assistant", "content": "OK\n[TASK:passed]"}},
+                    ],
                 )
                 client.post(
                     f"/api/sessions/{sid}/hook",
@@ -292,7 +319,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
         proj_dir.mkdir()
         paths = resolve_paths(self.tmp_path / "hub-data-sub")
         app = create_app(paths)
-        app.state.workflow_adapter.inject_delay = 0.0
+        app.state.workflow_engine.inject_delay = 0.0
 
         injected: list[str] = []
         with patch.object(
@@ -339,14 +366,31 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                     f"/api/sessions/{sid}/hook",
                     json={"hook_event_name": "SubagentStop", "agent_id": "agent-1"},
                 )
+                tp_sub = self.tmp_path / "sub.jsonl"
+                _write_jsonl(
+                    tp_sub,
+                    [
+                        {
+                            "type": "assistant",
+                            "uuid": "sub-done",
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "tool_use", "name": "Write", "input": {"file_path": "sub.md"}},
+                                    {"type": "text", "text": "完成初稿。"},
+                                ],
+                            },
+                        }
+                    ],
+                )
                 r_done = client.post(
                     f"/api/sessions/{sid}/hook",
-                    json={"hook_event_name": "Stop", "last_assistant_message": "完成初稿。"},
+                    json={"hook_event_name": "Stop", "transcript_path": str(tp_sub)},
                 )
                 self.assertEqual(r_done.json()["status"], "idle")
                 self.assertEqual(len(injected), 1)
 
-    def test_lesson_single_round_review_and_reviewer_profile_isolation(self) -> None:
+    def test_lesson_two_round_review_and_reviewer_profile_isolation(self) -> None:
         from spec_hub.storage.paths import get_repo_root
 
         proj_dir = self.tmp_path / "proj-les"
@@ -360,7 +404,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
             scope="spec, coding, lesson",
         )
         app = create_app(paths)
-        app.state.workflow_adapter.inject_delay = 0.0
+        app.state.workflow_engine.inject_delay = 0.0
 
         injected: list[str] = []
         with patch.object(
@@ -387,7 +431,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 ).json()
                 sid = sess["session_id"]
 
-                # Lesson gets 1 review round, then stops
+                # Lesson gets 2 review rounds (round 1 allows L1 polish, round 2 zero-edit verification)
                 tp = self.tmp_path / "les.jsonl"
                 _write_jsonl(
                     tp,
@@ -398,7 +442,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                     json={"hook_event_name": "Stop", "session_id": "csid-les", "transcript_path": str(tp)},
                 )
                 self.assertEqual(len(injected), 1)
-                self.assertIn("1/1", injected[0])
+                self.assertIn("1/2", injected[0])
 
                 _write_jsonl(
                     tp,
@@ -439,7 +483,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
         paths = resolve_paths(self.tmp_path / "hub-data-vdis")
         app = create_app(paths)
         app.state.sessions.server_base_url = "http://127.0.0.1:8770"
-        app.state.workflow_adapter.inject_delay = 0.0
+        app.state.workflow_engine.inject_delay = 0.0
 
         injected: list[str] = []
         with patch.object(
@@ -458,7 +502,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 self.assertFalse(aw0["has_active"])
 
                 # Launch visible lesson distill -> creates draft LESSON card ('提炼中') + visible session
-                launched = app.state.workflow_adapter.start_visible_lesson_distill(
+                launched = app.state.workflow_engine.start_visible_lesson_distill(
                     spec=spec,
                     claude_session_id="src-csid-1",
                     transcript_path=str(self.tmp_path / "src.jsonl"),
@@ -476,7 +520,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 self.assertTrue(aw1["has_active"])
                 self.assertEqual([x["slug"] for x in aw1["distilling"]], [lesson["slug"]])
 
-                # Stop #1 (distill finished) -> auto-injects 1/1 Lesson Review
+                # Stop #1 (distill finished) -> auto-injects 1/2 Lesson Review
                 client.post(
                     f"/api/sessions/{les_sid}/hook",
                     json={"hook_event_name": "Stop", "last_assistant_message": "已完成提炼并写入文档。"},
@@ -549,6 +593,110 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 self.assertIsNotNone(link)
                 self.assertEqual(link["distill_status"], "skipped")
                 self.assertIsNone(link["lesson_id"])
+
+    def test_human_prompt_rearms_escalated_spec_and_ignores_auto_injected_prompt(self) -> None:
+        """Human UserPromptSubmit re-arms escalated/max_rounds/interrupted, while auto-injected prompts do not."""
+        proj_dir = self.tmp_path / "proj-rearm"
+        proj_dir.mkdir()
+        paths = resolve_paths(self.tmp_path / "hub-data-rearm")
+        app = create_app(paths)
+        app.state.workflow_engine.inject_delay = 0.0
+
+        injected: list[str] = []
+        with patch.object(
+            app.state.sessions,
+            "submit_line",
+            side_effect=lambda sid, text, **kw: injected.append(text),
+        ):
+            with TestClient(app) as client:
+                client.post("/api/projects", json={"name": "proj-rearm", "root_path": str(proj_dir)})
+                client.post(
+                    "/api/specs",
+                    json={"slug": "rearm-spec", "project": "proj-rearm", "title": "Rearm Spec"},
+                )
+                sess = client.post(
+                    "/api/specs/rearm-spec/session",
+                    json={"command": _shell_cmd()},
+                ).json()
+                sid = sess["session_id"]
+                tp = self.tmp_path / "rearm.jsonl"
+
+                # Write draft -> enters review(1/2) (consumes 1 pending auto-inject on next UserPromptSubmit)
+                _write_jsonl(
+                    tp,
+                    [
+                        {
+                            "type": "assistant",
+                            "uuid": "r-1",
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "tool_use", "name": "Write", "input": {"file_path": "rearm.md"}},
+                                    {"type": "text", "text": "初稿写完"},
+                                ],
+                            },
+                        }
+                    ],
+                )
+                client.post(
+                    f"/api/sessions/{sid}/hook",
+                    json={"hook_event_name": "Stop", "session_id": "csid-rearm", "transcript_path": str(tp)},
+                )
+                self.assertEqual(len(injected), 1)
+
+                # Immediate UserPromptSubmit caused by auto-injected review kickstart MUST NOT reset review -> exec
+                client.post(
+                    f"/api/sessions/{sid}/hook",
+                    json={"hook_event_name": "UserPromptSubmit", "session_id": "csid-rearm"},
+                )
+                wf_rev = client.get("/api/specs/rearm-spec/workflow").json()
+                self.assertEqual((wf_rev["wf"], wf_rev["task"], wf_rev["review_round"]), ("S1", "review", 1))
+
+                # Review escalates -> terminal escalated
+                _write_jsonl(
+                    tp,
+                    [{"type": "assistant", "uuid": "r-2", "message": {"role": "assistant", "content": "请确认\n[TASK:escalated]"}}],
+                )
+                client.post(
+                    f"/api/sessions/{sid}/hook",
+                    json={"hook_event_name": "Stop", "session_id": "csid-rearm", "transcript_path": str(tp)},
+                )
+                wf_esc = client.get("/api/specs/rearm-spec/workflow").json()
+                self.assertEqual((wf_esc["wf"], wf_esc["task"]), ("S1", "escalated"))
+
+                # Human replies in terminal -> UserPromptSubmit re-arms back to exec
+                client.post(
+                    f"/api/sessions/{sid}/hook",
+                    json={"hook_event_name": "UserPromptSubmit", "session_id": "csid-rearm"},
+                )
+                wf_rearmed = client.get("/api/specs/rearm-spec/workflow").json()
+                self.assertEqual((wf_rearmed["wf"], wf_rearmed["task"], wf_rearmed["review_round"]), ("S1", "exec", 0))
+
+                # Next draft mutation triggers fresh Review round 1/2
+                _write_jsonl(
+                    tp,
+                    [
+                        {"type": "user", "uuid": "u-2", "message": {"role": "user", "content": "按方案 1 改"}},
+                        {
+                            "type": "assistant",
+                            "uuid": "r-3",
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "tool_use", "name": "Edit", "input": {"file_path": "rearm.md"}},
+                                    {"type": "text", "text": "已按确认修订草稿"},
+                                ],
+                            },
+                        },
+                    ],
+                )
+                client.post(
+                    f"/api/sessions/{sid}/hook",
+                    json={"hook_event_name": "Stop", "session_id": "csid-rearm", "transcript_path": str(tp)},
+                )
+                self.assertEqual(len(injected), 2)
+                wf_rev2 = client.get("/api/specs/rearm-spec/workflow").json()
+                self.assertEqual((wf_rev2["wf"], wf_rev2["task"], wf_rev2["review_round"]), ("S1", "review", 1))
 
 
 if __name__ == "__main__":

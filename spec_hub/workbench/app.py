@@ -37,9 +37,14 @@ from spec_hub.workbench.prompts import (
     render_reviewer_profile_prompt,
     render_verify_case_prompt,
 )
-from spec_hub.workbench.reviewer import WorkflowAdapter
 from spec_hub.workbench.sessions import SessionManager
-from spec_hub.workflow import WorkflowEvent, WorkflowStore
+from spec_hub.workflow import (
+    WorkflowEngine,
+    WorkflowEvent,
+    WorkflowStore,
+    build_phase_dispatch_line,
+    build_spec_draft_kickstart_line,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 REVIEWER_PROFILE_SLUG = "__reviewer_profile__"
@@ -177,10 +182,11 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         on_session_end=lambda spec_id, csid: distiller.enqueue(spec_id, csid),
     )
     workflow = WorkflowStore(service.store)
-    workflow_adapter = WorkflowAdapter(service, sessions, workflow)
-    sessions.on_session_stop = workflow_adapter.handle_session_stop
+    workflow_engine = WorkflowEngine(service, sessions, workflow)
+    sessions.on_session_stop = workflow_engine.handle_session_stop
+    sessions.on_user_prompt = workflow_engine.handle_user_prompt
     distiller.visible_distill_launcher = (
-        lambda spec, csid, tpath: workflow_adapter.start_visible_lesson_distill(
+        lambda spec, csid, tpath: workflow_engine.start_visible_lesson_distill(
             spec=spec,
             claude_session_id=csid,
             transcript_path=tpath,
@@ -202,7 +208,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
     app.state.sessions = sessions
     app.state.distiller = distiller
     app.state.workflow = workflow
-    app.state.workflow_adapter = workflow_adapter
+    app.state.workflow_engine = workflow_engine
 
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -586,7 +592,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 render_implement_phase_prompt(spec=spec, phase_id=body.phase).replace("\n", " ")
                 + "\r"
             )
-            workflow_adapter.dispatch_event(
+            workflow_engine.dispatch_event(
                 spec["slug"],
                 WorkflowEvent("PhaseDispatched", {"phase_id": body.phase.upper()}),
                 kind=spec.get("kind") or "spec",
@@ -629,7 +635,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         # Auto-advance draft/saved spec to in_progress when dispatching a phase for execution
         if spec["status"] in ("draft", "saved"):
             spec = service.set_status(slug, "in_progress")
-        wf_state, _ = workflow_adapter.dispatch_event(
+        wf_state, _ = workflow_engine.dispatch_event(
             spec["slug"],
             WorkflowEvent("PhaseDispatched", {"phase_id": req.phase.upper()}),
             kind=spec.get("kind") or "spec",
@@ -637,10 +643,8 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         )
 
         prompt = render_implement_phase_prompt(spec=spec, phase_id=req.phase)
-        one_line = (
-            f"请开始实现 {spec['slug']} 的 {req.phase.upper()} 阶段"
-            f"（Spec 路径：{spec['file_path']}），完成后用 spechub todo check 更新进度；"
-            f"不要自动执行 git commit 或 git push，等人工 review 后再由用户发起提交。\r"
+        one_line = build_phase_dispatch_line(
+            spec["slug"], req.phase.upper(), file_path=spec["file_path"]
         )
         sess = sessions.get_session_for_spec(slug)
         if not sess or sess.compute_live_status() == "exited":
@@ -693,7 +697,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             project_name=proj["name"],
             title=draft_title,
         )
-        workflow_adapter.dispatch_event(
+        workflow_engine.dispatch_event(
             draft_spec["slug"],
             WorkflowEvent("SpecDraftStarted", {}),
             kind="spec",
@@ -705,11 +709,8 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             project_root=proj["root_path"],
             idea=req.idea,
         )
-        kickstart = (
-            f"请先运行 `spechub catalog --json` 自主检索跨项目历史 SPEC 与 LESSON（精读 0~3 篇最相关条目），"
-            f"再帮我起草并完善 Spec「{draft_spec['code']}」（文件路径：{draft_spec['file_path']}），"
-            f"初步想法：{req.idea or '待讨论'}。"
-            f"注意：当前为草稿阶段，不要实现正式业务代码，仅限需求澄清、完善文档与必要的临时原型验证。\r"
+        kickstart = build_spec_draft_kickstart_line(
+            draft_spec["code"], file_path=draft_spec["file_path"], idea=req.idea
         )
         try:
             sess = sessions.start_session(

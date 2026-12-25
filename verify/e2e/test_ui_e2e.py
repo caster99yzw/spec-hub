@@ -334,23 +334,75 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
             state="visible", timeout=10_000
         )
         with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            import json as _json
+
             d_sid = client.get("/api/specs/e2e-draft-state").json()["session"]["session_id"]
-            # Turn 1 -> review 1/2
+            d_tp = live_workbench.output_dir / "e2e-draft-state.jsonl"
+            # Turn 0: clarifying turn without file mutation stays in S1/exec
             client.post(
                 f"/api/sessions/{d_sid}/hook",
-                json={"hook_event_name": "Stop", "session_id": "e2e-d1", "last_assistant_message": "草稿初版。"},
+                json={"hook_event_name": "Stop", "session_id": "e2e-d0", "last_assistant_message": "先确认边界。"},
+            )
+            assert client.get("/api/specs/e2e-draft-state/workflow").json()["task"] == "exec"
+
+            # Turn 1: draft file written (mutated=True) -> review 1/2
+            d_tp.write_text(
+                _json.dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "e2e-d1",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "tool_use", "name": "Write", "input": {"file_path": "e2e-draft-state.md"}},
+                                {"type": "text", "text": "草稿初版。"},
+                            ],
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            client.post(
+                f"/api/sessions/{d_sid}/hook",
+                json={"hook_event_name": "Stop", "session_id": "e2e-d1", "transcript_path": str(d_tp)},
             )
             # Turn 2 -> review 2/2
+            d_tp.write_text(
+                _json.dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "e2e-d2",
+                        "message": {"role": "assistant", "content": "继续修订。"},
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             client.post(
                 f"/api/sessions/{d_sid}/hook",
-                json={"hook_event_name": "Stop", "session_id": "e2e-d2", "last_assistant_message": "继续修订。"},
+                json={"hook_event_name": "Stop", "session_id": "e2e-d2", "transcript_path": str(d_tp)},
             )
             d_wf2 = client.get("/api/specs/e2e-draft-state/workflow").json()
             assert (d_wf2["wf"], d_wf2["task"], d_wf2["review_round"], d_wf2["max_rounds"]) == ("S1", "review", 2, 2)
             # Turn 3 -> hits max_rounds (2)
+            d_tp.write_text(
+                _json.dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "e2e-d3",
+                        "message": {"role": "assistant", "content": "仍有分歧。"},
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             client.post(
                 f"/api/sessions/{d_sid}/hook",
-                json={"hook_event_name": "Stop", "session_id": "e2e-d3", "last_assistant_message": "仍有分歧。"},
+                json={"hook_event_name": "Stop", "session_id": "e2e-d3", "transcript_path": str(d_tp)},
             )
             d_wf3 = client.get("/api/specs/e2e-draft-state/workflow").json()
             assert (d_wf3["wf"], d_wf3["task"]) == ("S1", "max_rounds")
@@ -396,7 +448,7 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
         saved_card.wait_for(state="visible", timeout=5_000)
 
         # Open distilling lesson card -> shows unified 5-pill bar (kind:lesson | status:draft | wf:L1 | task:exec),
-        # launches visible terminal, Stop triggers 1/1 Lesson review, PASS promotes to "教训"
+        # launches visible terminal, Stop triggers 1/2 Lesson review, PASS promotes to "教训"
         draft_card.click()
         page.wait_for_function(
             "() => (document.getElementById('doc-rendered')?.innerText || '').includes('提炼中的临时草稿')",
@@ -426,12 +478,12 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
                 },
             )
             les_wf = client.get(f"/api/specs/{draft_lesson['slug']}/workflow").json()
-            assert (les_wf["wf"], les_wf["task"], les_wf["review_round"], les_wf["max_rounds"]) == ("L1", "review", 1, 1)
+            assert (les_wf["wf"], les_wf["task"], les_wf["review_round"], les_wf["max_rounds"]) == ("L1", "review", 1, 2)
         page.wait_for_selector(
             '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="review"]',
             timeout=6_000,
         )
-        assert page.locator('#phases-stepper .wf-pill[data-field="task"]').inner_text() == "task:review 1/1"
+        assert page.locator('#phases-stepper .wf-pill[data-field="task"]').inner_text() == "task:review 1/2"
         page.wait_for_function(
             """(sid) => {
                 const entry = typeof state !== 'undefined' && state.termPool && state.termPool[sid];

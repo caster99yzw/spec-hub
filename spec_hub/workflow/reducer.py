@@ -16,17 +16,19 @@ from dataclasses import dataclass, field, replace
 import re
 from typing import Any
 
-SPEC_WF_ID = "S1"
-LESSON_WF_ID = "L1"
-
-DEFAULT_MAX_ROUNDS: dict[str, int] = {
-    "spec": 2,
-    "coding": 3,
-    "lesson": 1,
-}
+from spec_hub.workflow.prompts import (
+    DEFAULT_MAX_ROUNDS,
+    LESSON_WF_ID,
+    SPEC_WF_ID,
+    build_review_kickstart_line,
+)
 
 TERMINAL_TASKS: frozenset[str] = frozenset(
     {"passed", "escalated", "max_rounds", "interrupted"}
+)
+
+REARMABLE_TERMINAL_TASKS: frozenset[str] = frozenset(
+    {"escalated", "max_rounds", "interrupted"}
 )
 
 MAX_NEXT_CMD_CHARS = 600
@@ -107,50 +109,21 @@ class WorkflowState:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkflowState:
-        # Gracefully read both the flat schema and any prior nested `current`/`units` snapshot.
         kind = str(data.get("kind") or "spec").lower()
         status = str(data.get("status") or data.get("lifecycle") or "draft").lower()
-        if "wf" in data and "task" in data:
-            return cls(
-                slug=str(data.get("slug") or ""),
-                kind=kind,
-                status=status,
-                wf=str(data.get("wf") or ""),
-                task=str(data.get("task") or "pending"),
-                review_round=int(data.get("review_round") or 0),
-                max_rounds=int(data.get("max_rounds") or 0),
-                last_turn_id=str(data.get("last_turn_id") or ""),
-                last_verdict=str(data.get("last_verdict") or ""),
-                last_message=str(data.get("last_message") or ""),
-                last_next_cmd=str(data.get("last_next_cmd") or ""),
-                gate_reason=str(data.get("gate_reason") or ""),
-                version=int(data.get("version") or 0),
-            )
-        cur = data.get("current") if isinstance(data.get("current"), dict) else None
-        raw_wf = str((cur or {}).get("unit_id") or data.get("active_unit") or "")
-        if raw_wf == "__spec__":
-            raw_wf = SPEC_WF_ID
-        elif raw_wf == "__lesson__":
-            raw_wf = LESSON_WF_ID
-        raw_stage = str((cur or {}).get("stage") or "pending")
-        task_map = {
-            "drafting": "exec",
-            "executing": "exec",
-            "distilling": "exec",
-            "distilled": "exec",
-            "reviewing": "review",
-        }
         return cls(
             slug=str(data.get("slug") or ""),
             kind=kind,
             status=status,
-            wf=raw_wf,
-            task=task_map.get(raw_stage, raw_stage),
-            review_round=int((cur or {}).get("review_round") or 0),
-            max_rounds=int((cur or {}).get("max_rounds") or 0),
-            last_turn_id=str((cur or {}).get("last_turn_id") or ""),
-            last_verdict=str((cur or {}).get("last_verdict") or ""),
-            last_message=str((cur or {}).get("last_message") or ""),
+            wf=str(data.get("wf") or ""),
+            task=str(data.get("task") or "pending"),
+            review_round=int(data.get("review_round") or 0),
+            max_rounds=int(data.get("max_rounds") or 0),
+            last_turn_id=str(data.get("last_turn_id") or ""),
+            last_verdict=str(data.get("last_verdict") or ""),
+            last_message=str(data.get("last_message") or ""),
+            last_next_cmd=str(data.get("last_next_cmd") or ""),
+            gate_reason=str(data.get("gate_reason") or ""),
             version=int(data.get("version") or 0),
         )
 
@@ -170,7 +143,7 @@ class WorkflowEvent:
 class WorkflowEffect:
     """Declarative side-effect emitted by the pure reducer for an external executor."""
 
-    effect_type: str  # "inject_review" | "notify_ui" | "promote_lesson"
+    effect_type: str  # "inject_review" | "advance_phase" | "promote_lesson" | "notify_ui"
     payload: dict[str, Any] = field(default_factory=dict)
 
 
@@ -203,42 +176,6 @@ def initial_workflow_state(
         review_round=0,
         max_rounds=max_r,
         version=0,
-    )
-
-
-def build_review_kickstart_line(
-    domain: str,
-    slug: str,
-    *,
-    phase_id: str | None = None,
-    round_number: int = 1,
-    max_rounds: int | None = None,
-    next_cmd: str = "",
-) -> str:
-    """Build a short single-line terminal instruction for the next Review/remediation round."""
-    eff_max = max_rounds if max_rounds is not None else DEFAULT_MAX_ROUNDS.get(domain, 3)
-    domain_label = {"spec": "Spec", "coding": "Coding", "lesson": "Lesson"}.get(domain, domain)
-    phase_flag = (
-        f" --phase {phase_id.strip().upper()}"
-        if (domain == "coding" and phase_id and phase_id not in (SPEC_WF_ID, LESSON_WF_ID))
-        else ""
-    )
-    cli_cmd = f"spechub review prompt {domain} {slug}{phase_flag}"
-    protocol_tail = (
-        "回复末尾单独输出任务状态：[TASK:passed]（零缺陷且本轮一行未改）、"
-        "[TASK:review]（需继续整改/复审，并在下一行附 `[NEXT_CMD] <下一步具体指令>`）"
-        "或 [TASK:escalated]（需人工确认）。\r"
-    )
-    sanitized_cmd = re.sub(r"[\r\n]+", " ", (next_cmd or "")).strip()
-    if sanitized_cmd:
-        return (
-            f"请按上轮 {domain_label} Review 下一步指令继续执行（第 {round_number}/{eff_max} 轮）："
-            f"{sanitized_cmd}；完成后按 `{cli_cmd}` 复验并{protocol_tail}"
-        )
-    return (
-        f"请执行本阶段 {domain_label} Review（第 {round_number}/{eff_max} 轮）："
-        f"先运行 `{cli_cmd}` 获取完整审查要求与偏好红线，按要求自查并在 L1 范围内直接修订；"
-        f"{protocol_tail}"
     )
 
 
@@ -331,15 +268,27 @@ def reduce_workflow(
                     last_turn_id="",
                     last_verdict="",
                     last_message="草稿起草中",
+                    last_next_cmd="",
+                    gate_reason="",
                     version=state.version + 1,
                 ),
                 [],
             )
         if new_status == "in_progress":
+            # Moving from draft/saved into coding clears stale draft-stage gate state.
+            reset_stale = state.kind == "spec" and (state.wf in ("", SPEC_WF_ID))
             return (
                 replace(
                     state,
                     status="in_progress",
+                    wf="" if reset_stale else state.wf,
+                    task="pending" if reset_stale else state.task,
+                    review_round=0 if reset_stale else state.review_round,
+                    max_rounds=DEFAULT_MAX_ROUNDS["coding"] if reset_stale else state.max_rounds,
+                    last_verdict="" if reset_stale else state.last_verdict,
+                    last_message="" if reset_stale else state.last_message,
+                    last_next_cmd="" if reset_stale else state.last_next_cmd,
+                    gate_reason="" if reset_stale else state.gate_reason,
                     version=state.version + 1,
                 ),
                 [],
@@ -351,10 +300,53 @@ def reduce_workflow(
                 wf="" if state.kind == "spec" else state.wf,
                 task="passed" if (state.kind == "lesson" and new_status == "saved") else "pending",
                 review_round=0,
+                last_verdict="" if state.kind == "spec" else state.last_verdict,
+                last_message="" if state.kind == "spec" else state.last_message,
+                last_next_cmd="",
+                gate_reason="",
                 version=state.version + 1,
             ),
             [],
         )
+
+    if et == "HumanPromptSubmitted":
+        domain = _domain_for(state.kind, state.status)
+        if domain is None or state.task not in REARMABLE_TERMINAL_TASKS:
+            return state, []
+        max_r = state.max_rounds or DEFAULT_MAX_ROUNDS.get(domain, 3)
+        wf_id = state.wf or (
+            SPEC_WF_ID if domain == "spec" else (LESSON_WF_ID if domain == "lesson" else "")
+        )
+        if not wf_id:
+            return state, []
+        msg = f"{wf_id} 人工介入，已恢复自动流转"
+        nxt = replace(
+            state,
+            wf=wf_id,
+            task="exec",
+            review_round=0,
+            max_rounds=max_r,
+            last_verdict="",
+            last_message=msg,
+            last_next_cmd="",
+            gate_reason="",
+            version=state.version + 1,
+        )
+        return nxt, [
+            WorkflowEffect(
+                "notify_ui",
+                {
+                    "slug": state.slug,
+                    "status": "exec",
+                    "domain": domain,
+                    "wf": nxt.wf,
+                    "round": 0,
+                    "max_rounds": max_r,
+                    "message": msg,
+                    "gate_reason": "",
+                },
+            )
+        ]
 
     if et == "AgentTurnFinished":
         domain = _domain_for(state.kind, state.status)
@@ -535,7 +527,21 @@ def reduce_workflow(
                 return nxt, effects
 
         # 4) `exec` (or `pending`) finished -> enter `review` round 1.
+        #    For Spec drafting (`domain == "spec"`), if the turn made zero file mutations
+        #    (e.g. initial clarifying questions before writing the draft) and emitted no
+        #    explicit review/passed verdict, stay in `exec` and wait for the human reply
+        #    instead of prematurely injecting Spec Review.
         if eff_state.task in ("exec", "pending"):
+            if domain == "spec" and not mutated and verdict not in ("review", "passed"):
+                nxt = replace(
+                    eff_state,
+                    task="exec",
+                    max_rounds=max_r,
+                    last_turn_id=turn_id or eff_state.last_turn_id,
+                    last_message="等待需求澄清与草稿落盘",
+                    version=eff_state.version + 1,
+                )
+                return nxt, []
             next_round = 1
             msg = f"自动 Review 第 {next_round}/{max_r} 轮"
             nxt = replace(

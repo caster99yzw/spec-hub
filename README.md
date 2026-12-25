@@ -1,8 +1,8 @@
-# Spec Hub (`v0.5.0`)
+# Spec Hub (`v0.5.1`)
 
 CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工作台与声明式生命周期插件系统。
 
-> 当前版本：**v0.5.0**
+> 当前版本：**v0.5.1**
 
 ## 设计边界与脱敏约束
 
@@ -74,7 +74,7 @@ spec-hub/
 - **工程偏好与三域 Review（Spec / Coding / Lesson）**
   - `spechub pref list [--project <name>] [--scope spec|coding|lesson|all] [--json]`
   - `spechub review prompt <spec|coding|lesson> <slug> [--phase <P1>] [--json]`
-  - 偏好源码真源位于 `spec_hub/reviews/preferences/pref-*.md`（支持 `spec_hub/reviews/preferences/<project>/*.md` 项目级 overlay）；工作台由单一持久化 `WorkflowStore`（纯函数 Reducer + SQLite 事件流）驱动三域阶段内可见终端自动 Review（默认轮次上限：Spec 2 轮 / Coding 每 Phase 3 轮 / Lesson 1 轮，回复末行输出 `[TASK:passed]` / `[TASK:review]` / `[TASK:escalated]` 驱动状态流转，且本轮修改过文件强制进下一轮复审），跨阶段与修改 Skill/Preference 一律留给 L2 人工确认，左下角「Reviewer 人设」入口专门以 `spec-hub` 为 `cwd` 迭代人设与内置 Prompt/Skill。
+  - 偏好源码真源位于 `spec_hub/reviews/preferences/pref-*.md`（支持 `spec_hub/reviews/preferences/<project>/*.md` 项目级 overlay）；工作台由单一持久化 `WorkflowStore`（纯函数 Reducer + SQLite 事件流）驱动三域阶段内可见终端自动 Review（默认轮次上限：Spec 2 轮 / Coding 每 Phase 3 轮 / Lesson 2 轮，回复末行输出 `[TASK:passed]` / `[TASK:review]` / `[TASK:escalated]` 驱动状态流转，且本轮修改过文件强制进下一轮复审），跨阶段与修改 Skill/Preference 一律留给 L2 人工确认，左下角「Reviewer 人设」入口专门以 `spec-hub` 为 `cwd` 迭代人设与内置 Prompt/Skill。
 - **生命周期插件**
   - `spechub plugin install <local_dir_or_git_url> [--ref R] [--projects P1,P2]`
   - `spechub plugin uninstall <name>`

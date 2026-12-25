@@ -597,10 +597,12 @@ class SessionManager:
         *,
         on_session_end: Callable[[int, str], None] | None = None,
         on_session_stop: Callable[[ClaudeSession, dict[str, Any]], None] | None = None,
+        on_user_prompt: Callable[[ClaudeSession, dict[str, Any]], None] | None = None,
     ) -> None:
         self.store = store
         self.on_session_end = on_session_end
         self.on_session_stop = on_session_stop
+        self.on_user_prompt = on_user_prompt
         self._sessions: dict[str, ClaudeSession] = {}
         self._spec_session_index: dict[str, str] = {}
         self._spec_side_sessions: dict[str, list[str]] = {}
@@ -878,6 +880,14 @@ class SessionManager:
         except Exception:
             pass
 
+    def _notify_user_prompt(self, session: ClaudeSession, payload: dict[str, Any]) -> None:
+        if self.on_user_prompt is None or session.is_side_tab:
+            return
+        try:
+            self.on_user_prompt(session, payload)
+        except Exception:
+            pass
+
     def resolve_resumable_claude_session_id(
         self,
         *,
@@ -970,6 +980,8 @@ class SessionManager:
                     # spuriously spawns a distilling lesson card.
                     if end_reason == "clear" and not self._shutting_down:
                         self._notify_session_end(session.spec_id, csid)
+            if event_name == "UserPromptSubmit" and not session.is_side_tab:
+                self._notify_user_prompt(session, payload)
             if (
                 event_name == "Stop"
                 and not session.is_side_tab

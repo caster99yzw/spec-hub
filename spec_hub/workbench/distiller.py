@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from spec_hub.specs import SpecService
 from spec_hub.workbench.prompts import render_distill_lesson_prompt
+from spec_hub.workflow.transcript import locate_claude_transcript
 
 MIN_USER_TURNS = 3
 MAX_DIGEST_CHARS = 32_000
@@ -33,49 +34,6 @@ class TranscriptDigest:
     assistant_turns: int
     digest_text: str
     transcript_path: str
-
-
-def locate_claude_transcript(
-    claude_session_id: str,
-    *,
-    transcript_path: str | None = None,
-    cwd: str | None = None,
-) -> Path | None:
-    """Resolve the on-disk `.jsonl` transcript file for a Claude session UUID."""
-    if transcript_path:
-        p = Path(transcript_path)
-        if p.is_file():
-            return p
-    if not claude_session_id:
-        return None
-    projects_dir = Path(os.path.expanduser("~")) / ".claude" / "projects"
-    if not projects_dir.is_dir():
-        return None
-    target_name = f"{claude_session_id}.jsonl"
-    if cwd:
-        norm = os.path.normpath(os.path.abspath(cwd))
-        slug = re.sub(r"[^A-Za-z0-9]", "-", norm)
-        direct = projects_dir / slug / target_name
-        if direct.is_file():
-            return direct
-        slug_lower = slug.lower()
-        try:
-            for entry in os.scandir(projects_dir):
-                if entry.is_dir() and entry.name.lower() == slug_lower:
-                    cand = Path(entry.path) / target_name
-                    if cand.is_file():
-                        return cand
-        except OSError:
-            pass
-    try:
-        for entry in os.scandir(projects_dir):
-            if entry.is_dir():
-                cand = Path(entry.path) / target_name
-                if cand.is_file():
-                    return cand
-    except OSError:
-        pass
-    return None
 
 
 def _extract_text_blocks(content: Any) -> tuple[str, list[str]]:

@@ -1,0 +1,90 @@
+"""Single source of truth for all automated single-line terminal kickstart prompts."""
+
+from __future__ import annotations
+
+import re
+
+SPEC_WF_ID = "S1"
+LESSON_WF_ID = "L1"
+
+DEFAULT_MAX_ROUNDS: dict[str, int] = {
+    "spec": 2,
+    "coding": 3,
+    "lesson": 2,
+}
+
+
+def build_review_kickstart_line(
+    domain: str,
+    slug: str,
+    *,
+    phase_id: str | None = None,
+    round_number: int = 1,
+    max_rounds: int | None = None,
+    next_cmd: str = "",
+) -> str:
+    """Build a short single-line terminal instruction for the next Review/remediation round."""
+    eff_max = max_rounds if max_rounds is not None else DEFAULT_MAX_ROUNDS.get(domain, 3)
+    domain_label = {"spec": "Spec", "coding": "Coding", "lesson": "Lesson"}.get(domain, domain)
+    phase_flag = (
+        f" --phase {phase_id.strip().upper()}"
+        if (domain == "coding" and phase_id and phase_id not in (SPEC_WF_ID, LESSON_WF_ID))
+        else ""
+    )
+    cli_cmd = f"spechub review prompt {domain} {slug}{phase_flag}"
+    protocol_tail = (
+        "回复末尾单独输出任务状态：[TASK:passed]（零缺陷且本轮一行未改）、"
+        "[TASK:review]（需继续整改/复审，并在下一行附 `[NEXT_CMD] <下一步具体指令>`）"
+        "或 [TASK:escalated]（需人工确认）。\r"
+    )
+    sanitized_cmd = re.sub(r"[\r\n]+", " ", (next_cmd or "")).strip()
+    if sanitized_cmd:
+        return (
+            f"请按上轮 {domain_label} Review 下一步指令继续执行（第 {round_number}/{eff_max} 轮）："
+            f"{sanitized_cmd}；完成后按 `{cli_cmd}` 复验并{protocol_tail}"
+        )
+    return (
+        f"请执行本阶段 {domain_label} Review（第 {round_number}/{eff_max} 轮）："
+        f"先运行 `{cli_cmd}` 获取完整审查要求与偏好红线，按要求自查并在 L1 范围内直接修订；"
+        f"{protocol_tail}"
+    )
+
+
+def build_phase_dispatch_line(slug: str, phase_id: str, *, file_path: str = "") -> str:
+    """Build the single-line terminal instruction to start implementing a Spec phase."""
+    pid = phase_id.strip().upper()
+    return (
+        f"请开始实现 {slug} 的 {pid} 阶段"
+        f"（Spec 路径：{file_path}），完成后用 spechub todo check 更新进度；"
+        f"不要自动执行 git commit 或 git push，等人工 review 后再由用户发起提交。\r"
+    )
+
+
+def build_spec_draft_kickstart_line(
+    code: str, *, file_path: str = "", idea: str = ""
+) -> str:
+    """Build the single-line terminal instruction to draft a new Spec."""
+    return (
+        f"请先运行 `spechub catalog --json` 自主检索跨项目历史 SPEC 与 LESSON（精读 0~3 篇最相关条目），"
+        f"再帮我起草并完善 Spec「{code}」（文件路径：{file_path}），"
+        f"初步想法：{idea or '待讨论'}。"
+        f"注意：当前为草稿阶段，不要实现正式业务代码，仅限需求澄清、完善文档与必要的临时原型验证。\r"
+    )
+
+
+def build_lesson_distill_kickstart_line(
+    *,
+    claude_session_id: str,
+    transcript_path: str,
+    spec_code: str,
+    spec_file_path: str,
+    lesson_file_path: str,
+) -> str:
+    """Build the single-line terminal instruction to distill a LESSON from a source session."""
+    return (
+        f"请从源会话 `{claude_session_id}`（transcript：`{transcript_path}`）与源 Spec `{spec_code}`（`{spec_file_path}`）"
+        f"中提炼可复用的工程教训与红线，直接精炼写入 `{lesson_file_path}`（保留编号/项目元信息，严禁复述 Spec 原文，"
+        f"只保留真实摩擦/纠偏/返工踩坑，最多 1~3 条红线与教训）。"
+        f"若源会话为顺风局无真实教训，请清空红线并在末尾单独一行输出 `[TASK:escalated]` 提示人工丢弃；"
+        f"若提炼完成，请直接结束本轮回复，系统将自动进入 Lesson Review。\r"
+    )
