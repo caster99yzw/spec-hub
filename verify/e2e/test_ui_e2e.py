@@ -43,8 +43,8 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
             )
             assert todo_res.status_code == 200
 
-        # Toggle Doc Raw & back to Rendered; verify semantic enhance button is visible on active spec
-        assert page.locator("#btn-enhance-spec").is_visible()
+        # Toggle Doc Raw & back to Rendered; verify manual Review button has been physically removed
+        assert page.locator("#btn-review-spec").count() == 0
         page.click("#btn-doc-raw")
         assert not page.locator("#doc-raw").is_hidden()
         page.click("#btn-doc-rendered")
@@ -188,71 +188,328 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
 
         page.screenshot(path=str(live_workbench.screenshots_dir / "04-after-close.png"))
 
-        # 8. Click "语义增强" button in #doc-pane header -> spawns an independent chat tab labeled "语义增强"
-        page.click("#btn-enhance-spec")
-        enhance_tab = page.locator('#terminal-tabs .term-tab[data-tab-kind="chat"]')
-        enhance_tab.wait_for(state="visible", timeout=10_000)
-        assert "语义增强" in enhance_tab.inner_text()
-        assert "active" in (enhance_tab.get_attribute("class") or "")
-        enh_sid = enhance_tab.get_attribute("data-session-id")
-        assert enh_sid
-        page.click(f'#terminal-tabs .term-tab[data-session-id="{enh_sid}"] .term-tab-close')
-        page.wait_for_selector(
-            f'#terminal-tabs .term-tab[data-session-id="{enh_sid}"]',
-            state="detached",
-            timeout=5_000,
+        # 8. Dispatch P1 -> WorkflowStore transitions P1 to executing -> Stop hook auto-injects
+        #    short CLI kickstart into real ConPTY -> [REVIEW:PASS] converges via WebSocket and marks P1 passed
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            disp_res = client.post(
+                f"/api/specs/{live_workbench.spec_slug}/dispatch-phase",
+                json={"phase": "P1"},
+            )
+            assert disp_res.status_code == 200
+            main_sid = disp_res.json()["session"]["session_id"]
+
+            stop_exec = client.post(
+                f"/api/sessions/{main_sid}/hook",
+                json={
+                    "hook_event_name": "Stop",
+                    "session_id": "e2e-p1-exec",
+                    "last_assistant_message": "P1 实现完成。",
+                },
+            )
+            assert stop_exec.status_code == 200
+
+        # Verify short CLI kickstart (`spechub review prompt coding ... --phase P1`) landed in real ConPTY xterm buffer
+        page.wait_for_function(
+            """(sid) => {
+                const entry = typeof state !== 'undefined' && state.termPool && state.termPool[sid];
+                if (!entry) return false;
+                const buf = entry.term.buffer.active;
+                let text = '';
+                for (let i = 0; i < buf.length; i++) {
+                    const line = buf.getLine(i);
+                    if (line) text += line.translateToString(true) + '\\n';
+                }
+                return text.includes('spechub review prompt coding');
+            }""",
+            arg=main_sid,
+            timeout=8_000,
         )
 
-        # 9. Sidebar renders dedicated "教训" (LESSON) group and opens LESSON-001 in read-only doc view
+        # Simulate main-session Stop hook with [TASK:passed] on P1 -> auto-advances to P2 (`wf:P2`, `task:exec`)
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            pass_resp = client.post(
+                f"/api/sessions/{main_sid}/hook",
+                json={
+                    "hook_event_name": "Stop",
+                    "session_id": "e2e-review-pass",
+                    "last_assistant_message": "审查完成，全部达标。\n[TASK:passed]",
+                },
+            )
+            assert pass_resp.status_code == 200
+            wf_now = client.get(f"/api/specs/{live_workbench.spec_slug}/workflow").json()
+            assert (wf_now["wf"], wf_now["task"]) == ("P2", "exec")
+        page.wait_for_function(
+            "() => (document.getElementById('feedback-banner')?.innerText || '').includes('自动推进至 P2')",
+            timeout=5_000,
+        )
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="P2"][data-task="exec"]',
+            timeout=6_000,
+        )
+        assert page.locator('#phases-stepper .wf-pill[data-field="kind"]').inner_text() == "kind:spec"
+        assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:in_progress"
+        assert page.locator('#phases-stepper .wf-pill[data-field="wf"]').inner_text() == "wf:P2"
+        assert page.locator('#phases-stepper .wf-pill[data-field="task"]').inner_text() == "task:exec"
+
+        # 8b. Checking off ALL TODOs across every phase during P2 MUST still enter P2 review 1/3,
+        #     then [TASK:escalated] marks task:escalated, stays silent on follow-up Stop,
+        #     and survives a full page.reload() with persisted event stream
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            phases_all = client.get(f"/api/specs/{live_workbench.spec_slug}/phases").json()["phases"]
+            for ph in phases_all:
+                for t in ph["todos"]:
+                    client.post(
+                        f"/api/specs/{live_workbench.spec_slug}/todos/{ph['id']}/{t['index']}",
+                        json={"checked": True, "no_hooks": True},
+                    )
+
+            client.post(
+                f"/api/sessions/{main_sid}/hook",
+                json={
+                    "hook_event_name": "Stop",
+                    "session_id": "e2e-p2-exec",
+                    "last_assistant_message": "P2 全部 TODO 已勾选完毕。",
+                },
+            )
+            wf_p2_rev = client.get(f"/api/specs/{live_workbench.spec_slug}/workflow").json()
+            assert (wf_p2_rev["wf"], wf_p2_rev["task"], wf_p2_rev["review_round"]) == ("P2", "review", 1)
+
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="P2"][data-task="review"]',
+            timeout=6_000,
+        )
+        assert page.locator('#phases-stepper .wf-pill[data-field="task"]').inner_text() == "task:review 1/3"
+
+        # Escalate P2 -> task:escalated, casual follow-up stays silent, survives full reload
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            client.post(
+                f"/api/sessions/{main_sid}/hook",
+                json={
+                    "hook_event_name": "Stop",
+                    "session_id": "e2e-p2-esc",
+                    "last_assistant_message": "发现方向分歧，需人工拍板。\n[TASK:escalated]",
+                },
+            )
+            wf_persisted = client.get(
+                f"/api/specs/{live_workbench.spec_slug}/workflow?include_events=true"
+            ).json()
+            assert (wf_persisted["wf"], wf_persisted["task"]) == ("P2", "escalated")
+            ev_count_before = len(wf_persisted["events"])
+            client.post(
+                f"/api/sessions/{main_sid}/hook",
+                json={
+                    "hook_event_name": "Stop",
+                    "session_id": "e2e-p2-followup",
+                    "last_assistant_message": "等待人工拍板期间的零星补充。",
+                },
+            )
+            wf_after_followup = client.get(
+                f"/api/specs/{live_workbench.spec_slug}/workflow?include_events=true"
+            ).json()
+            assert len(wf_after_followup["events"]) == ev_count_before
+            assert len(wf_persisted["events"]) >= 4
+
+        page.reload(wait_until="networkidle")
+        page.locator(f'.spec-card[data-slug="{live_workbench.spec_slug}"]').click()
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="P2"][data-task="escalated"]',
+            timeout=6_000,
+        )
+
+        # 8c. Spec draft 2-round budget E2E: kind:spec | status:draft | wf:S1 | task:exec -> review 1/2 -> review 2/2 -> max_rounds
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            draft_spec = client.post(
+                "/api/specs",
+                json={"slug": "e2e-draft-state", "project": "alpha-app", "title": "草稿状态机验证", "no_hooks": True},
+            ).json()
+        page.reload(wait_until="networkidle")
+        draft_spec_card = page.locator('.spec-card[data-slug="e2e-draft-state"]')
+        draft_spec_card.wait_for(state="visible", timeout=5_000)
+        draft_spec_card.click()
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="S1"][data-task="exec"]',
+            timeout=6_000,
+        )
+        page.locator('#terminal-tabs .term-tab[data-tab-kind="main"]').wait_for(
+            state="visible", timeout=10_000
+        )
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            d_sid = client.get("/api/specs/e2e-draft-state").json()["session"]["session_id"]
+            # Turn 1 -> review 1/2
+            client.post(
+                f"/api/sessions/{d_sid}/hook",
+                json={"hook_event_name": "Stop", "session_id": "e2e-d1", "last_assistant_message": "草稿初版。"},
+            )
+            # Turn 2 -> review 2/2
+            client.post(
+                f"/api/sessions/{d_sid}/hook",
+                json={"hook_event_name": "Stop", "session_id": "e2e-d2", "last_assistant_message": "继续修订。"},
+            )
+            d_wf2 = client.get("/api/specs/e2e-draft-state/workflow").json()
+            assert (d_wf2["wf"], d_wf2["task"], d_wf2["review_round"], d_wf2["max_rounds"]) == ("S1", "review", 2, 2)
+            # Turn 3 -> hits max_rounds (2)
+            client.post(
+                f"/api/sessions/{d_sid}/hook",
+                json={"hook_event_name": "Stop", "session_id": "e2e-d3", "last_assistant_message": "仍有分歧。"},
+            )
+            d_wf3 = client.get("/api/specs/e2e-draft-state/workflow").json()
+            assert (d_wf3["wf"], d_wf3["task"]) == ("S1", "max_rounds")
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="S1"][data-task="max_rounds"]',
+            timeout=6_000,
+        )
+
+        # 9. Sidebar splits LESSON into "提炼中" (draft, expanded by default) and "教训" (saved, collapsed by default),
+        #    with zero legacy `.distill-badge` on the header; distilling card opens visible terminal & auto-promotes on PASS
         from spec_hub.specs import SpecService
         from spec_hub.storage import resolve_paths
 
         svc = SpecService(resolve_paths(live_workbench.data_dir))
-        lesson = svc.create_lesson(
+        saved_lesson = svc.create_lesson(
             project_name="alpha-app",
-            title="E2E 红线演示教训",
+            title="E2E 已沉淀教训",
+            status="saved",
             source_spec_slug=live_workbench.spec_slug,
             redlines="- 禁止在单测中直连生产数据目录",
             pitfalls="- 曾导致真实数据被污染",
             touched_paths=["spec_hub/storage/paths.py"],
         )
+        draft_lesson = svc.create_lesson(
+            project_name="alpha-app",
+            title="E2E 提炼中教训",
+            status="draft",
+            source_spec_slug=live_workbench.spec_slug,
+            redlines="- 提炼中的临时草稿",
+            pitfalls="- 过程可见",
+        )
         page.reload(wait_until="networkidle")
-        lesson_group = page.locator(".group-header.group-lesson")
-        lesson_group.wait_for(state="visible", timeout=5_000)
-        lesson_card = page.locator(f'.spec-card[data-slug="{lesson["slug"]}"]')
-        lesson_card.wait_for(state="visible", timeout=5_000)
-        lesson_card.click()
+        # "提炼中" is expanded by default -> draft_lesson card is immediately visible; no legacy .distill-badge
+        page.locator(".group-header.group-lesson_distilling").wait_for(state="visible", timeout=5_000)
+        page.locator(".group-header.group-lesson").wait_for(state="visible", timeout=5_000)
+        assert page.locator(".distill-badge").count() == 0
+        draft_card = page.locator(f'.spec-card[data-slug="{draft_lesson["slug"]}"]')
+        draft_card.wait_for(state="visible", timeout=5_000)
+        # "教训" is collapsed by default -> saved_lesson card is hidden until user expands the group
+        saved_card = page.locator(f'.spec-card[data-slug="{saved_lesson["slug"]}"]')
+        assert saved_card.count() == 0
+        page.click(".group-header.group-lesson")
+        saved_card.wait_for(state="visible", timeout=5_000)
+
+        # Open distilling lesson card -> shows unified 5-pill bar (kind:lesson | status:draft | wf:L1 | task:exec),
+        # launches visible terminal, Stop triggers 1/1 Lesson review, PASS promotes to "教训"
+        draft_card.click()
         page.wait_for_function(
-            "() => (document.getElementById('doc-rendered')?.innerText || '').includes('禁止在单测中直连生产数据目录')",
+            "() => (document.getElementById('doc-rendered')?.innerText || '').includes('提炼中的临时草稿')",
             timeout=5_000,
         )
-        assert page.locator("#btn-enhance-spec").is_hidden()
-        assert page.locator("#btn-toggle-agent").is_hidden()
-
-        # 10. In-flight LESSON distillation renders "提炼中" badge on "教训" header (no pending card)
-        def _mock_distiller_running(route):
-            route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=(
-                    '{"active_count":1,"tasks":[{"spec_id":1,"claude_session_id":"e2e-distill-1",'
-                    '"spec_code":"SPEC-001","spec_slug":"e2e-multi-verify",'
-                    '"spec_title":"端到端多页签验证演示","project":"alpha-app","state":"running"}]}'
-                ),
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="exec"]',
+            timeout=6_000,
+        )
+        assert page.locator('#phases-stepper .wf-pill[data-field="kind"]').inner_text() == "kind:lesson"
+        assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:draft"
+        assert page.locator("#btn-toggle-agent").is_visible()
+        page.locator('#terminal-tabs .term-tab[data-tab-kind="main"]').wait_for(
+            state="visible", timeout=10_000
+        )
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            aw = client.get("/api/active-work").json()
+            assert aw["has_active"] is True
+            assert any(x["slug"] == draft_lesson["slug"] for x in aw["distilling"])
+            les_sid = client.get(f"/api/specs/{draft_lesson['slug']}").json()["session"]["session_id"]
+            client.post(
+                f"/api/sessions/{les_sid}/hook",
+                json={
+                    "hook_event_name": "Stop",
+                    "session_id": "e2e-les-1",
+                    "last_assistant_message": "教训提炼完成。",
+                },
             )
+            les_wf = client.get(f"/api/specs/{draft_lesson['slug']}/workflow").json()
+            assert (les_wf["wf"], les_wf["task"], les_wf["review_round"], les_wf["max_rounds"]) == ("L1", "review", 1, 1)
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="review"]',
+            timeout=6_000,
+        )
+        assert page.locator('#phases-stepper .wf-pill[data-field="task"]').inner_text() == "task:review 1/1"
+        page.wait_for_function(
+            """(sid) => {
+                const entry = typeof state !== 'undefined' && state.termPool && state.termPool[sid];
+                if (!entry) return false;
+                const buf = entry.term.buffer.active;
+                let text = '';
+                for (let i = 0; i < buf.length; i++) {
+                    const line = buf.getLine(i);
+                    if (line) text += line.translateToString(true) + '\\n';
+                }
+                return text.includes('spechub review prompt lesson');
+            }""",
+            arg=les_sid,
+            timeout=8_000,
+        )
+        # PASS auto-promotes draft lesson from "提炼中" to "教训" and updates pills to status:saved / task:passed
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            client.post(
+                f"/api/sessions/{les_sid}/hook",
+                json={
+                    "hook_event_name": "Stop",
+                    "session_id": "e2e-les-2",
+                    "last_assistant_message": "已达标。\n[TASK:passed]",
+                },
+            )
+            assert client.get(f"/api/specs/{draft_lesson['slug']}").json()["status"] == "saved"
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="passed"]',
+            timeout=6_000,
+        )
+        assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:saved"
 
-        page.route("**/api/distiller/status", _mock_distiller_running)
-        page.reload(wait_until="networkidle")
-        distill_badge = page.locator(".group-header.group-lesson .distill-badge")
-        distill_badge.wait_for(state="visible", timeout=5_000)
-        assert distill_badge.inner_text().strip() == "提炼中"
-        assert page.locator(".lesson-pending-card").count() == 0
-        page.screenshot(path=str(live_workbench.screenshots_dir / "05-lesson-distilling.png"))
-
-        # Once backend finishes, fast polling clears the "提炼中" badge automatically
-        page.unroute("**/api/distiller/status", _mock_distiller_running)
-        distill_badge.wait_for(state="detached", timeout=5_000)
-        assert page.locator(".group-header.group-lesson .distill-badge").count() == 0
+        # 9b. Bottom-left Reviewer Persona icon opens split workspace (right: assets, left: spec-hub session),
+        #     supports switching assets and live-refreshing when a preference file changes on disk
+        pref_file = live_workbench.data_dir / "preferences" / "pref-e2e-demo.md"
+        pref_file.parent.mkdir(parents=True, exist_ok=True)
+        pref_file.write_text(
+            "---\nid: pref-e2e-demo\ntitle: E2E 偏好演示\nscope: spec, coding, lesson\n---\n\n"
+            "## 规范\n- **初始红线**：E2E_PREF_V1。\n",
+            encoding="utf-8",
+        )
+        page.click("#btn-reviewer-profile")
+        page.locator("#reviewer-asset-select").wait_for(state="visible", timeout=5_000)
+        page.locator('#terminal-tabs .term-tab[data-tab-kind="reviewer"]').wait_for(
+            state="visible", timeout=10_000
+        )
+        assert "Reviewer 人设" in (page.locator("#ws-code").inner_text() or "")
+        assert page.locator("#reviewer-asset-select option").count() >= 2
+        # Select our seeded preference asset & verify rendered preview
+        page.select_option("#reviewer-asset-select", "pref-e2e-demo")
+        page.wait_for_function(
+            "() => (document.getElementById('doc-rendered')?.innerText || '').includes('E2E_PREF_V1')",
+            timeout=5_000,
+        )
+        # Switch to a built-in prompt asset & verify preview updates
+        page.select_option("#reviewer-asset-select", "prompt:review_spec")
+        page.wait_for_function(
+            "() => (document.getElementById('doc-rendered')?.innerText || '').includes('[TASK:passed]')",
+            timeout=5_000,
+        )
+        # Switch back to preference, mutate it on disk, trigger Stop idle sync -> preview live-refreshes
+        page.select_option("#reviewer-asset-select", "pref-e2e-demo")
+        pref_file.write_text(
+            "---\nid: pref-e2e-demo\ntitle: E2E 偏好演示\nscope: spec, coding, lesson\n---\n\n"
+            "## 规范\n- **更新红线**：E2E_PREF_V2_LIVE。\n",
+            encoding="utf-8",
+        )
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            rev_sid = client.get("/api/reviewer/profile").json()["session"]["session_id"]
+            client.post(f"/api/sessions/{rev_sid}/hook", json={"hook_event_name": "Stop"})
+        page.wait_for_function(
+            "() => (document.getElementById('doc-rendered')?.innerText || '').includes('E2E_PREF_V2_LIVE')",
+            timeout=6_000,
+        )
+        page.screenshot(path=str(live_workbench.screenshots_dir / "05-reviewer-profile.png"))
+        # Clicking a Spec card seamlessly switches back to regular workspace
+        page.locator(f'.spec-card[data-slug="{live_workbench.spec_slug}"]').click()
+        page.locator("#reviewer-asset-select").wait_for(state="hidden", timeout=5_000)
 
         assert console_errors == [], f"Unexpected browser console errors: {console_errors}"
         assert page_errors == [], f"Unexpected uncaught page errors: {page_errors}"

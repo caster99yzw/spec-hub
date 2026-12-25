@@ -1,0 +1,262 @@
+"""Unit tests for Preference parsing, project overlay, scope filtering, and Review CLI."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from spec_hub.cli import main as cli_main
+from spec_hub.reviews import (
+    format_preference_index,
+    load_preferences,
+    parse_preference_file,
+)
+from spec_hub.specs import SpecService
+from spec_hub.storage.paths import get_builtin_preferences_dir, resolve_paths
+
+
+def _run_cli(data_dir: Path, *args: str) -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli_main(["--data-dir", str(data_dir), *args])
+    return code, out.getvalue(), err.getvalue()
+
+
+def _write_pref(
+    directory: Path,
+    filename: str,
+    *,
+    pref_id: str,
+    title: str,
+    scope: str,
+    body: str,
+    default_severity: str = "important",
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    fp = directory / filename
+    fp.write_text(
+        f"---\n"
+        f"id: {pref_id}\n"
+        f"title: {title}\n"
+        f"scope: {scope}\n"
+        f"default_severity: {default_severity}\n"
+        f"---\n\n"
+        f"{body}\n",
+        encoding="utf-8",
+    )
+    return fp
+
+
+class TestPreferencesAndReviewCli(unittest.TestCase):
+    def test_builtin_preferences_are_valid_and_cover_all_scopes(self) -> None:
+        builtin_dir = get_builtin_preferences_dir()
+        self.assertTrue(builtin_dir.is_dir())
+        prefs = load_preferences(builtin_dir)
+        ids = {p.id for p in prefs}
+        expected = {
+            "pref-architecture",
+            "pref-consistency",
+            "pref-code-health",
+            "pref-test-verify",
+            "pref-docs-version",
+            "pref-ux-minimalism",
+        }
+        self.assertEqual(ids, expected)
+        for pref in prefs:
+            self.assertTrue(pref.highlights, f"{pref.id} should expose concise highlights")
+            self.assertEqual(pref.origin, "global")
+
+        spec_ids = {p.id for p in load_preferences(builtin_dir, scope="spec")}
+        coding_ids = {p.id for p in load_preferences(builtin_dir, scope="coding")}
+        lesson_ids = {p.id for p in load_preferences(builtin_dir, scope="lesson")}
+        self.assertIn("pref-architecture", spec_ids)
+        self.assertNotIn("pref-code-health", spec_ids)
+        self.assertEqual(coding_ids, expected)
+        self.assertEqual(lesson_ids, {"pref-architecture", "pref-docs-version"})
+
+    def test_parse_validation_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            no_fm = root / "bad1.md"
+            no_fm.write_text("# No frontmatter\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_preference_file(no_fm)
+
+            missing_scope = root / "bad2.md"
+            missing_scope.write_text("---\nid: pref-x\ntitle: X\n---\n\nBody\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_preference_file(missing_scope)
+
+            bad_scope = root / "bad3.md"
+            bad_scope.write_text(
+                "---\nid: pref-x\ntitle: X\nscope: invalid\n---\n\nBody\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                parse_preference_file(bad_scope)
+
+            bad_id = root / "bad4.md"
+            bad_id.write_text(
+                "---\nid: BAD ID!\ntitle: X\nscope: spec\n---\n\nBody\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                parse_preference_file(bad_id)
+
+    def test_project_overlay_replaces_in_place_and_appends_new(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefs_dir = Path(td) / "preferences"
+            _write_pref(
+                prefs_dir,
+                "01-arch.md",
+                pref_id="pref-arch",
+                title="Global Arch",
+                scope="spec, coding",
+                body="## 规范\n- **第一性原理**：全局规则。",
+            )
+            _write_pref(
+                prefs_dir,
+                "02-docs.md",
+                pref_id="pref-docs",
+                title="Global Docs",
+                scope="all",
+                body="## 规范\n- **文档同步**：全局文档。",
+            )
+            _write_pref(
+                prefs_dir / "alpha",
+                "override-arch.md",
+                pref_id="pref-arch",
+                title="Alpha Arch Override",
+                scope="coding",
+                body="## 规范\n- **Alpha 架构红线**：项目覆盖。",
+            )
+            _write_pref(
+                prefs_dir / "alpha",
+                "extra-alpha.md",
+                pref_id="pref-alpha-only",
+                title="Alpha Extra",
+                scope="spec, lesson",
+                body="## 规范\n- **Alpha 专属**：附加规则。",
+            )
+
+            merged = load_preferences(prefs_dir, project="ALPHA")
+            self.assertEqual([p.id for p in merged], ["pref-arch", "pref-docs", "pref-alpha-only"])
+            self.assertEqual(merged[0].title, "Alpha Arch Override")
+            self.assertEqual(merged[0].origin, "project:alpha")
+            self.assertEqual(merged[0].scopes, ("coding",))
+            self.assertEqual(merged[1].origin, "global")
+            self.assertEqual(merged[2].origin, "project:alpha")
+
+            # After override narrowed pref-arch to coding-only, spec scope should exclude it.
+            spec_only = load_preferences(prefs_dir, project="alpha", scope="spec")
+            self.assertEqual([p.id for p in spec_only], ["pref-docs", "pref-alpha-only"])
+
+            index_text = format_preference_index(merged)
+            self.assertIn("pref-arch", index_text)
+            self.assertIn("[project:alpha]", index_text)
+            self.assertIn("Alpha 架构红线", index_text)
+
+            with self.assertRaises(ValueError):
+                load_preferences(prefs_dir, project="../escape")
+            with self.assertRaises(ValueError):
+                load_preferences(prefs_dir, scope="unknown")
+
+    def test_cli_pref_list_and_review_prompt_for_all_three_domains(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "hub-data"
+            proj_dir = root / "demo-proj"
+            proj_dir.mkdir()
+
+            paths = resolve_paths(data_dir)
+            self.assertTrue(paths.preferences_dir.is_dir())
+
+            _write_pref(
+                paths.preferences_dir,
+                "pref-architecture.md",
+                pref_id="pref-architecture",
+                title="架构红线",
+                scope="spec, coding, lesson",
+                body="## 规范\n- **重构必全删**：不留兼容层。",
+            )
+            _write_pref(
+                paths.preferences_dir,
+                "pref-code-health.md",
+                pref_id="pref-code-health",
+                title="代码健康度",
+                scope="coding",
+                body="## 规范\n- **反空壳**：不做无意义包装。",
+            )
+            _write_pref(
+                paths.preferences_dir / "demo",
+                "pref-demo.md",
+                pref_id="pref-demo-rule",
+                title="Demo 专属规则",
+                scope="spec, coding, lesson",
+                body="## 规范\n- **Demo 约束**：覆盖生效。",
+            )
+
+            service = SpecService(paths)
+            service.add_project("demo", proj_dir)
+            spec = service.new_spec("demo-feature", project_name="demo", title="Demo Feature", no_hooks=True)
+            lesson = service.create_lesson(
+                project_name="demo",
+                title="不要硬编码黑名单",
+                category="架构与规范",
+                trigger_scene="编写审查脚本时",
+                redlines="- 严禁在脚本里硬编码关键词黑白名单。",
+                pitfalls="- 硬编码导致误报。",
+                touched_paths=["demo/reviewer.py"],
+                source_spec_slug=spec["slug"],
+            )
+
+            # 1) spechub pref list --project demo --scope spec --json
+            code, stdout, stderr = _run_cli(
+                data_dir, "pref", "list", "--project", "demo", "--scope", "spec", "--json"
+            )
+            self.assertEqual(code, 0, stderr)
+            listed = json.loads(stdout)
+            self.assertEqual([p["id"] for p in listed], ["pref-architecture", "pref-demo-rule"])
+            self.assertEqual(listed[1]["origin"], "project:demo")
+
+            # 2) spechub review prompt spec <slug>
+            code, stdout, stderr = _run_cli(data_dir, "review", "prompt", "spec", spec["slug"])
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("Spec 阶段内 Review", stdout)
+            self.assertIn("[TASK:passed]", stdout)
+            self.assertIn("[TASK:review]", stdout)
+            self.assertIn("[TASK:escalated]", stdout)
+            self.assertIn("pref-demo-rule", stdout)
+            self.assertNotIn("pref-code-health", stdout)
+
+            # 3) spechub review prompt coding <slug> --phase P1 --json
+            code, stdout, stderr = _run_cli(
+                data_dir, "review", "prompt", "coding", spec["slug"], "--phase", "P1", "--json"
+            )
+            self.assertEqual(code, 0, stderr)
+            coding_payload = json.loads(stdout)
+            self.assertEqual(coding_payload["domain"], "coding")
+            self.assertEqual(coding_payload["phase"], "P1")
+            self.assertEqual(
+                [p["id"] for p in coding_payload["preferences"]],
+                ["pref-architecture", "pref-code-health", "pref-demo-rule"],
+            )
+            self.assertIn("**P1：", coding_payload["prompt"])
+            self.assertIn("[TASK:passed]", coding_payload["prompt"])
+
+            # 4) spechub review prompt lesson <LESSON-NNN>
+            code, stdout, stderr = _run_cli(data_dir, "review", "prompt", "lesson", lesson["code"])
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("Lesson 阶段内 Review", stdout)
+            self.assertIn(lesson["code"], stdout)
+            self.assertIn("pref-demo-rule", stdout)
+            self.assertIn("[TASK:escalated]", stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

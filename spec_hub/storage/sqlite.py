@@ -81,6 +81,28 @@ CREATE TABLE IF NOT EXISTS spec_claude_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_spec_claude_sessions_spec_id ON spec_claude_sessions(spec_id);
 
+CREATE TABLE IF NOT EXISTS workflow_states (
+    slug TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'spec',
+    lifecycle TEXT NOT NULL DEFAULT 'draft',
+    active_unit TEXT,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    version INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    UNIQUE(slug, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_events_slug ON workflow_events(slug, seq);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS specs_fts USING fts5(
     spec_id UNINDEXED,
     slug,

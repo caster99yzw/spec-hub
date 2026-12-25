@@ -12,6 +12,7 @@ from typing import Any
 
 from spec_hub import __version__
 from spec_hub.plugins import HookBlockedError, HookDispatcher, PluginRegistry
+from spec_hub.reviews import load_preferences
 from spec_hub.specs import SpecService
 from spec_hub.storage import resolve_paths
 from spec_hub.verifies import (
@@ -24,6 +25,9 @@ from spec_hub.verifies import (
 from spec_hub.workbench.prompts import (
     render_create_spec_prompt,
     render_implement_phase_prompt,
+    render_review_coding_prompt,
+    render_review_lesson_prompt,
+    render_review_spec_prompt,
     render_verify_case_prompt,
 )
 
@@ -338,6 +342,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_plg_test.add_argument("event")
     p_plg_test.add_argument("slug")
     p_plg_test.add_argument("--json", action="store_true", dest="as_json")
+
+    # ── pref / review ─────────────────────────────────────────
+    p_pref = sub.add_parser("pref", help="Inspect engineering review preferences (spec_hub/reviews/preferences/)")
+    p_pref_sub = p_pref.add_subparsers(dest="pref_cmd", required=True)
+
+    p_pref_list = p_pref_sub.add_parser("list", help="List active preferences with optional project overlay")
+    p_pref_list.add_argument("--project", default=None, help="Apply project overlay from preferences/<project>/")
+    p_pref_list.add_argument(
+        "--scope",
+        choices=["spec", "coding", "lesson", "all"],
+        default="all",
+        help="Filter by review scope (default: all)",
+    )
+    p_pref_list.add_argument("--json", action="store_true", dest="as_json")
+
+    p_rev = sub.add_parser("review", help="Render Review prompts for spec, coding, or lesson domains")
+    p_rev_sub = p_rev.add_subparsers(dest="review_cmd", required=True)
+
+    p_rev_prompt = p_rev_sub.add_parser("prompt", help="Render a review prompt for a spec or lesson")
+    p_rev_prompt.add_argument("domain", choices=["spec", "coding", "lesson"])
+    p_rev_prompt.add_argument("slug", help="Spec/Lesson slug or code (e.g. SPEC-047 or LESSON-002)")
+    p_rev_prompt.add_argument("--phase", default=None, help="Optional phase id (e.g. P1) for coding review")
+    p_rev_prompt.add_argument("--json", action="store_true", dest="as_json")
 
     return parser
 
@@ -856,6 +883,73 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     for r in res["results"]:
                         print(f"  [{'OK' if r['ok'] else 'FAIL'}] {r['message']}")
+                return 0
+
+        elif cmd == "pref":
+            pc = args.pref_cmd
+            if pc == "list":
+                prefs = load_preferences(
+                    paths.preferences_dir,
+                    project=args.project,
+                    scope=args.scope,
+                )
+                if as_json:
+                    _print_json([p.to_dict() for p in prefs])
+                else:
+                    if not prefs:
+                        print("No preferences found.")
+                    for p in prefs:
+                        scopes = ",".join(p.scopes)
+                        print(f"[{p.origin}] {p.id} ({scopes}) — {p.title} ({p.source_path})")
+                return 0
+
+        elif cmd == "review":
+            rc = args.review_cmd
+            if rc == "prompt":
+                domain = args.domain
+                if domain == "lesson":
+                    doc = service.show_lesson(args.slug, include_content=False)
+                    prefs = load_preferences(
+                        paths.preferences_dir,
+                        project=doc["project"],
+                        scope="lesson",
+                    )
+                    prompt = render_review_lesson_prompt(lesson=doc, preferences=prefs)
+                elif domain == "spec":
+                    doc = service.show_spec(args.slug, include_content=False)
+                    prefs = load_preferences(
+                        paths.preferences_dir,
+                        project=doc["project"],
+                        scope="spec",
+                    )
+                    prompt = render_review_spec_prompt(spec=doc, preferences=prefs)
+                else:
+                    doc = service.show_spec(args.slug, include_content=False)
+                    prefs = load_preferences(
+                        paths.preferences_dir,
+                        project=doc["project"],
+                        scope="coding",
+                    )
+                    prompt = render_review_coding_prompt(
+                        spec=doc,
+                        preferences=prefs,
+                        phase_id=args.phase,
+                    )
+
+                if as_json:
+                    _print_json(
+                        {
+                            "domain": domain,
+                            "slug": doc["slug"],
+                            "code": doc.get("code") or "",
+                            "project": doc["project"],
+                            "phase": args.phase,
+                            "preferences": [p.to_dict() for p in prefs],
+                            "prompt": prompt,
+                        }
+                    )
+                else:
+                    print(prompt)
                 return 0
 
     except HookBlockedError as exc:

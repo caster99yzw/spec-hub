@@ -211,7 +211,10 @@ def live_workbench(workbench_output_dir: Path) -> Iterator[LiveWorkbench]:
                 "### P1：多页签与状态灯\n"
                 "- 可执行 TODO：\n"
                 "  - [ ] 验证多页签零清屏切换\n"
-                "  - [ ] 验证后台 Verify 状态灯聚合\n",
+                "  - [ ] 验证后台 Verify 状态灯聚合\n\n"
+                "### P2：Workflow 收口与持久回放\n"
+                "- 可执行 TODO：\n"
+                "  - [ ] 验证全 TODO 勾选后仍触发本阶段 Review\n",
                 encoding="utf-8",
             )
             assert client.post(

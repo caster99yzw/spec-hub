@@ -316,6 +316,43 @@ class SpecRepository:
             row = self._fetch_one(conn, "s.id = ?", (existing["id"],))
         return self._to_dict(row)
 
+    def delete_lesson(self, ref: str) -> dict[str, Any]:
+        """Physically delete a LESSON record, its FTS index, and workflow rows; mark source session skipped."""
+        rec = self.get(ref)
+        if not rec:
+            raise KeyError(f"Lesson '{ref}' not found")
+        if rec.get("kind") != "lesson":
+            raise ValueError(f"Refusing to delete non-lesson spec '{rec['slug']}'")
+        lesson_id = rec["id"]
+        slug = rec["slug"]
+        with self.store.connect() as conn:
+            conn.execute(
+                """
+                UPDATE spec_claude_sessions
+                SET distill_status = 'skipped',
+                    distill_error = 'discarded_by_user',
+                    lesson_id = NULL
+                WHERE lesson_id = ?
+                """,
+                (lesson_id,),
+            )
+            if rec.get("source_spec_id") and rec.get("source_session_id"):
+                conn.execute(
+                    """
+                    UPDATE spec_claude_sessions
+                    SET distill_status = 'skipped',
+                        distill_error = 'discarded_by_user',
+                        lesson_id = NULL
+                    WHERE spec_id = ? AND claude_session_id = ?
+                    """,
+                    (rec["source_spec_id"], rec["source_session_id"]),
+                )
+            conn.execute("DELETE FROM specs_fts WHERE spec_id = ?", (lesson_id,))
+            conn.execute("DELETE FROM workflow_states WHERE slug = ?", (slug,))
+            conn.execute("DELETE FROM workflow_events WHERE slug = ?", (slug,))
+            conn.execute("DELETE FROM specs WHERE id = ?", (lesson_id,))
+        return rec
+
     def merge_ext_data(
         self,
         slug: str,

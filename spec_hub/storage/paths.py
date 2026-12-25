@@ -10,6 +10,7 @@ from pathlib import Path
 @dataclass(frozen=True)
 class HubPaths:
     data_dir: Path
+    preferences_dir_override: Path | None = None
 
     @property
     def db_path(self) -> Path:
@@ -28,6 +29,12 @@ class HubPaths:
         return self.data_dir / "lessons"
 
     @property
+    def preferences_dir(self) -> Path:
+        if self.preferences_dir_override is not None:
+            return self.preferences_dir_override
+        return get_builtin_preferences_dir()
+
+    @property
     def plugins_file(self) -> Path:
         return self.data_dir / "plugins.json"
 
@@ -40,6 +47,7 @@ class HubPaths:
         self.specs_dir.mkdir(parents=True, exist_ok=True)
         self.archive_dir.mkdir(parents=True, exist_ok=True)
         self.lessons_dir.mkdir(parents=True, exist_ok=True)
+        self.preferences_dir.mkdir(parents=True, exist_ok=True)
         self.plugins_dir.mkdir(parents=True, exist_ok=True)
 
 
@@ -47,7 +55,15 @@ def get_repo_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
-def resolve_paths(data_dir: str | Path | None = None) -> HubPaths:
+def get_builtin_preferences_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "reviews" / "preferences"
+
+
+def resolve_paths(
+    data_dir: str | Path | None = None,
+    *,
+    preferences_dir: str | Path | None = None,
+) -> HubPaths:
     if data_dir is not None:
         resolved = Path(data_dir).expanduser().resolve()
     else:
@@ -57,6 +73,18 @@ def resolve_paths(data_dir: str | Path | None = None) -> HubPaths:
             if env_dir
             else get_repo_root() / "data"
         )
-    paths = HubPaths(data_dir=resolved)
+
+    if preferences_dir is not None:
+        resolved_prefs: Path | None = Path(preferences_dir).expanduser().resolve()
+    else:
+        env_prefs = os.environ.get("SPECHUB_PREFERENCES_DIR")
+        if env_prefs:
+            resolved_prefs = Path(env_prefs).expanduser().resolve()
+        elif data_dir is not None or os.environ.get("SPECHUB_DATA_DIR"):
+            resolved_prefs = resolved / "preferences"
+        else:
+            resolved_prefs = None
+
+    paths = HubPaths(data_dir=resolved, preferences_dir_override=resolved_prefs)
     paths.ensure_dirs()
     return paths

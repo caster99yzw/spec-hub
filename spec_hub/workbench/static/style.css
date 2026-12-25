@@ -179,19 +179,8 @@ html, body {
 .group-header.group-saved { border-left-color: var(--accent); }
 .group-header.group-in_progress { border-left-color: var(--green); }
 .group-header.group-archived { border-left-color: var(--slate); color: var(--text-2); }
-.group-header.group-lesson { border-left-color: #c084fc; color: var(--text-2); }
-.distill-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: 6px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
-  color: #d8b4fe;
-  background: rgba(192, 132, 252, 0.14);
-}
+.group-header.group-lesson_distilling { border-left-color: #c084fc; }
+.group-header.group-lesson { border-left-color: #9333ea; color: var(--text-2); }
 
 .group-title-left { display: flex; align-items: center; gap: 7px; }
 .group-count {
@@ -477,6 +466,55 @@ html, body {
   box-shadow: 0 0 0 3px rgba(94, 139, 255, 0.25);
 }
 
+.wf-status-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wf-pill {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.wf-pill-task-exec,
+.wf-pill-task-review,
+.wf-pill-sess-running {
+  color: var(--accent-bright);
+  border-color: rgba(94, 139, 255, 0.35);
+  background: var(--accent-bg);
+}
+.wf-pill-task-passed {
+  color: var(--green);
+  border-color: rgba(63, 209, 139, 0.35);
+  background: var(--green-bg);
+}
+.wf-pill-task-escalated,
+.wf-pill-task-max_rounds,
+.wf-pill-task-interrupted,
+.wf-pill-sess-waiting {
+  color: var(--amber);
+  border-color: rgba(245, 179, 66, 0.35);
+  background: var(--amber-bg);
+}
+.wf-gate-note {
+  font-size: 11.5px;
+  color: var(--text-2);
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wf-gate-note-warn {
+  color: var(--amber);
+}
+
 .step-line {
   width: 22px;
   height: 1.5px;
@@ -496,6 +534,7 @@ html, body {
 
 .feedback-banner { padding: 8px 16px; font-size: 13px; border-bottom: 1px solid var(--border-subtle); }
 .feedback-banner.info { background: var(--accent-bg); color: var(--accent-bright); }
+.feedback-banner.ok { background: var(--green-bg); color: var(--green); }
 .feedback-banner.warn { background: var(--amber-bg); color: var(--amber); }
 .feedback-banner.error { background: var(--red-bg); color: var(--red); }
 
@@ -602,10 +641,47 @@ html, body {
   color: var(--red);
 }
 
-.pane-title-group { display: flex; align-items: center; gap: 10px; }
+.pane-title-group { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
 .pane-tools { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
-.mini-seg { display: inline-flex; background: var(--bg-2); border-radius: 5px; padding: 2px; border: 1px solid var(--border-subtle); }
+.reviewer-asset-select {
+  appearance: auto;
+  height: 28px;
+  width: auto;
+  min-width: 200px;
+  max-width: min(360px, 100%);
+  padding: 0 10px;
+  font-size: 12.5px;
+  font-family: inherit;
+  line-height: 26px;
+  color: var(--text-1);
+  background: var(--bg-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  outline: none;
+  cursor: pointer;
+  color-scheme: dark;
+}
+.reviewer-asset-select:hover {
+  background: var(--bg-hover);
+  border-color: rgba(94, 139, 255, 0.45);
+}
+.reviewer-asset-select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(94, 139, 255, 0.16);
+}
+.reviewer-asset-select optgroup,
+.reviewer-asset-select option {
+  background: var(--bg-1);
+  color: var(--text-1);
+}
+.icon-btn.active {
+  background: var(--accent-bg);
+  color: var(--accent-bright);
+  border-color: rgba(94, 139, 255, 0.45);
+}
+
+.mini-seg { display: inline-flex; flex-shrink: 0; background: var(--bg-2); border-radius: 5px; padding: 2px; border: 1px solid var(--border-subtle); }
 .mini-seg-btn { border: none; background: transparent; color: var(--text-3); font-size: 12px; padding: 2px 9px; border-radius: 4px; cursor: pointer; }
 .mini-seg-btn.active { background: var(--bg-3); color: var(--text-1); }
 

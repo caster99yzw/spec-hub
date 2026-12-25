@@ -71,6 +71,45 @@ def launch_desktop(paths: HubPaths | None = None, *, port: int = 8770) -> int:
 
     _wait_for_health(f"{base_url}/api/health", timeout=10.0)
 
+    allow_close = {"ok": False}
+
+    def _request_close_confirm() -> bool:
+        if allow_close["ok"]:
+            return True
+        try:
+            in_progress = app.state.service.list_specs(status="in_progress", kind="spec", sync=False)
+            distilling = app.state.service.list_specs(status="draft", kind="lesson", sync=False)
+        except Exception:
+            return True
+        if not in_progress and not distilling:
+            return True
+        items = [
+            f"开发中 · {s['code']} {s['title']}" for s in in_progress
+        ] + [
+            f"提炼中 · {l['code']} {l['title']}" for l in distilling
+        ]
+        try:
+            import json as _json
+
+            payload_js = _json.dumps(items, ensure_ascii=False)
+            # Defer into the WebView dark modal instead of showing a native Win32 white MessageBox
+            threading.Thread(
+                target=lambda: window.evaluate_js(
+                    f"window.__showCloseConfirmModal && window.__showCloseConfirmModal({payload_js});"
+                ),
+                daemon=True,
+            ).start()
+            return False
+        except Exception:
+            return True
+
+    def _confirm_app_close() -> None:
+        allow_close["ok"] = True
+        try:
+            window.destroy()
+        except Exception:
+            server.should_exit = True
+
     def _on_closed() -> None:
         try:
             app.state.sessions.close_all()
@@ -96,6 +135,8 @@ def launch_desktop(paths: HubPaths | None = None, *, port: int = 8770) -> int:
 
     icon_path = str(BUNDLED_ICON_PATH.resolve()) if BUNDLED_ICON_PATH.is_file() else None
     app.state.pick_directory = _pick_directory
+    app.state.confirm_app_close = _confirm_app_close
+    window.events.closing += _request_close_confirm
     window.events.closed += _on_closed
     webview.start(
         gui="edgechromium" if sys.platform == "win32" else None,

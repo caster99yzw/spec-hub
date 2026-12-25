@@ -40,6 +40,8 @@ _CLAUDE_HOOK_EVENTS = (
     "PostToolUse",
     "PermissionRequest",
     "Notification",
+    "SubagentStart",
+    "SubagentStop",
     "Stop",
     "SessionEnd",
 )
@@ -248,9 +250,9 @@ class ClaudeSession:
     session_id: str
     spec_id: int | None
     spec_slug: str | None
-    project_id: int
+    project_id: int | None
     project_name: str
-    mode: str  # create | implement | verify | chat
+    mode: str  # create | implement | verify | chat | reviewer
     cwd: str
     command: str
     pty: Any
@@ -266,6 +268,7 @@ class ClaudeSession:
     status: str = "running"
     hook_driven: bool = False
     active_tool: str | None = None
+    active_subagents: set[str] = field(default_factory=set)
     last_hook_event: str | None = None
     hook_settings_file: str | None = None
     stop_report_reminded: bool = False
@@ -292,6 +295,11 @@ class ClaudeSession:
     def is_side_tab(self) -> bool:
         """True for extra per-spec tabs (`verify`, `chat`) that never overwrite the main session."""
         return self.mode in ("verify", "chat")
+
+    @property
+    def has_active_subagents(self) -> bool:
+        with self.lock:
+            return bool(self.active_subagents)
 
     def _broadcast(self, event: dict[str, Any] | None) -> None:
         with self.lock:
@@ -335,6 +343,7 @@ class ClaudeSession:
         real_sid = str(payload.get("session_id") or "").strip() or None
         transcript = str(payload.get("transcript_path") or "").strip() or None
         tool_name = str(payload.get("tool_name") or "").strip() or None
+        agent_id = str(payload.get("agent_id") or payload.get("subagent_id") or "").strip() or None
         notif_type = str(payload.get("notification_type") or "").strip().lower()
         end_reason = str(payload.get("reason") or "").strip().lower()
 
@@ -356,6 +365,7 @@ class ClaudeSession:
             if event_name == "SessionStart":
                 self.status = "idle"
                 self.active_tool = None
+                self.active_subagents.clear()
             elif event_name == "UserPromptSubmit":
                 self.status = "running"
                 self.active_tool = None
@@ -365,6 +375,14 @@ class ClaudeSession:
             elif event_name == "PostToolUse":
                 self.status = "running"
                 self.active_tool = None
+            elif event_name == "SubagentStart":
+                self.active_subagents.add(agent_id or f"anon-{len(self.active_subagents) + 1}")
+                self.status = "running"
+            elif event_name == "SubagentStop":
+                if agent_id:
+                    self.active_subagents.discard(agent_id)
+                elif self.active_subagents:
+                    self.active_subagents.pop()
             elif event_name == "PermissionRequest":
                 self.status = "waiting"
                 self.active_tool = tool_name
@@ -401,7 +419,8 @@ class ClaudeSession:
                             ),
                         }
                 if not report_missing:
-                    self.status = "idle"
+                    # Keep session running while background subagents are still active.
+                    self.status = "running" if self.active_subagents else "idle"
                 self.active_tool = None
             elif event_name == "SessionEnd":
                 # Interactive `/clear` or `/resume` fires SessionEnd while the PTY
@@ -417,6 +436,7 @@ class ClaudeSession:
                 else:
                     self.status = "exited"
                 self.active_tool = None
+                self.active_subagents.clear()
 
             new_status = self.status
             cur_tool = self.active_tool
@@ -576,14 +596,17 @@ class SessionManager:
         store: SQLiteStore,
         *,
         on_session_end: Callable[[int, str], None] | None = None,
+        on_session_stop: Callable[[ClaudeSession, dict[str, Any]], None] | None = None,
     ) -> None:
         self.store = store
         self.on_session_end = on_session_end
+        self.on_session_stop = on_session_stop
         self._sessions: dict[str, ClaudeSession] = {}
         self._spec_session_index: dict[str, str] = {}
         self._spec_side_sessions: dict[str, list[str]] = {}
         self._lock = threading.Lock()
         self.server_base_url: str | None = None
+        self._shutting_down = False
         self._snapshot_stop = threading.Event()
         self._snapshot_thread = threading.Thread(
             target=self._snapshot_loop,
@@ -629,6 +652,7 @@ class SessionManager:
                     real_sid,
                     session.spec_slug,
                     persist_to_spec=persist_to_spec,
+                    mode=session.mode,
                 )
                 if session.spec_id is not None:
                     self._record_spec_claude_session(
@@ -666,12 +690,14 @@ class SessionManager:
         session_id: str,
         claude_session_id: str | None,
         spec_id: int | None,
-        project_id: int,
+        project_id: int | None,
         mode: str,
         label: str,
         cwd: str,
         output_dir: str | None = None,
     ) -> None:
+        if project_id is None or mode == "reviewer":
+            return
         with self.store.connect() as conn:
             conn.execute(
                 """
@@ -730,6 +756,51 @@ class SessionManager:
                 (spec_id,),
             )
 
+    def _reviewer_state_path(self) -> Path:
+        return self.store.paths.data_dir / "reviewer_state.json"
+
+    def get_saved_reviewer_session_id(self) -> str | None:
+        """Read persisted Reviewer Persona Claude session UUID from `data/reviewer_state.json`."""
+        p = self._reviewer_state_path()
+        if not p.is_file():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                csid = str(data.get("claude_session_id") or "").strip()
+                return csid or None
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
+
+    def save_reviewer_session_id(self, claude_session_id: str | None) -> None:
+        """Persist Reviewer Persona Claude session UUID independently of `specs` table."""
+        p = self._reviewer_state_path()
+        csid = (claude_session_id or "").strip()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(
+                json.dumps(
+                    {
+                        "claude_session_id": csid or None,
+                        "updated_at": utc_now_iso(),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def resolve_resumable_reviewer_session_id(self, cwd: str) -> str | None:
+        """Return saved Reviewer Claude session UUID only if its transcript actually exists on disk."""
+        saved = self.get_saved_reviewer_session_id()
+        if saved and _claude_session_transcript_exists(saved, cwd=cwd):
+            return saved
+        return None
+
     def _record_claude_session_id(
         self,
         session_id: str,
@@ -737,17 +808,20 @@ class SessionManager:
         spec_slug: str | None,
         *,
         persist_to_spec: bool = False,
+        mode: str | None = None,
     ) -> None:
         with self.store.connect() as conn:
             conn.execute(
                 "UPDATE sessions SET claude_session_id = ? WHERE id = ?",
                 (claude_session_id, session_id),
             )
-            if persist_to_spec and spec_slug:
+            if persist_to_spec and spec_slug and mode != "reviewer":
                 conn.execute(
                     "UPDATE specs SET claude_session_id = ? WHERE slug = ?",
                     (claude_session_id, spec_slug),
                 )
+        if persist_to_spec and mode == "reviewer":
+            self.save_reviewer_session_id(claude_session_id)
 
     def _record_spec_claude_session(
         self,
@@ -793,6 +867,14 @@ class SessionManager:
             return
         try:
             self.on_session_end(spec_id, claude_session_id)
+        except Exception:
+            pass
+
+    def _notify_session_stop(self, session: ClaudeSession, payload: dict[str, Any]) -> None:
+        if self.on_session_stop is None or session.is_side_tab:
+            return
+        try:
+            self.on_session_stop(session, payload)
         except Exception:
             pass
 
@@ -879,9 +961,22 @@ class SessionManager:
                         csid,
                         session.spec_slug,
                         persist_to_spec=persist_to_spec,
+                        mode=session.mode,
                     )
                 if event_name == "SessionEnd":
-                    self._notify_session_end(session.spec_id, csid)
+                    end_reason = str(payload.get("reason") or "").strip().lower()
+                    # Only trigger distillation on explicit `/clear` (switching to a fresh session);
+                    # normal exit/shutdown is handled by spec archive/done so closing the app never
+                    # spuriously spawns a distilling lesson card.
+                    if end_reason == "clear" and not self._shutting_down:
+                        self._notify_session_end(session.spec_id, csid)
+            if (
+                event_name == "Stop"
+                and not session.is_side_tab
+                and result.get("status") == "idle"
+                and "hook_output" not in result
+            ):
+                self._notify_session_stop(session, payload)
         except Exception:
             pass
         return {"ok": True, **result}
@@ -889,7 +984,7 @@ class SessionManager:
     def start_session(
         self,
         *,
-        project_id: int,
+        project_id: int | None,
         project_name: str,
         cwd: str,
         mode: str = "implement",
@@ -942,6 +1037,8 @@ class SessionManager:
                     )
                     else None
                 )
+            elif resume and mode == "reviewer":
+                resumable_sid = self.resolve_resumable_reviewer_session_id(cwd)
             elif resume and not is_side_tab:
                 resumable_sid = self.resolve_resumable_claude_session_id(
                     spec_id=spec_id,
@@ -1126,7 +1223,6 @@ class SessionManager:
                         mode=session.mode,
                         cwd=session.cwd,
                     )
-                    self._notify_session_end(session.spec_id, session.claude_session_id)
                 if (
                     not session.is_side_tab
                     and session.spec_slug
@@ -1138,6 +1234,7 @@ class SessionManager:
                         session.claude_session_id,
                         session.spec_slug,
                         persist_to_spec=True,
+                        mode=session.mode,
                     )
             except Exception:
                 pass
@@ -1352,6 +1449,7 @@ class SessionManager:
         return True
 
     def close_all(self) -> None:
+        self._shutting_down = True
         self._snapshot_stop.set()
         try:
             self.snapshot_all_sessions(force_persist=True)

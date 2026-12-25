@@ -5,6 +5,7 @@ const STATUS_GROUPS = [
   { key: "saved", label: "创建" },
   { key: "in_progress", label: "开发中" },
   { key: "archived", label: "归档" },
+  { key: "lesson_distilling", label: "提炼中" },
   { key: "lesson", label: "教训" },
 ];
 
@@ -18,7 +19,7 @@ const state = {
   showAgent: false,
   showDoc: true,
   docMode: "rendered",
-  collapsedGroups: { archived: true },
+  collapsedGroups: { archived: true, lesson: true },
   termPool: {},
   termResizeObserver: null,
   activeSessionId: null,
@@ -37,6 +38,13 @@ const state = {
   paletteItems: [],
   paletteIndex: 0,
   distillTasks: [],
+  workspaceMode: "spec", // "spec" | "reviewer"
+  reviewerProfile: {
+    repoRoot: "",
+    assets: [],
+    selectedAssetId: null,
+    session: null,
+  },
 };
 
 function getSpecSessions(sp) {
@@ -184,14 +192,36 @@ function applyPaneVisibility({ showAgent, showDoc }) {
     docBtn.setAttribute("aria-pressed", String(state.showDoc));
   }
   if (state.showAgent) {
-    setTimeout(fitTerminal, 30);
+    scheduleFitTerminal();
   }
 }
 
+function isAgentDisabledForSpec(sp) {
+  if (!sp) return true;
+  if (sp.status === "archived" || sp.status === "done") return true;
+  if (sp.kind === "lesson" && sp.status !== "draft" && sp.status !== "in_progress") return true;
+  return false;
+}
+
 async function toggleAgentPane() {
+  if (state.workspaceMode === "reviewer") {
+    if (state.showAgent) {
+      applyPaneVisibility({ showAgent: false, showDoc: true });
+      return;
+    }
+    applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
+    const sess = state.reviewerProfile.session;
+    if (sess && sess.status !== "exited") {
+      renderReviewerTerminalTabs();
+      attachTerminal(sess.session_id);
+    } else {
+      await ensureReviewerSession();
+    }
+    return;
+  }
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
-  if (sp.kind === "lesson" || sp.status === "archived" || sp.status === "done") return;
+  if (isAgentDisabledForSpec(sp)) return;
 
   if (state.showAgent) {
     // Closing Agent falls back to Doc-only
@@ -218,9 +248,18 @@ async function toggleAgentPane() {
 }
 
 function toggleDocPane() {
+  if (state.workspaceMode === "reviewer") {
+    if (state.showDoc) {
+      if (!state.showAgent) return;
+      applyPaneVisibility({ showAgent: true, showDoc: false });
+    } else {
+      applyPaneVisibility({ showAgent: state.showAgent, showDoc: true });
+    }
+    return;
+  }
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
-  const isReadOnly = sp.kind === "lesson" || sp.status === "archived" || sp.status === "done";
+  const isReadOnly = sp.status === "archived" || sp.status === "done";
   if (isReadOnly) return;
 
   if (state.showDoc) {
@@ -406,14 +445,21 @@ async function loadAndRenderPlugins() {
     const delBtn = document.createElement("button");
     delBtn.className = "btn btn-danger btn-sm";
     delBtn.textContent = "卸载";
-    delBtn.addEventListener("click", async () => {
-      if (!confirm(`确定卸载插件「${p.name}」？`)) return;
-      try {
-        await api(`/api/plugins/${encodeURIComponent(p.name)}`, { method: "DELETE" });
-        await loadAndRenderPlugins();
-      } catch (err) {
-        showBanner(err.message, "error");
-      }
+    delBtn.addEventListener("click", () => {
+      openGateModal({
+        title: "卸载插件",
+        subtitle: `确定卸载插件「${p.name}」？`,
+        issues: [],
+        forceLabel: "卸载",
+        onForce: async () => {
+          try {
+            await api(`/api/plugins/${encodeURIComponent(p.name)}`, { method: "DELETE" });
+            await loadAndRenderPlugins();
+          } catch (err) {
+            showBanner(err.message, "error");
+          }
+        },
+      });
     });
 
     actions.appendChild(toggleBtn);
@@ -486,68 +532,82 @@ function renderProjectsManageList() {
     const renameBtn = document.createElement("button");
     renameBtn.className = "btn btn-ghost btn-sm";
     renameBtn.textContent = "重命名";
-    renameBtn.addEventListener("click", async () => {
-      const nextName = prompt(`修改项目名称（原名：${p.name}）：`, p.name);
-      if (nextName === null) return;
-      const trimmed = nextName.trim();
-      if (!trimmed || trimmed === p.name) return;
-      try {
-        await api(`/api/projects/${encodeURIComponent(p.name)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ name: trimmed }),
-        });
-        if (state.selectedProject === p.name) {
-          state.selectedProject = trimmed;
-        }
-        if (state.selectedSpec && state.selectedSpec.project === p.name) {
-          state.selectedSpec.project = trimmed;
-        }
-        await loadProjects();
-        await loadSpecs();
-        showBanner(`项目已重命名为「${trimmed}」`, "info");
-      } catch (err) {
-        showBanner(err.message, "error");
-      }
+    renameBtn.addEventListener("click", () => {
+      openGateModal({
+        title: "重命名项目",
+        subtitle: `原名称：${p.name}`,
+        issues: [],
+        inputValue: p.name,
+        inputPlaceholder: "输入新的项目名称",
+        forceLabel: "保存",
+        forceVariant: "primary",
+        onForce: async (nextName) => {
+          const trimmed = (nextName || "").trim();
+          if (!trimmed || trimmed === p.name) return;
+          try {
+            await api(`/api/projects/${encodeURIComponent(p.name)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ name: trimmed }),
+            });
+            if (state.selectedProject === p.name) {
+              state.selectedProject = trimmed;
+            }
+            if (state.selectedSpec && state.selectedSpec.project === p.name) {
+              state.selectedSpec.project = trimmed;
+            }
+            await loadProjects();
+            await loadSpecs();
+            showBanner(`项目已重命名为「${trimmed}」`, "info");
+          } catch (err) {
+            showBanner(err.message, "error");
+          }
+        },
+      });
     });
 
     const delBtn = document.createElement("button");
     delBtn.className = "btn btn-danger btn-sm";
     delBtn.textContent = "删除";
-    delBtn.addEventListener("click", async () => {
-      if (!confirm(`确定从 Spec Hub 中移除项目「${p.name}」及其 ${p.spec_count} 条索引记录？（不会删除磁盘源码和文档）`)) {
-        return;
-      }
-      try {
-        const projectSessionIds = new Set();
-        for (const s of state.specs) {
-          for (const sess of getSpecSessions(s)) {
-            if ((s.project === p.name || sess.project === p.name) && sess.session_id) {
-              projectSessionIds.add(sess.session_id);
+    delBtn.addEventListener("click", () => {
+      openGateModal({
+        title: "移除项目",
+        subtitle: `确定从 Spec Hub 中移除项目「${p.name}」及其 ${p.spec_count} 条索引记录？（不会删除磁盘源码和文档）`,
+        issues: [],
+        forceLabel: "移除",
+        onForce: async () => {
+          try {
+            const projectSessionIds = new Set();
+            for (const s of state.specs) {
+              for (const sess of getSpecSessions(s)) {
+                if ((s.project === p.name || sess.project === p.name) && sess.session_id) {
+                  projectSessionIds.add(sess.session_id);
+                }
+              }
             }
-          }
-        }
-        if (state.selectedSpec) {
-          for (const sess of getSpecSessions(state.selectedSpec)) {
-            if ((state.selectedSpec.project === p.name || sess.project === p.name) && sess.session_id) {
-              projectSessionIds.add(sess.session_id);
+            if (state.selectedSpec) {
+              for (const sess of getSpecSessions(state.selectedSpec)) {
+                if ((state.selectedSpec.project === p.name || sess.project === p.name) && sess.session_id) {
+                  projectSessionIds.add(sess.session_id);
+                }
+              }
             }
+            await api(`/api/projects/${encodeURIComponent(p.name)}`, { method: "DELETE" });
+            for (const sid of projectSessionIds) {
+              disposeTerminal(sid);
+            }
+            if (state.selectedSpec && state.selectedSpec.project === p.name) {
+              state.selectedSlug = null;
+              state.selectedSpec = null;
+              detachTerminal();
+              renderWorkspace();
+            }
+            await loadProjects();
+            await loadSpecs();
+          } catch (err) {
+            showBanner(err.message, "error");
           }
-        }
-        await api(`/api/projects/${encodeURIComponent(p.name)}`, { method: "DELETE" });
-        for (const sid of projectSessionIds) {
-          disposeTerminal(sid);
-        }
-        if (state.selectedSpec && state.selectedSpec.project === p.name) {
-          state.selectedSlug = null;
-          state.selectedSpec = null;
-          detachTerminal();
-          renderWorkspace();
-        }
-        await loadProjects();
-        await loadSpecs();
-      } catch (err) {
-        showBanner(err.message, "error");
-      }
+        },
+      });
     });
 
     actions.appendChild(renameBtn);
@@ -638,13 +698,8 @@ async function loadSpecs({ syncSelected = false } = {}) {
   params.set("kind", "all");
   if (state.selectedProject) params.set("project", state.selectedProject);
   if (q) params.set("q", q);
-  const [specsRes, distillRes] = await Promise.all([
-    api(`/api/specs?${params.toString()}`),
-    api("/api/distiller/status").catch(() => ({ active_count: 0, tasks: [] })),
-  ]);
+  const specsRes = await api(`/api/specs?${params.toString()}`);
   state.specs = specsRes;
-  state.distillTasks = Array.isArray(distillRes && distillRes.tasks) ? distillRes.tasks : [];
-  scheduleFastDistillPoll();
 
   const activeCount = state.specs.reduce(
     (sum, s) => sum + getSpecSessions(s).filter((sess) => sess.status !== "exited").length,
@@ -662,20 +717,6 @@ async function loadSpecs({ syncSelected = false } = {}) {
 
 let isSyncingAll = false;
 let idleSyncTimer = null;
-let fastDistillPollTimer = null;
-
-function scheduleFastDistillPoll() {
-  if (fastDistillPollTimer) {
-    clearTimeout(fastDistillPollTimer);
-    fastDistillPollTimer = null;
-  }
-  if (state.distillTasks.length > 0 && !document.hidden) {
-    fastDistillPollTimer = setTimeout(() => {
-      fastDistillPollTimer = null;
-      syncAllData();
-    }, 1500);
-  }
-}
 
 async function syncAllData({ refreshProjects = false } = {}) {
   if (isSyncingAll) return;
@@ -684,7 +725,10 @@ async function syncAllData({ refreshProjects = false } = {}) {
     if (refreshProjects) {
       await loadProjects({ background: true });
     }
-    await loadSpecs({ syncSelected: true });
+    await loadSpecs({ syncSelected: state.workspaceMode === "spec" });
+    if (state.workspaceMode === "reviewer") {
+      await refreshReviewerProfile({ preserveScroll: true });
+    }
   } catch {
     // Background polling failures are silent so active work is never interrupted
   } finally {
@@ -706,10 +750,17 @@ function renderSpecGroups() {
   const isSearching = document.getElementById("search-input").value.trim().length > 0;
 
   for (const grp of STATUS_GROUPS) {
-    // Separate LESSON items into their own group; merge legacy 'done' specs into 'archived'
+    // Separate LESSON items into "提炼中" (draft/in_progress) and "教训" (saved/done/archived)
     const items = state.specs.filter((s) => {
-      if (grp.key === "lesson") return s.kind === "lesson";
-      if (s.kind === "lesson") return false;
+      if (grp.key === "lesson_distilling") {
+        return s.kind === "lesson" && (s.status === "draft" || s.status === "in_progress");
+      }
+      if (grp.key === "lesson") {
+        return s.kind === "lesson" && s.status === "saved";
+      }
+      if (s.kind === "lesson") {
+        return grp.key === "archived" && (s.status === "archived" || s.status === "done");
+      }
       return grp.key === "archived"
         ? s.status === "archived" || s.status === "done"
         : s.status === grp.key;
@@ -717,22 +768,11 @@ function renderSpecGroups() {
     const block = document.createElement("div");
     block.className = "group-block";
 
-    const isLessonGroup = grp.key === "lesson";
-    const pendingLessons = isLessonGroup
-      ? state.distillTasks.filter(
-          (t) => !state.selectedProject || t.project === state.selectedProject
-        )
-      : [];
-
     const collapsed = isSearching ? false : !!state.collapsedGroups[grp.key];
     const header = document.createElement("div");
     header.className = `group-header group-${grp.key}`;
-    const pendingBadge =
-      pendingLessons.length > 0
-        ? `<span class="distill-badge"><span class="status-dot dot-running"></span>提炼中</span>`
-        : "";
     header.innerHTML = `
-      <span class="group-title-left"><span>${collapsed ? "▸" : "▾"}</span><span>${grp.label}</span>${pendingBadge}</span>
+      <span class="group-title-left"><span>${collapsed ? "▸" : "▾"}</span><span>${grp.label}</span></span>
       <span class="group-count">${items.length}</span>
     `;
     header.addEventListener("click", () => {
@@ -831,6 +871,12 @@ async function restoreVerifySessionsForSpec(sp, { showAgentIfRestored = false } 
 }
 
 async function selectSpec(slug) {
+  state.workspaceMode = "spec";
+  const reviewerBtn = document.getElementById("btn-reviewer-profile");
+  if (reviewerBtn) reviewerBtn.classList.remove("active");
+  const assetSelect = document.getElementById("reviewer-asset-select");
+  if (assetSelect) assetSelect.classList.add("hidden");
+
   state.selectedSlug = slug;
   state.selectedPhaseId = null;
   const sp = await api(`/api/specs/${encodeURIComponent(slug)}`);
@@ -841,9 +887,13 @@ async function selectSpec(slug) {
   const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
   let restoredMain = false;
 
-  if (!hasLiveSession && sp.kind !== "lesson") {
-    const isDraft = sp.status === "draft";
-    const shouldResumeMain = isDraft || (sp.status === "in_progress" && !!sp.claude_session_id);
+  if (!hasLiveSession) {
+    const isLesson = sp.kind === "lesson";
+    const isDraft = !isLesson && sp.status === "draft";
+    const shouldResumeMain =
+      (isLesson && (sp.status === "draft" || sp.status === "in_progress")) ||
+      isDraft ||
+      (sp.status === "in_progress" && !!sp.claude_session_id);
     if (shouldResumeMain) {
       try {
         const dims = estimateTerminalDims();
@@ -851,17 +901,21 @@ async function selectSpec(slug) {
           method: "POST",
           body: JSON.stringify({ resume: true, ...dims }),
         });
-        if (state.selectedSlug === sp.slug) {
+        if (state.workspaceMode === "spec" && state.selectedSlug === sp.slug) {
           upsertSpecSession(state.selectedSpec, sess);
           state.activeTabBySpec[sp.slug] = "main";
           renderTerminalTabs();
-          applyPaneVisibility({ showAgent: true, showDoc: isDraft });
+          applyPaneVisibility({ showAgent: true, showDoc: isDraft || isLesson });
           attachTerminal(sess.session_id);
-          restoredMain = isDraft ? !!sess.resumed : true;
+          restoredMain = isDraft || isLesson ? !!sess.resumed : true;
         }
       } catch (err) {
         showBanner(
-          isDraft ? `启动草稿 Claude 失败: ${err.message}` : `自动恢复会话失败: ${err.message}`,
+          isDraft
+            ? `启动草稿 Claude 失败: ${err.message}`
+            : isLesson
+              ? `启动 Lesson Claude 失败: ${err.message}`
+              : `自动恢复会话失败: ${err.message}`,
           "warn"
         );
       }
@@ -951,16 +1005,26 @@ function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
   if (isLesson) {
     stageBtn.className = "btn btn-primary hidden";
     stageBtn.dataset.action = "";
-    quickArchiveBtn.classList.add("hidden");
+    if (sp.status === "draft" || sp.status === "in_progress") {
+      quickArchiveBtn.textContent = "丢弃";
+      quickArchiveBtn.title = "物理删除此提炼中的教训";
+      quickArchiveBtn.classList.remove("hidden");
+    } else {
+      quickArchiveBtn.classList.add("hidden");
+    }
   } else if (sp.status === "draft") {
     stageBtn.textContent = "保存";
     stageBtn.className = "btn btn-primary";
     stageBtn.dataset.action = "save";
+    quickArchiveBtn.textContent = "强制归档";
+    quickArchiveBtn.title = "跳过归档门禁直接归档此 Spec";
     quickArchiveBtn.classList.remove("hidden");
   } else if (sp.status === "saved") {
     stageBtn.textContent = "开始执行";
     stageBtn.className = "btn btn-primary";
     stageBtn.dataset.action = "implement";
+    quickArchiveBtn.textContent = "强制归档";
+    quickArchiveBtn.title = "跳过归档门禁直接归档此 Spec";
     quickArchiveBtn.classList.remove("hidden");
   } else if (sp.status === "in_progress") {
     stageBtn.textContent = "归档";
@@ -988,11 +1052,9 @@ function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
   renderMarkdown(sp.content || "", { preserveScroll, slug: sp.slug });
   renderPhasesBar(sp);
 
-  const hideAgentActions = isLesson || sp.status === "archived" || sp.status === "done";
+  const hideAgentActions = isAgentDisabledForSpec(sp);
   const agentToggleBtn = document.getElementById("btn-toggle-agent");
   if (agentToggleBtn) agentToggleBtn.classList.toggle("hidden", hideAgentActions);
-  const enhanceBtn = document.getElementById("btn-enhance-spec");
-  if (enhanceBtn) enhanceBtn.classList.toggle("hidden", hideAgentActions);
 }
 
 function specSummaryChanged(cur, summary) {
@@ -1010,6 +1072,9 @@ function specSummaryChanged(cur, summary) {
     return true;
   }
   if (JSON.stringify(cur.phases || []) !== JSON.stringify(summary.phases || [])) {
+    return true;
+  }
+  if (JSON.stringify(cur.workflow || null) !== JSON.stringify(summary.workflow || null)) {
     return true;
   }
   return false;
@@ -1074,6 +1139,12 @@ function renderWorkspace() {
   const sp = state.selectedSpec;
   renderWorkspaceMetadataAndDoc(sp, { preserveScroll: false });
 
+  if (isAgentDisabledForSpec(sp)) {
+    detachTerminal();
+    applyPaneVisibility({ showAgent: false, showDoc: true });
+    return;
+  }
+
   const activeTab = getActiveTabForSpec(sp);
   state.activeTabBySpec[sp.slug] = activeTab;
   const mainSess = getSpecMainSession(sp);
@@ -1112,62 +1183,104 @@ function renderPhasesBar(sp) {
   const barEl = document.getElementById("phases-bar");
   const stepperEl = document.getElementById("phases-stepper");
   stepperEl.innerHTML = "";
-
-  if (!sp.phases || sp.phases.length === 0) {
+  if (!sp) {
     barEl.classList.add("hidden");
     return;
   }
   barEl.classList.remove("hidden");
 
-  // Determine current active phase: user-picked, or first incomplete phase, or last if all done
-  const allDone = sp.phases.every((p) => p.completed);
-  const autoCurrent = sp.phases.find((p) => !p.completed) || sp.phases[sp.phases.length - 1];
-  const currentId = state.selectedPhaseId || autoCurrent.id;
-  const currentPhase = sp.phases.find((p) => p.id === currentId) || autoCurrent;
+  const wf = sp.workflow || {};
+  const kindVal = sp.kind || wf.kind || "spec";
+  const statusVal = sp.status || wf.status || "draft";
+  const wfVal = wf.wf || (kindVal === "lesson" ? "L1" : statusVal === "draft" ? "S1" : "-");
+  const taskBase = wf.task || "pending";
+  const taskVal =
+    taskBase === "review" && (wf.max_rounds || 0) > 0
+      ? `review ${wf.review_round || 1}/${wf.max_rounds}`
+      : taskBase;
+  const sessVal = aggregateSpecStatus(sp) || "none";
 
-  const track = document.createElement("div");
-  track.className = "stepper-track";
+  const left = document.createElement("div");
+  left.className = "wf-status-pills";
+  left.dataset.wf = wfVal;
+  left.dataset.task = taskBase;
 
-  const summary = document.createElement("span");
-  summary.className = "stepper-summary";
-  summary.innerHTML = allDone
-    ? `共 <strong>${sp.phases.length}</strong> 段 · 已全部完成`
-    : `共 <strong>${sp.phases.length}</strong> 段 · 当前 <strong>${escapeHtml(currentPhase.id)}</strong>`;
-  track.appendChild(summary);
-
-  sp.phases.forEach((ph, idx) => {
-    if (idx > 0) {
-      const line = document.createElement("span");
-      line.className = "step-line" + (sp.phases[idx - 1].completed ? " done" : "");
-      track.appendChild(line);
+  const pills = [
+    { key: "kind", val: kindVal },
+    { key: "status", val: statusVal },
+    { key: "wf", val: wfVal },
+    { key: "task", val: taskVal, cls: `wf-pill-task-${taskBase}` },
+    { key: "session", val: sessVal, cls: `wf-pill-sess-${sessVal}` },
+  ];
+  for (const item of pills) {
+    const el = document.createElement("span");
+    el.className = "wf-pill" + (item.cls ? ` ${item.cls}` : "");
+    el.dataset.field = item.key;
+    el.dataset.value = item.val;
+    el.textContent = `${item.key}:${item.val}`;
+    if (item.key === "task" && (wf.gate_reason || wf.last_message)) {
+      el.title = wf.gate_reason || wf.last_message;
     }
-    const isCurrent = !allDone && ph.id === currentPhase.id;
-    const node = document.createElement("button");
-    node.type = "button";
-    node.className =
-      "step-node" + (ph.completed ? " done" : "") + (isCurrent ? " current" : "");
-    node.title = `${ph.id}${ph.title ? "：" + ph.title : ""} (${ph.done}/${ph.total})`;
-    node.innerHTML = `<span class="step-dot"></span><span>${escapeHtml(ph.id)}</span>`;
-    node.addEventListener("click", () => {
-      state.selectedPhaseId = ph.id;
-      renderPhasesBar(state.selectedSpec);
-    });
-    track.appendChild(node);
-  });
+    left.appendChild(el);
+  }
+  const gateFailed =
+    taskBase === "escalated" || taskBase === "max_rounds" || taskBase === "interrupted";
+  const gateHint = wf.gate_reason || (gateFailed ? wf.last_message : "");
+  if (gateHint) {
+    const note = document.createElement("span");
+    note.className = gateFailed ? "wf-gate-note wf-gate-note-warn" : "wf-gate-note";
+    note.textContent = gateHint;
+    note.title = wf.last_next_cmd ? `${gateHint}\nNEXT_CMD: ${wf.last_next_cmd}` : gateHint;
+    left.appendChild(note);
+  }
+  stepperEl.appendChild(left);
 
-  stepperEl.appendChild(track);
+  // When a Spec has phases, keep phase selector + "执行 Pk" action on the right
+  if (kindVal === "spec" && Array.isArray(sp.phases) && sp.phases.length > 0) {
+    const right = document.createElement("div");
+    right.className = "stepper-track";
 
-  // When in_progress, provide a clean button on the right to dispatch the marked current phase
-  if (sp.status === "in_progress" && !allDone) {
-    const goBtn = document.createElement("button");
-    goBtn.type = "button";
-    goBtn.className = "btn btn-ghost btn-sm";
-    goBtn.textContent = `执行 ${currentPhase.id}`;
-    goBtn.addEventListener("click", () => {
-      goBtn.blur();
-      dispatchPhaseToClaude(currentPhase.id);
-    });
-    stepperEl.appendChild(goBtn);
+    const activePhaseObj =
+      wf.wf && wf.task !== "passed" ? sp.phases.find((p) => p.id === wf.wf) : null;
+    const autoCurrent =
+      activePhaseObj ||
+      sp.phases.find((p) => !p.completed) ||
+      sp.phases[sp.phases.length - 1];
+    const currentId = state.selectedPhaseId || autoCurrent.id;
+    const currentPhase = sp.phases.find((p) => p.id === currentId) || autoCurrent;
+
+    for (const ph of sp.phases) {
+      const node = document.createElement("button");
+      node.type = "button";
+      const isActiveWf = wf.wf === ph.id;
+      const isSelected = ph.id === currentPhase.id;
+      node.className =
+        "step-node" +
+        (ph.completed ? " done" : "") +
+        (isSelected ? " current" : "");
+      node.dataset.phaseId = ph.id;
+      if (isActiveWf) node.dataset.wfTask = taskBase;
+      node.title = `${ph.id}${ph.title ? "：" + ph.title : ""} (${ph.done}/${ph.total})`;
+      node.innerHTML = `<span class="step-dot"></span><span>${escapeHtml(ph.id)}</span>`;
+      node.addEventListener("click", () => {
+        state.selectedPhaseId = ph.id;
+        renderPhasesBar(state.selectedSpec);
+      });
+      right.appendChild(node);
+    }
+
+    if (statusVal === "in_progress") {
+      const goBtn = document.createElement("button");
+      goBtn.type = "button";
+      goBtn.className = "btn btn-ghost btn-sm";
+      goBtn.textContent = `执行 ${currentPhase.id}`;
+      goBtn.addEventListener("click", () => {
+        goBtn.blur();
+        dispatchPhaseToClaude(currentPhase.id);
+      });
+      right.appendChild(goBtn);
+    }
+    stepperEl.appendChild(right);
   }
 }
 
@@ -1271,21 +1384,51 @@ function checkArchiveGate(sp) {
   return issues;
 }
 
-function openGateModal({ title, subtitle, issues, forceLabel, onForce }) {
+function openGateModal({
+  title,
+  subtitle,
+  issues = [],
+  forceLabel = "确认",
+  forceVariant = "danger",
+  inputValue = null,
+  inputPlaceholder = "",
+  onForce,
+}) {
   document.getElementById("gate-modal-title").textContent = title;
   document.getElementById("gate-modal-sub").textContent = subtitle || "";
   const listEl = document.getElementById("gate-issues-list");
   listEl.innerHTML = "";
-  for (const msg of issues) {
+  const items = Array.isArray(issues) ? issues : [];
+  listEl.classList.toggle("hidden", items.length === 0);
+  for (const msg of items) {
     const li = document.createElement("li");
     li.textContent = msg;
     listEl.appendChild(li);
   }
+  const inputWrap = document.getElementById("gate-input-wrap");
+  const inputEl = document.getElementById("gate-input");
+  const hasInput = inputValue !== null;
+  if (inputWrap && inputEl) {
+    inputWrap.classList.toggle("hidden", !hasInput);
+    inputEl.value = hasInput ? String(inputValue) : "";
+    inputEl.placeholder = inputPlaceholder || "";
+  }
+  const modalBody = document.querySelector("#gate-modal .modal-body");
+  if (modalBody) {
+    modalBody.classList.toggle("hidden", items.length === 0 && !hasInput);
+  }
   const forceBtn = document.getElementById("btn-force-gate");
   forceBtn.textContent = forceLabel;
+  forceBtn.className = `btn btn-${forceVariant === "primary" ? "primary" : "danger"}`;
   forceBtn.disabled = false;
   state.gateModal.onForce = onForce;
   document.getElementById("gate-modal").classList.remove("hidden");
+  if (hasInput && inputEl) {
+    setTimeout(() => {
+      inputEl.focus();
+      inputEl.select();
+    }, 20);
+  }
 }
 
 function closeGateModal() {
@@ -1295,11 +1438,27 @@ function closeGateModal() {
 
 async function confirmForceGate() {
   const fn = state.gateModal.onForce;
+  const inputWrap = document.getElementById("gate-input-wrap");
+  const inputEl = document.getElementById("gate-input");
+  const val = inputWrap && !inputWrap.classList.contains("hidden") && inputEl ? inputEl.value : undefined;
   closeGateModal();
   if (typeof fn === "function") {
-    await fn();
+    await fn(val);
   }
 }
+
+window.__showCloseConfirmModal = function showCloseConfirmModal(activeItems) {
+  openGateModal({
+    title: "确认关闭 Spec Hub",
+    subtitle: "当前仍有进行中的任务，关闭后下次打开会自动恢复（resume）对应会话。",
+    issues: Array.isArray(activeItems) ? activeItems : [],
+    forceLabel: "确认关闭",
+    forceVariant: "danger",
+    onForce: async () => {
+      await api("/api/app/confirm-close", { method: "POST" });
+    },
+  });
+};
 
 async function executeSaveSpec(sp) {
   try {
@@ -1308,7 +1467,10 @@ async function executeSaveSpec(sp) {
       body: JSON.stringify({ status: "saved" }),
     });
     reportHookResults(res.hook_results);
-    showBanner(`${sp.code} 已保存进入「创建」`, "info");
+    showBanner(
+      sp.kind === "lesson" ? `${sp.code} 已保存进入「教训」` : `${sp.code} 已保存进入「创建」`,
+      "info"
+    );
     await selectSpec(sp.slug);
     await loadSpecs();
   } catch (err) {
@@ -1316,11 +1478,11 @@ async function executeSaveSpec(sp) {
   }
 }
 
-async function executeArchiveSpec(sp) {
+async function executeArchiveSpec(sp, { excludeFromSearch = false } = {}) {
   try {
     const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/archive`, {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify({ exclude_from_search: excludeFromSearch }),
     });
     reportHookResults(res.hook_results);
     const sidsToClose = new Set(getSpecSessions(sp).map((s) => s.session_id).filter(Boolean));
@@ -1330,9 +1492,36 @@ async function executeArchiveSpec(sp) {
       disposeTerminal(sid);
     }
     delete state.activeTabBySpec[sp.slug];
-    showBanner(`${sp.code} 已归档`, "info");
+    showBanner(
+      excludeFromSearch ? `${sp.code} 已强制归档（不纳入检索）` : `${sp.code} 已归档`,
+      "info"
+    );
     await selectSpec(sp.slug);
     await loadSpecs();
+  } catch (err) {
+    showBanner(err.message, "error");
+  }
+}
+
+async function executeDiscardLesson(sp) {
+  try {
+    const sidsToClose = new Set(getSpecSessions(sp).map((s) => s.session_id).filter(Boolean));
+    if (state.activeSessionId) sidsToClose.add(state.activeSessionId);
+    for (const sid of sidsToClose) {
+      await api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" }).catch(() => {});
+      disposeTerminal(sid);
+    }
+    delete state.activeTabBySpec[sp.slug];
+    await api(`/api/specs/${encodeURIComponent(sp.slug)}`, { method: "DELETE" });
+    state.selectedSlug = null;
+    state.selectedSpec = null;
+    showBanner(`${sp.code} 已丢弃并删除`, "info");
+    await loadSpecs();
+    if (state.specs.length > 0) {
+      await selectSpec(state.specs[0].slug);
+    } else {
+      renderWorkspace();
+    }
   } catch (err) {
     showBanner(err.message, "error");
   }
@@ -1341,8 +1530,19 @@ async function executeArchiveSpec(sp) {
 async function forceArchiveSelectedSpec() {
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
-  if (!confirm(`确认强制归档 ${sp.code}「${sp.title}」？`)) return;
-  await executeArchiveSpec(sp);
+  const isLesson = sp.kind === "lesson";
+  openGateModal({
+    title: isLesson ? "确认丢弃教训" : "确认强制归档",
+    subtitle: isLesson
+      ? `确定丢弃 ${sp.code}「${sp.title}」？将直接物理删除文件与记录，且不再重复提炼源会话。`
+      : `确定强制归档 ${sp.code}「${sp.title}」？归档后不会纳入检索与语义召回。`,
+    issues: [],
+    forceLabel: isLesson ? "确认丢弃" : "强制归档",
+    onForce: () =>
+      isLesson
+        ? executeDiscardLesson(sp)
+        : executeArchiveSpec(sp, { excludeFromSearch: true }),
+  });
 }
 
 async function archiveSelectedSpecWithGate() {
@@ -1368,6 +1568,10 @@ async function handleStageAction() {
   const action = document.getElementById("btn-stage-action").dataset.action;
 
   if (action === "save") {
+    if (sp.kind === "lesson") {
+      await executeSaveSpec(sp);
+      return;
+    }
     const issues = checkSaveGate(sp);
     if (issues.length > 0) {
       openGateModal({
@@ -1431,7 +1635,11 @@ function ensureTerminalResizeObserver() {
   if (!container) return;
   window.addEventListener("resize", scheduleFitTerminal);
   if (typeof ResizeObserver !== "undefined") {
-    const ro = new ResizeObserver(() => scheduleFitTerminal());
+    const ro = new ResizeObserver(() => {
+      // Never refit while terminal is hidden offscreen (view-doc), or during layout transitions
+      if (!state.showAgent) return;
+      scheduleFitTerminal();
+    });
     ro.observe(container);
     state.termResizeObserver = ro;
   }
@@ -1759,6 +1967,16 @@ function createTerminalEntry(sessionId) {
           resetHorizontalScroll(slot);
         } else if (msg.type === "status") {
           // Real-time deterministic status push from Claude Code hooks (works for main & side tabs)
+          if (
+            state.reviewerProfile.session &&
+            state.reviewerProfile.session.session_id === sessionId
+          ) {
+            state.reviewerProfile.session.status = msg.status;
+            state.reviewerProfile.session.active_tool = msg.active_tool || null;
+            if (state.workspaceMode === "reviewer") {
+              renderReviewerTerminalTabs();
+            }
+          }
           if (state.selectedSpec) {
             let matchedSelected = false;
             for (const s of getSpecSessions(state.selectedSpec)) {
@@ -1785,6 +2003,7 @@ function createTerminalEntry(sessionId) {
             }
             if (matchedSelected) {
               renderTerminalTabs();
+              renderPhasesBar(state.selectedSpec);
             }
           }
           // Sync sidebar aggregated status dot immediately without waiting for 5s poll
@@ -1809,10 +2028,46 @@ function createTerminalEntry(sessionId) {
           if (msg.status === "idle") {
             scheduleIdleSync();
           }
+        } else if (msg.type === "review") {
+          const isCurrent =
+            state.selectedSpec &&
+            getSpecSessions(state.selectedSpec).some((s) => s.session_id === sessionId);
+          const isGateBlocked =
+            msg.status === "escalated" ||
+            msg.status === "max_rounds" ||
+            msg.status === "interrupted";
+          if (isGateBlocked && msg.message) {
+            const detail = msg.next_cmd
+              ? `${msg.message} [NEXT_CMD: ${msg.next_cmd}]`
+              : msg.message;
+            term.write(`\r\n\x1b[33m[Spec Hub 门禁] ${detail}\x1b[0m\r\n`);
+          }
+          if (isCurrent) {
+            if (msg.message) {
+              const level =
+                msg.status === "passed"
+                  ? "ok"
+                  : isGateBlocked
+                    ? "warn"
+                    : "info";
+              showBanner(msg.message, level);
+            }
+            scheduleIdleSync();
+          }
         } else if (msg.type === "exit") {
           entry.exited = true;
           clearTimers();
           term.write("\r\n\x1b[90m[会话已退出]\x1b[0m\r\n");
+          if (
+            state.reviewerProfile.session &&
+            state.reviewerProfile.session.session_id === sessionId
+          ) {
+            state.reviewerProfile.session.status = "exited";
+            state.reviewerProfile.session.active_tool = null;
+            if (state.workspaceMode === "reviewer") {
+              renderReviewerTerminalTabs();
+            }
+          }
           if (state.selectedSpec) {
             for (const s of getSpecSessions(state.selectedSpec)) {
               if (s.session_id === sessionId) {
@@ -1873,16 +2128,22 @@ function scheduleFitTerminal() {
 }
 
 function fitTerminal() {
+  if (!state.showAgent) return;
   const entry = state.activeSessionId ? state.termPool[state.activeSessionId] : null;
   if (!entry) return;
   const container = document.getElementById("xterm-container");
   if (!container || container.clientWidth <= 0 || container.clientHeight <= 0) return;
   try {
-    entry.fitAddon.fit();
+    const proposed = entry.fitAddon.proposeDimensions();
+    if (!proposed || isNaN(proposed.cols) || isNaN(proposed.rows)) return;
+    const cols = proposed.cols;
+    const rows = proposed.rows;
+    if (entry.term.cols !== cols || entry.term.rows !== rows) {
+      entry.term.resize(cols, rows);
+    }
     resetHorizontalScroll(entry.slot);
-    const cols = entry.term.cols;
-    const rows = entry.term.rows;
-    entry.term.refresh(0, Math.max(0, rows - 1));
+    // Avoid `entry.term.refresh()` / `_renderService.clear()` on reflow: ConPTY + Ink
+    // already repaints on resize, and only send resize when dimensions actually changed.
     if (
       entry.ws &&
       entry.ws.readyState === WebSocket.OPEN &&
@@ -2411,35 +2672,151 @@ async function launchVerifySessions() {
   }
 }
 
-// ── Semantic Enhance Session ───────────────────────────────────────────────
+// ── Reviewer Persona & Skill Iteration Workspace ────────────────────────────────
 
-async function launchEnhanceSession() {
-  const sp = state.selectedSpec;
-  if (!sp) return;
-  if (sp.kind === "lesson" || sp.status === "archived" || sp.status === "done") return;
-  const btn = document.getElementById("btn-enhance-spec");
-  const dims = estimateTerminalDims();
-  if (btn) btn.disabled = true;
-  try {
-    const res = await api(
-      `/api/specs/${encodeURIComponent(sp.slug)}/enhance-session`,
-      {
-        method: "POST",
-        body: JSON.stringify({ ...dims }),
-      }
-    );
-    const created = res.session;
-    if (created) {
-      upsertSpecSession(sp, created);
-      applyPaneVisibility({ showAgent: true, showDoc: true });
-      switchTerminalTab(created.session_id);
-      showBanner(`已启动「${created.label || "语义增强"}」独立会话，正在对照历史 SPEC + LESSON 分析`, "info");
+function renderReviewerAssetSelect() {
+  const select = document.getElementById("reviewer-asset-select");
+  if (!select) return;
+  const assets = state.reviewerProfile.assets || [];
+  select.innerHTML = "";
+  const groups = new Map();
+  for (const item of assets) {
+    const key = item.group || "other";
+    let groupEl = groups.get(key);
+    if (!groupEl) {
+      groupEl = document.createElement("optgroup");
+      groupEl.label = item.group_label || key;
+      groups.set(key, groupEl);
+      select.appendChild(groupEl);
     }
-    await loadSpecs();
+    const opt = document.createElement("option");
+    opt.value = item.id;
+    opt.textContent = item.title || item.id;
+    groupEl.appendChild(opt);
+  }
+  if (state.reviewerProfile.selectedAssetId) {
+    select.value = state.reviewerProfile.selectedAssetId;
+  }
+}
+
+function renderReviewerDoc({ preserveScroll = false } = {}) {
+  const assets = state.reviewerProfile.assets || [];
+  const current = assets.find((a) => a.id === state.reviewerProfile.selectedAssetId) || assets[0] || null;
+  if (current) {
+    state.reviewerProfile.selectedAssetId = current.id;
+  }
+  renderReviewerAssetSelect();
+  renderMarkdown(current ? current.content : "（未找到偏好或 Prompt 文档）", {
+    preserveScroll,
+    slug: current ? `reviewer:${current.id}` : "reviewer:empty",
+  });
+}
+
+function renderReviewerTerminalTabs() {
+  const tabsEl = document.getElementById("terminal-tabs");
+  const chatBtn = document.getElementById("btn-open-chat");
+  const verifyBtn = document.getElementById("btn-open-verify");
+  const startBtn = document.getElementById("btn-start-session");
+  const stopBtn = document.getElementById("btn-stop-session");
+  if (!tabsEl) return;
+
+  tabsEl.innerHTML = "";
+  if (chatBtn) chatBtn.classList.add("hidden");
+  if (verifyBtn) verifyBtn.classList.add("hidden");
+
+  const sess = state.reviewerProfile.session;
+  const alive = !!(sess && sess.status !== "exited");
+  const dotStatus = alive ? sess.status : "none";
+  const hint = formatSessionHint(sess, "in_progress");
+
+  const tab = document.createElement("button");
+  tab.type = "button";
+  tab.role = "tab";
+  tab.className = "term-tab active";
+  tab.dataset.tabId = "reviewer";
+  tab.dataset.tabKind = "reviewer";
+  tab.setAttribute("aria-selected", "true");
+  tab.title = alive
+    ? `Reviewer 人设迭代会话 (${hint}) · ${sess.cwd || ""}`
+    : "Reviewer 人设迭代会话（未启动）";
+  tab.innerHTML = `
+    <span class="status-dot dot-${dotStatus}"></span>
+    <span class="term-tab-label">Reviewer 人设</span>
+    <span class="term-tab-meta">${escapeHtml(hint)}</span>
+  `;
+  tabsEl.appendChild(tab);
+
+  startBtn.classList.toggle("hidden", alive);
+  stopBtn.classList.toggle("hidden", !alive);
+}
+
+async function refreshReviewerProfile({ preserveScroll = true } = {}) {
+  const data = await api("/api/reviewer/profile");
+  state.reviewerProfile.repoRoot = data.repo_root || "";
+  state.reviewerProfile.assets = Array.isArray(data.assets) ? data.assets : [];
+  if (data.session) {
+    state.reviewerProfile.session = data.session;
+  } else if (state.reviewerProfile.session && state.reviewerProfile.session.status !== "exited") {
+    state.reviewerProfile.session = null;
+  }
+  if (state.workspaceMode === "reviewer") {
+    renderReviewerDoc({ preserveScroll });
+    renderReviewerTerminalTabs();
+  }
+}
+
+async function ensureReviewerSession({ resume = true } = {}) {
+  const dims = estimateTerminalDims();
+  const res = await api("/api/reviewer/session", {
+    method: "POST",
+    body: JSON.stringify({ reuse_existing: true, resume, ...dims }),
+  });
+  if (res && res.session) {
+    state.reviewerProfile.session = res.session;
+    if (state.workspaceMode === "reviewer") {
+      renderReviewerTerminalTabs();
+      applyPaneVisibility({ showAgent: true, showDoc: true });
+      attachTerminal(res.session.session_id);
+    }
+  }
+}
+
+async function openReviewerWorkspace() {
+  state.workspaceMode = "reviewer";
+  state.selectedSlug = null;
+  state.selectedSpec = null;
+  state.selectedPhaseId = null;
+
+  renderSpecGroups();
+  const reviewerBtn = document.getElementById("btn-reviewer-profile");
+  if (reviewerBtn) reviewerBtn.classList.add("active");
+
+  document.getElementById("empty-state").classList.add("hidden");
+  document.getElementById("spec-workspace").classList.remove("hidden");
+
+  document.getElementById("ws-code").textContent = "Reviewer 人设";
+  document.getElementById("ws-ext-links").innerHTML = "";
+  document.getElementById("btn-stage-action").classList.add("hidden");
+  document.getElementById("btn-quick-archive").classList.add("hidden");
+  document.getElementById("phases-bar").classList.add("hidden");
+  const agentToggleBtn = document.getElementById("btn-toggle-agent");
+  if (agentToggleBtn) agentToggleBtn.classList.remove("hidden");
+  const assetSelect = document.getElementById("reviewer-asset-select");
+  if (assetSelect) assetSelect.classList.remove("hidden");
+
+  try {
+    await refreshReviewerProfile({ preserveScroll: false });
+    document.getElementById("btn-open-dir").title = `Spec Hub 仓库：${state.reviewerProfile.repoRoot}`;
+    applyPaneVisibility({ showAgent: true, showDoc: true });
+    const sess = state.reviewerProfile.session;
+    if (sess && sess.status !== "exited") {
+      renderReviewerTerminalTabs();
+      attachTerminal(sess.session_id);
+    } else {
+      await ensureReviewerSession();
+    }
   } catch (err) {
-    showBanner(`启动语义增强失败: ${err.message}`, "error");
-  } finally {
-    if (btn) btn.disabled = false;
+    showBanner(`打开 Reviewer 人设工作区失败: ${err.message}`, "error");
   }
 }
 
@@ -2636,6 +3013,11 @@ function wireEvents() {
     searchTimer = setTimeout(loadSpecs, 140);
   });
 
+  document.getElementById("btn-reviewer-profile").addEventListener("click", openReviewerWorkspace);
+  document.getElementById("reviewer-asset-select").addEventListener("change", (e) => {
+    state.reviewerProfile.selectedAssetId = e.target.value;
+    renderReviewerDoc({ preserveScroll: false });
+  });
   document.getElementById("btn-manage-plugins").addEventListener("click", openPluginsModal);
   document.getElementById("btn-close-plugins").addEventListener("click", closePluginsModal);
   document.getElementById("btn-install-plugin").addEventListener("click", handleInstallPlugin);
@@ -2659,7 +3041,6 @@ function wireEvents() {
   document.getElementById("btn-launch-create").addEventListener("click", launchCreateSession);
   document.querySelector("#create-modal .modal-backdrop").addEventListener("click", closeCreateModal);
   document.getElementById("btn-open-chat").addEventListener("click", launchChatSession);
-  document.getElementById("btn-enhance-spec").addEventListener("click", launchEnhanceSession);
   document.getElementById("btn-open-verify").addEventListener("click", openVerifyModal);
   document.getElementById("btn-refresh-verify-diff").addEventListener("click", loadVerifyWorkspaceContext);
   document.getElementById("btn-close-verify").addEventListener("click", closeVerifyModal);
@@ -2754,11 +3135,30 @@ function wireEvents() {
   document.getElementById("btn-toggle-agent").addEventListener("click", toggleAgentPane);
   document.getElementById("btn-toggle-doc").addEventListener("click", toggleDocPane);
 
-  document.getElementById("btn-start-session").addEventListener("click", () =>
-    startClaudeSession({ markInProgress: false, preserveLayout: true })
-  );
+  document.getElementById("btn-start-session").addEventListener("click", () => {
+    if (state.workspaceMode === "reviewer") {
+      ensureReviewerSession().catch((err) => showBanner(err.message, "error"));
+      return;
+    }
+    startClaudeSession({ markInProgress: false, preserveLayout: true });
+  });
 
   document.getElementById("btn-stop-session").addEventListener("click", async () => {
+    if (state.workspaceMode === "reviewer") {
+      const rSess = state.reviewerProfile.session;
+      const rSid = (rSess && rSess.session_id) || state.activeSessionId;
+      if (!rSid) return;
+      try {
+        await api(`/api/sessions/${encodeURIComponent(rSid)}`, { method: "DELETE" });
+        disposeTerminal(rSid);
+        state.reviewerProfile.session = null;
+        renderReviewerTerminalTabs();
+        applyPaneVisibility({ showAgent: false, showDoc: true });
+      } catch (err) {
+        showBanner(err.message, "error");
+      }
+      return;
+    }
     const sp = state.selectedSpec;
     const mainSess = getSpecMainSession(sp);
     const sid = (mainSess && mainSess.session_id) || state.activeSessionId;
@@ -2822,6 +3222,20 @@ async function boot() {
     if (!document.hidden) {
       reconnectActiveTerminals();
       scheduleFitTerminal();
+    }
+  });
+  window.addEventListener("beforeunload", (e) => {
+    // In browser mode (`spechub ui`), warn before closing when in-progress specs or distilling lessons exist.
+    // Desktop mode (`pywebview`) uses native `window.events.closing` dialog instead.
+    if (window.pywebview) return;
+    const hasActive = (state.specs || []).some(
+      (s) =>
+        (s.kind !== "lesson" && s.status === "in_progress") ||
+        (s.kind === "lesson" && (s.status === "draft" || s.status === "in_progress"))
+    );
+    if (hasActive) {
+      e.preventDefault();
+      e.returnValue = "";
     }
   });
   window.addEventListener("focus", () => {

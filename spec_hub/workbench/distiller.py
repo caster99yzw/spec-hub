@@ -354,10 +354,14 @@ class LessonDistiller:
         llm_runner: Callable[[str, str | None], str] | None = None,
         min_user_turns: int = MIN_USER_TURNS,
         auto_start: bool = True,
+        on_lesson_created: Callable[[dict[str, Any]], None] | None = None,
+        visible_distill_launcher: Callable[[dict[str, Any], str, str], dict[str, Any] | None] | None = None,
     ) -> None:
         self.service = service
         self._llm_runner = llm_runner or (lambda prompt, cwd: run_headless_claude_distill(prompt, cwd=cwd))
         self.min_user_turns = min_user_turns
+        self.on_lesson_created = on_lesson_created
+        self.visible_distill_launcher = visible_distill_launcher
         self._queue: queue.Queue[tuple[int, str, bool] | None] = queue.Queue()
         self._inflight: dict[tuple[int, str], dict[str, Any]] = {}
         self._active_key: tuple[int, str] | None = None
@@ -547,6 +551,33 @@ class LessonDistiller:
                 "user_turns": digest.user_turns,
             }
 
+        # In live workbench mode, launch a visible draft LESSON card + Claude terminal instead of
+        # headless `claude -p`, so the distillation process is transparent and auto-enters Review.
+        if self.visible_distill_launcher is not None:
+            try:
+                launched = self.visible_distill_launcher(spec, csid, str(transcript_file))
+            except Exception:
+                launched = None
+            if launched and isinstance(launched.get("lesson"), dict):
+                lesson = launched["lesson"]
+                self.service.specs.update_spec_claude_session_distill(
+                    spec_id=spec_id,
+                    claude_session_id=csid,
+                    distill_status="done",
+                    lesson_id=lesson["id"],
+                    distill_error=None,
+                    transcript_path=str(transcript_file),
+                )
+                return {
+                    "status": "done",
+                    "claude_session_id": csid,
+                    "lesson_id": lesson["id"],
+                    "lesson_code": lesson["code"],
+                    "lesson_slug": lesson["slug"],
+                    "file_path": lesson["file_path"],
+                    "visible": True,
+                }
+
         spec_path = Path(spec["file_path"])
         spec_content = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
         prompt = render_distill_lesson_prompt(
@@ -599,6 +630,11 @@ class LessonDistiller:
             distill_error=None,
             transcript_path=str(transcript_file),
         )
+        if self.on_lesson_created is not None:
+            try:
+                self.on_lesson_created(lesson)
+            except Exception:
+                pass
         return {
             "status": "done",
             "claude_session_id": csid,

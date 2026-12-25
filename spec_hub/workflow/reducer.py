@@ -1,0 +1,724 @@
+"""Flat, replayable workflow state machine unified across Spec and Lesson.
+
+Every asset (Spec or Lesson) shares the exact same orthogonal current-state shape:
+- `kind`:   "spec" | "lesson"                         (immutable asset type)
+- `status`: "draft" | "saved" | "in_progress" | "archived" (macro lifecycle)
+- `wf`:     "S1" | "P1".."Pn" | "L1" | ""             (current workflow stage)
+- `task`:   "pending" | "exec" | "review" | "passed" | "escalated" | "max_rounds" | "interrupted"
+
+Historical transitions are recorded in `workflow_events`; the current snapshot
+never duplicates historical per-stage maps.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+import re
+from typing import Any
+
+SPEC_WF_ID = "S1"
+LESSON_WF_ID = "L1"
+
+DEFAULT_MAX_ROUNDS: dict[str, int] = {
+    "spec": 2,
+    "coding": 3,
+    "lesson": 1,
+}
+
+TERMINAL_TASKS: frozenset[str] = frozenset(
+    {"passed", "escalated", "max_rounds", "interrupted"}
+)
+
+MAX_NEXT_CMD_CHARS = 600
+
+# Deterministic L2 redline gate rules for `[NEXT_CMD]` (checked before auto-injection).
+_L2_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("禁止自动执行 git commit / git push", re.compile(r"\bgit\s+(?:commit|push)\b", re.IGNORECASE)),
+    ("禁止自动修改 reviews/preferences 偏好文件", re.compile(r"reviews[\\/]+preferences", re.IGNORECASE)),
+    ("禁止自动执行破坏性 git reset / clean / checkout --", re.compile(r"\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--)\b", re.IGNORECASE)),
+    ("禁止自动删除或修改全局/其他资产目录", re.compile(r"\b(?:rm\s+-rf|Remove-Item\s+.*-Recurse)\b", re.IGNORECASE)),
+    ("禁止擅自执行定稿/归档/状态变更 CLI", re.compile(r"\bspechub\s+(?:save|archive|status|delete)\b", re.IGNORECASE)),
+)
+
+
+def validate_next_command(command: str, *, domain: str) -> tuple[bool, str, str]:
+    """Deterministic L2 safety gate for Review-emitted `[NEXT_CMD]`.
+
+    Returns `(allowed, sanitized_command, block_reason)`.
+    Empty command is allowed (caller falls back to default review kickstart).
+    """
+    cleaned = re.sub(r"[\r\n]+", " ", (command or "")).strip()
+    if not cleaned:
+        return True, "", ""
+    if len(cleaned) > MAX_NEXT_CMD_CHARS:
+        cleaned = cleaned[:MAX_NEXT_CMD_CHARS].rstrip()
+    for reason, pat in _L2_FORBIDDEN_PATTERNS:
+        if pat.search(cleaned):
+            return False, cleaned, f"L2 门禁拦截（{reason}）"
+    if domain == "coding" and re.search(r"(?:推进|进入|开始|执行)\s*(?:下一个|下阶段)\s*Phase", cleaned, re.IGNORECASE):
+        return False, cleaned, "L2 门禁拦截（禁止自动推进到下一个 Phase）"
+    return True, cleaned, ""
+
+
+def _domain_for(kind: str, status: str) -> str | None:
+    if kind == "lesson":
+        return "lesson" if status != "archived" else None
+    if status == "draft":
+        return "spec"
+    if status == "in_progress":
+        return "coding"
+    return None
+
+
+@dataclass(frozen=True)
+class WorkflowState:
+    """Flat, authoritative current workflow snapshot for a single Spec or Lesson."""
+
+    slug: str
+    kind: str = "spec"  # "spec" | "lesson"
+    status: str = "draft"  # draft | saved | in_progress | done | archived
+    wf: str = ""  # "S1" | "P1" | "P2" | "L1" | ""
+    task: str = "pending"  # pending | exec | review | passed | escalated | max_rounds | interrupted
+    review_round: int = 0
+    max_rounds: int = 0
+    last_turn_id: str = ""
+    last_verdict: str = ""
+    last_message: str = ""
+    last_next_cmd: str = ""
+    gate_reason: str = ""
+    version: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slug": self.slug,
+            "kind": self.kind,
+            "status": self.status,
+            "wf": self.wf,
+            "task": self.task,
+            "review_round": self.review_round,
+            "max_rounds": self.max_rounds,
+            "last_turn_id": self.last_turn_id,
+            "last_verdict": self.last_verdict,
+            "last_message": self.last_message,
+            "last_next_cmd": self.last_next_cmd,
+            "gate_reason": self.gate_reason,
+            "version": self.version,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WorkflowState:
+        # Gracefully read both the flat schema and any prior nested `current`/`units` snapshot.
+        kind = str(data.get("kind") or "spec").lower()
+        status = str(data.get("status") or data.get("lifecycle") or "draft").lower()
+        if "wf" in data and "task" in data:
+            return cls(
+                slug=str(data.get("slug") or ""),
+                kind=kind,
+                status=status,
+                wf=str(data.get("wf") or ""),
+                task=str(data.get("task") or "pending"),
+                review_round=int(data.get("review_round") or 0),
+                max_rounds=int(data.get("max_rounds") or 0),
+                last_turn_id=str(data.get("last_turn_id") or ""),
+                last_verdict=str(data.get("last_verdict") or ""),
+                last_message=str(data.get("last_message") or ""),
+                last_next_cmd=str(data.get("last_next_cmd") or ""),
+                gate_reason=str(data.get("gate_reason") or ""),
+                version=int(data.get("version") or 0),
+            )
+        cur = data.get("current") if isinstance(data.get("current"), dict) else None
+        raw_wf = str((cur or {}).get("unit_id") or data.get("active_unit") or "")
+        if raw_wf == "__spec__":
+            raw_wf = SPEC_WF_ID
+        elif raw_wf == "__lesson__":
+            raw_wf = LESSON_WF_ID
+        raw_stage = str((cur or {}).get("stage") or "pending")
+        task_map = {
+            "drafting": "exec",
+            "executing": "exec",
+            "distilling": "exec",
+            "distilled": "exec",
+            "reviewing": "review",
+        }
+        return cls(
+            slug=str(data.get("slug") or ""),
+            kind=kind,
+            status=status,
+            wf=raw_wf,
+            task=task_map.get(raw_stage, raw_stage),
+            review_round=int((cur or {}).get("review_round") or 0),
+            max_rounds=int((cur or {}).get("max_rounds") or 0),
+            last_turn_id=str((cur or {}).get("last_turn_id") or ""),
+            last_verdict=str((cur or {}).get("last_verdict") or ""),
+            last_message=str((cur or {}).get("last_message") or ""),
+            version=int(data.get("version") or 0),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowEvent:
+    """Pure domain event dispatched to the WorkflowStore."""
+
+    event_type: str
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"event_type": self.event_type, "payload": dict(self.payload)}
+
+
+@dataclass(frozen=True)
+class WorkflowEffect:
+    """Declarative side-effect emitted by the pure reducer for an external executor."""
+
+    effect_type: str  # "inject_review" | "notify_ui" | "promote_lesson"
+    payload: dict[str, Any] = field(default_factory=dict)
+
+
+def initial_workflow_state(
+    slug: str,
+    *,
+    kind: str = "spec",
+    status: str = "draft",
+) -> WorkflowState:
+    k = (kind or "spec").lower()
+    st = (status or "draft").lower()
+    if k == "lesson" and st != "archived":
+        wf = LESSON_WF_ID
+        task = "exec" if st in ("draft", "in_progress") else "passed"
+        max_r = DEFAULT_MAX_ROUNDS["lesson"]
+    elif k == "spec" and st == "draft":
+        wf = SPEC_WF_ID
+        task = "exec"
+        max_r = DEFAULT_MAX_ROUNDS["spec"]
+    else:
+        wf = ""
+        task = "pending"
+        max_r = DEFAULT_MAX_ROUNDS["coding"] if st == "in_progress" else 0
+    return WorkflowState(
+        slug=slug,
+        kind=k,
+        status=st,
+        wf=wf,
+        task=task,
+        review_round=0,
+        max_rounds=max_r,
+        version=0,
+    )
+
+
+def build_review_kickstart_line(
+    domain: str,
+    slug: str,
+    *,
+    phase_id: str | None = None,
+    round_number: int = 1,
+    max_rounds: int | None = None,
+    next_cmd: str = "",
+) -> str:
+    """Build a short single-line terminal instruction for the next Review/remediation round."""
+    eff_max = max_rounds if max_rounds is not None else DEFAULT_MAX_ROUNDS.get(domain, 3)
+    domain_label = {"spec": "Spec", "coding": "Coding", "lesson": "Lesson"}.get(domain, domain)
+    phase_flag = (
+        f" --phase {phase_id.strip().upper()}"
+        if (domain == "coding" and phase_id and phase_id not in (SPEC_WF_ID, LESSON_WF_ID))
+        else ""
+    )
+    cli_cmd = f"spechub review prompt {domain} {slug}{phase_flag}"
+    protocol_tail = (
+        "回复末尾单独输出任务状态：[TASK:passed]（零缺陷且本轮一行未改）、"
+        "[TASK:review]（需继续整改/复审，并在下一行附 `[NEXT_CMD] <下一步具体指令>`）"
+        "或 [TASK:escalated]（需人工确认）。\r"
+    )
+    sanitized_cmd = re.sub(r"[\r\n]+", " ", (next_cmd or "")).strip()
+    if sanitized_cmd:
+        return (
+            f"请按上轮 {domain_label} Review 下一步指令继续执行（第 {round_number}/{eff_max} 轮）："
+            f"{sanitized_cmd}；完成后按 `{cli_cmd}` 复验并{protocol_tail}"
+        )
+    return (
+        f"请执行本阶段 {domain_label} Review（第 {round_number}/{eff_max} 轮）："
+        f"先运行 `{cli_cmd}` 获取完整审查要求与偏好红线，按要求自查并在 L1 范围内直接修订；"
+        f"{protocol_tail}"
+    )
+
+
+def reduce_workflow(
+    state: WorkflowState,
+    event: WorkflowEvent,
+) -> tuple[WorkflowState, list[WorkflowEffect]]:
+    """Pure reducer: `(WorkflowState, WorkflowEvent) -> (next_WorkflowState, list[WorkflowEffect])`."""
+    et = event.event_type
+    p = event.payload or {}
+
+    if et == "SpecDraftStarted":
+        max_r = int(p.get("max_rounds") or DEFAULT_MAX_ROUNDS["spec"])
+        return (
+            replace(
+                state,
+                kind="spec",
+                status="draft",
+                wf=SPEC_WF_ID,
+                task="exec",
+                review_round=0,
+                max_rounds=max_r,
+                last_turn_id="",
+                last_verdict="",
+                last_message="草稿起草中",
+                last_next_cmd="",
+                gate_reason="",
+                version=state.version + 1,
+            ),
+            [],
+        )
+
+    if et == "LessonDistillStarted":
+        max_r = int(p.get("max_rounds") or DEFAULT_MAX_ROUNDS["lesson"])
+        return (
+            replace(
+                state,
+                kind="lesson",
+                status="draft",
+                wf=LESSON_WF_ID,
+                task="exec",
+                review_round=0,
+                max_rounds=max_r,
+                last_turn_id="",
+                last_verdict="",
+                last_message="教训提炼中",
+                last_next_cmd="",
+                gate_reason="",
+                version=state.version + 1,
+            ),
+            [],
+        )
+
+    if et == "PhaseDispatched":
+        phase_id = str(p.get("phase_id") or "").strip().upper()
+        if not phase_id:
+            return state, []
+        max_r = int(p.get("max_rounds") or DEFAULT_MAX_ROUNDS["coding"])
+        return (
+            replace(
+                state,
+                status="in_progress",
+                wf=phase_id,
+                task="exec",
+                review_round=0,
+                max_rounds=max_r,
+                last_turn_id="",
+                last_verdict="",
+                last_message=f"{phase_id} 执行中",
+                last_next_cmd="",
+                gate_reason="",
+                version=state.version + 1,
+            ),
+            [],
+        )
+
+    if et == "LifecycleChanged":
+        new_status = str(p.get("status") or p.get("lifecycle") or "").strip().lower()
+        if not new_status or new_status == state.status:
+            return state, []
+        if new_status == "draft" and state.kind == "spec":
+            return (
+                replace(
+                    state,
+                    status="draft",
+                    wf=SPEC_WF_ID,
+                    task="exec",
+                    review_round=0,
+                    max_rounds=DEFAULT_MAX_ROUNDS["spec"],
+                    last_turn_id="",
+                    last_verdict="",
+                    last_message="草稿起草中",
+                    version=state.version + 1,
+                ),
+                [],
+            )
+        if new_status == "in_progress":
+            return (
+                replace(
+                    state,
+                    status="in_progress",
+                    version=state.version + 1,
+                ),
+                [],
+            )
+        return (
+            replace(
+                state,
+                status=new_status,
+                wf="" if state.kind == "spec" else state.wf,
+                task="passed" if (state.kind == "lesson" and new_status == "saved") else "pending",
+                review_round=0,
+                version=state.version + 1,
+            ),
+            [],
+        )
+
+    if et == "AgentTurnFinished":
+        domain = _domain_for(state.kind, state.status)
+        if domain is None:
+            return state, []
+
+        # Ensure single-stage assets (Spec draft / Lesson) always have their wf initialized.
+        eff_state = state
+        if not eff_state.wf:
+            if domain == "spec":
+                eff_state = replace(
+                    eff_state, wf=SPEC_WF_ID, task="exec", max_rounds=DEFAULT_MAX_ROUNDS["spec"]
+                )
+            elif domain == "lesson":
+                eff_state = replace(
+                    eff_state, wf=LESSON_WF_ID, task="exec", max_rounds=DEFAULT_MAX_ROUNDS["lesson"]
+                )
+            else:
+                return state, []
+
+        if eff_state.task in TERMINAL_TASKS:
+            return state, []
+
+        turn_id = str(p.get("turn_id") or "").strip()
+        if turn_id and turn_id == eff_state.last_turn_id:
+            return state, []
+
+        verdict = str(p.get("verdict") or "").strip().lower()  # "passed" | "review" | "escalated" | ""
+        raw_next_cmd = str(p.get("next_cmd") or "").strip()
+        interrupted = bool(p.get("interrupted"))
+        mutated = bool(p.get("mutated"))
+        max_r = eff_state.max_rounds or DEFAULT_MAX_ROUNDS.get(domain, 3)
+        phase_arg = eff_state.wf if domain == "coding" else None
+        gate_note = ""
+
+        # 1) User manually interrupted -> terminal `interrupted`.
+        if interrupted:
+            reason = "检测到用户手动中断"
+            msg = f"门禁停机：{reason}，已停止自动 Review"
+            nxt = replace(
+                eff_state,
+                task="interrupted",
+                max_rounds=max_r,
+                last_turn_id=turn_id or eff_state.last_turn_id,
+                last_verdict="interrupted",
+                last_message=msg,
+                last_next_cmd="",
+                gate_reason=reason,
+                version=eff_state.version + 1,
+            )
+            return nxt, [
+                WorkflowEffect(
+                    "notify_ui",
+                    {
+                        "slug": state.slug,
+                        "status": "interrupted",
+                        "domain": domain,
+                        "wf": nxt.wf,
+                        "round": nxt.review_round,
+                        "max_rounds": max_r,
+                        "message": msg,
+                        "gate_reason": reason,
+                    },
+                )
+            ]
+
+        # 2) Explicit escalation always stops immediately (from exec or review).
+        if verdict == "escalated":
+            reason = "Review 请求人工确认（[TASK:escalated]）"
+            msg = f"门禁交还：{reason}"
+            nxt = replace(
+                eff_state,
+                task="escalated",
+                max_rounds=max_r,
+                last_turn_id=turn_id or eff_state.last_turn_id,
+                last_verdict="escalated",
+                last_message=msg,
+                last_next_cmd="",
+                gate_reason=reason,
+                version=eff_state.version + 1,
+            )
+            return nxt, [
+                WorkflowEffect(
+                    "notify_ui",
+                    {
+                        "slug": state.slug,
+                        "status": "escalated",
+                        "domain": domain,
+                        "wf": nxt.wf,
+                        "round": nxt.review_round,
+                        "max_rounds": max_r,
+                        "message": msg,
+                        "gate_reason": reason,
+                    },
+                )
+            ]
+
+        # 3) Explicit `passed`: only valid during `review`, and if files were mutated in this turn
+        #    while more review rounds remain, force one more review round instead of self-passing.
+        if verdict == "passed" and eff_state.task == "review":
+            if mutated and eff_state.review_round < max_r:
+                verdict = "review"
+                gate_note = "门禁驳回自判（本轮修改过文件，强制进入下一轮复审）"
+            else:
+                msg = f"{eff_state.wf} Review 已通过"
+                next_status = "saved" if domain == "lesson" else eff_state.status
+                nxt = replace(
+                    eff_state,
+                    status=next_status,
+                    task="passed",
+                    max_rounds=max_r,
+                    last_turn_id=turn_id or eff_state.last_turn_id,
+                    last_verdict="passed",
+                    last_message=msg,
+                    last_next_cmd="",
+                    gate_reason="",
+                    version=eff_state.version + 1,
+                )
+                effects = [
+                    WorkflowEffect(
+                        "notify_ui",
+                        {
+                            "slug": state.slug,
+                            "status": "passed",
+                            "domain": domain,
+                            "wf": nxt.wf,
+                            "round": nxt.review_round,
+                            "max_rounds": max_r,
+                            "message": msg,
+                            "gate_reason": "",
+                        },
+                    )
+                ]
+                if domain == "lesson":
+                    effects.append(
+                        WorkflowEffect("promote_lesson", {"slug": state.slug, "status": "saved"})
+                    )
+                elif domain == "coding":
+                    next_phase_id = str(p.get("next_phase_id") or "").strip().upper()
+                    if next_phase_id and next_phase_id != eff_state.wf:
+                        next_max = DEFAULT_MAX_ROUNDS["coding"]
+                        advance_msg = f"{eff_state.wf} Review 已通过，自动推进至 {next_phase_id}"
+                        nxt = replace(
+                            nxt,
+                            wf=next_phase_id,
+                            task="exec",
+                            review_round=0,
+                            max_rounds=next_max,
+                            last_verdict="passed",
+                            last_message=advance_msg,
+                            last_next_cmd="",
+                            gate_reason="",
+                        )
+                        effects = [
+                            WorkflowEffect(
+                                "advance_phase",
+                                {
+                                    "slug": state.slug,
+                                    "from_phase": eff_state.wf,
+                                    "phase_id": next_phase_id,
+                                    "message": advance_msg,
+                                },
+                            ),
+                            WorkflowEffect(
+                                "notify_ui",
+                                {
+                                    "slug": state.slug,
+                                    "status": "exec",
+                                    "domain": domain,
+                                    "wf": next_phase_id,
+                                    "round": 0,
+                                    "max_rounds": next_max,
+                                    "message": advance_msg,
+                                    "gate_reason": "",
+                                },
+                            ),
+                        ]
+                return nxt, effects
+
+        # 4) `exec` (or `pending`) finished -> enter `review` round 1.
+        if eff_state.task in ("exec", "pending"):
+            next_round = 1
+            msg = f"自动 Review 第 {next_round}/{max_r} 轮"
+            nxt = replace(
+                eff_state,
+                task="review",
+                review_round=next_round,
+                max_rounds=max_r,
+                last_turn_id=turn_id or eff_state.last_turn_id,
+                last_verdict="review",
+                last_message=msg,
+                last_next_cmd="",
+                gate_reason="",
+                version=eff_state.version + 1,
+            )
+            return nxt, [
+                WorkflowEffect(
+                    "inject_review",
+                    {
+                        "slug": state.slug,
+                        "domain": domain,
+                        "wf": nxt.wf,
+                        "phase_id": phase_arg,
+                        "round": next_round,
+                        "max_rounds": max_r,
+                        "next_cmd": "",
+                        "kickstart": build_review_kickstart_line(
+                            domain,
+                            state.slug,
+                            phase_id=phase_arg,
+                            round_number=next_round,
+                            max_rounds=max_r,
+                        ),
+                    },
+                ),
+                WorkflowEffect(
+                    "notify_ui",
+                    {
+                        "slug": state.slug,
+                        "status": "review",
+                        "domain": domain,
+                        "wf": nxt.wf,
+                        "round": next_round,
+                        "max_rounds": max_r,
+                        "message": msg,
+                        "gate_reason": "",
+                    },
+                ),
+            ]
+
+        # 5) Already in `review` (`verdict == "review"` or missing/downgraded) ->
+        #    run L2 command gate, then advance to next round or stop at `max_rounds`.
+        if eff_state.task == "review":
+            allowed, safe_cmd, block_reason = validate_next_command(raw_next_cmd, domain=domain)
+            if not allowed:
+                msg = f"{block_reason}，已交还人工确认"
+                nxt = replace(
+                    eff_state,
+                    task="escalated",
+                    max_rounds=max_r,
+                    last_turn_id=turn_id or eff_state.last_turn_id,
+                    last_verdict="escalated",
+                    last_message=msg,
+                    last_next_cmd=safe_cmd,
+                    gate_reason=block_reason,
+                    version=eff_state.version + 1,
+                )
+                return nxt, [
+                    WorkflowEffect(
+                        "notify_ui",
+                        {
+                            "slug": state.slug,
+                            "status": "escalated",
+                            "domain": domain,
+                            "wf": nxt.wf,
+                            "round": nxt.review_round,
+                            "max_rounds": max_r,
+                            "message": msg,
+                            "gate_reason": block_reason,
+                            "next_cmd": safe_cmd,
+                        },
+                    )
+                ]
+
+            if eff_state.review_round >= max_r:
+                reason = f"自动 Review 已达 {max_r} 轮上限"
+                msg = f"门禁停机：{reason}，请人工介入"
+                nxt = replace(
+                    eff_state,
+                    task="max_rounds",
+                    max_rounds=max_r,
+                    last_turn_id=turn_id or eff_state.last_turn_id,
+                    last_verdict="max_rounds",
+                    last_message=msg,
+                    last_next_cmd=safe_cmd,
+                    gate_reason=reason,
+                    version=eff_state.version + 1,
+                )
+                return nxt, [
+                    WorkflowEffect(
+                        "notify_ui",
+                        {
+                            "slug": state.slug,
+                            "status": "max_rounds",
+                            "domain": domain,
+                            "wf": nxt.wf,
+                            "round": nxt.review_round,
+                            "max_rounds": max_r,
+                            "message": msg,
+                            "gate_reason": reason,
+                            "next_cmd": safe_cmd,
+                        },
+                    )
+                ]
+
+            next_round = eff_state.review_round + 1
+            if gate_note:
+                msg = f"{gate_note} · 自动 Review 第 {next_round}/{max_r} 轮"
+            elif safe_cmd:
+                preview = safe_cmd if len(safe_cmd) <= 80 else safe_cmd[:77] + "..."
+                msg = f"自动 Review 第 {next_round}/{max_r} 轮 · 执行指令：{preview}"
+            else:
+                msg = f"自动 Review 第 {next_round}/{max_r} 轮"
+            nxt = replace(
+                eff_state,
+                task="review",
+                review_round=next_round,
+                max_rounds=max_r,
+                last_turn_id=turn_id or eff_state.last_turn_id,
+                last_verdict="review",
+                last_message=msg,
+                last_next_cmd=safe_cmd,
+                gate_reason=gate_note,
+                version=eff_state.version + 1,
+            )
+            return nxt, [
+                WorkflowEffect(
+                    "inject_review",
+                    {
+                        "slug": state.slug,
+                        "domain": domain,
+                        "wf": nxt.wf,
+                        "phase_id": phase_arg,
+                        "round": next_round,
+                        "max_rounds": max_r,
+                        "next_cmd": safe_cmd,
+                        "kickstart": build_review_kickstart_line(
+                            domain,
+                            state.slug,
+                            phase_id=phase_arg,
+                            round_number=next_round,
+                            max_rounds=max_r,
+                            next_cmd=safe_cmd,
+                        ),
+                    },
+                ),
+                WorkflowEffect(
+                    "notify_ui",
+                    {
+                        "slug": state.slug,
+                        "status": "review",
+                        "domain": domain,
+                        "wf": nxt.wf,
+                        "round": next_round,
+                        "max_rounds": max_r,
+                        "message": msg,
+                        "gate_reason": gate_note,
+                        "next_cmd": safe_cmd,
+                    },
+                ),
+            ]
+
+    return state, []
+
+
+def replay_workflow(
+    slug: str,
+    events: list[WorkflowEvent],
+    *,
+    kind: str = "spec",
+    initial_status: str = "draft",
+) -> WorkflowState:
+    """Deterministically reconstruct `WorkflowState` from an ordered event stream."""
+    state = initial_workflow_state(slug, kind=kind, status=initial_status)
+    for ev in events:
+        state, _ = reduce_workflow(state, ev)
+    return state

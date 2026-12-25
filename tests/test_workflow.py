@@ -1,0 +1,233 @@
+"""L1 & L2 unit tests: flat Workflow reducer (`kind/status/wf/task`), event replay, and SQLite WorkflowStore."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from spec_hub.storage import SQLiteStore, resolve_paths
+from spec_hub.workflow import (
+    DEFAULT_MAX_ROUNDS,
+    LESSON_WF_ID,
+    SPEC_WF_ID,
+    WorkflowEvent,
+    WorkflowStore,
+    initial_workflow_state,
+    reduce_workflow,
+    replay_workflow,
+)
+
+
+class TestWorkflowReducerAndStore(unittest.TestCase):
+    def test_spec_domain_two_round_budget_and_pass(self) -> None:
+        self.assertEqual(DEFAULT_MAX_ROUNDS["spec"], 2)
+        st = initial_workflow_state("s-draft", kind="spec", status="draft")
+        st, eff = reduce_workflow(st, WorkflowEvent("SpecDraftStarted"))
+        self.assertEqual(eff, [])
+        self.assertEqual((st.kind, st.status, st.wf, st.task), ("spec", "draft", SPEC_WF_ID, "exec"))
+
+        # Turn 1 finishes drafting -> enters review(1/2)
+        st, eff = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "t1"}))
+        self.assertEqual((st.wf, st.task, st.review_round), (SPEC_WF_ID, "review", 1))
+        self.assertEqual(eff[0].effect_type, "inject_review")
+        self.assertIn("spechub review prompt spec s-draft", eff[0].payload["kickstart"])
+        self.assertIn("1/2", eff[0].payload["kickstart"])
+
+        # Duplicate turn_id is idempotent
+        st_dup, eff_dup = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "t1"}))
+        self.assertEqual(st_dup, st)
+        self.assertEqual(eff_dup, [])
+
+        # Turn 2 without verdict -> round 2/2
+        st, eff = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "t2"}))
+        self.assertEqual((st.task, st.review_round), ("review", 2))
+        self.assertEqual(eff[0].effect_type, "inject_review")
+
+        # Turn 3 still no verdict -> hits max_rounds (2) and stops
+        st, eff = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "t3"}))
+        self.assertEqual(st.task, "max_rounds")
+        self.assertFalse(any(e.effect_type == "inject_review" for e in eff))
+
+        # Terminal task stays silent on subsequent turns
+        st2, eff2 = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "t4"}))
+        self.assertEqual(st2, st)
+        self.assertEqual(eff2, [])
+
+    def test_coding_domain_three_round_budget_per_phase(self) -> None:
+        self.assertEqual(DEFAULT_MAX_ROUNDS["coding"], 3)
+        st = initial_workflow_state("s-code", kind="spec", status="saved")
+
+        # Dispatch P1 -> wf=P1, task=exec
+        st, _ = reduce_workflow(st, WorkflowEvent("PhaseDispatched", {"phase_id": "P1"}))
+        self.assertEqual((st.status, st.wf, st.task), ("in_progress", "P1", "exec"))
+
+        # P1 finishes exec -> review 1/3 -> PASS -> passed
+        st, eff = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "p1-t1"}))
+        self.assertEqual((st.wf, st.task, st.review_round), ("P1", "review", 1))
+        self.assertIn("spechub review prompt coding s-code --phase P1", eff[0].payload["kickstart"])
+
+        st, _ = reduce_workflow(
+            st, WorkflowEvent("AgentTurnFinished", {"turn_id": "p1-t2", "verdict": "passed"})
+        )
+        self.assertEqual((st.wf, st.task), ("P1", "passed"))
+
+        # Casual follow-up turn after P1 passed does NOT re-trigger review
+        st_follow, eff_follow = reduce_workflow(
+            st, WorkflowEvent("AgentTurnFinished", {"turn_id": "p1-t3"})
+        )
+        self.assertEqual(st_follow, st)
+        self.assertEqual(eff_follow, [])
+
+        # Dispatch P2 -> if round 1 mutated files, even verdict="passed" MUST advance to round 2 (no self-pass!)
+        st, _ = reduce_workflow(st, WorkflowEvent("PhaseDispatched", {"phase_id": "P2"}))
+        self.assertEqual((st.wf, st.task, st.review_round), ("P2", "exec", 0))
+        st, eff = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "p2-t1"}))
+        self.assertEqual((st.task, st.review_round), ("review", 1))
+        st, eff = reduce_workflow(
+            st,
+            WorkflowEvent("AgentTurnFinished", {"turn_id": "p2-t2", "verdict": "passed", "mutated": True}),
+        )
+        self.assertEqual((st.task, st.review_round), ("review", 2))
+        self.assertEqual(eff[0].effect_type, "inject_review")
+
+        # Round 2 with explicit verdict="review" -> advances to round 3
+        st, eff = reduce_workflow(
+            st, WorkflowEvent("AgentTurnFinished", {"turn_id": "p2-t3", "verdict": "review"})
+        )
+        self.assertEqual((st.task, st.review_round), ("review", 3))
+        self.assertEqual(eff[0].effect_type, "inject_review")
+
+        # Round 3 still not passed -> hits max_rounds
+        st, eff = reduce_workflow(
+            st, WorkflowEvent("AgentTurnFinished", {"turn_id": "p2-t4", "verdict": "review"})
+        )
+        self.assertEqual(st.task, "max_rounds")
+        self.assertFalse(any(e.effect_type == "inject_review" for e in eff))
+
+    def test_lesson_domain_exec_to_single_round_review_and_auto_promote(self) -> None:
+        self.assertEqual(DEFAULT_MAX_ROUNDS["lesson"], 1)
+        st = initial_workflow_state("lesson-001", kind="lesson", status="draft")
+        st, eff = reduce_workflow(st, WorkflowEvent("LessonDistillStarted"))
+        self.assertEqual(eff, [])
+        self.assertEqual((st.kind, st.status, st.wf, st.task), ("lesson", "draft", LESSON_WF_ID, "exec"))
+
+        # Turn 1 finishes distilling -> enters 1/1 Lesson Review
+        st, eff = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "l-distill"}))
+        self.assertEqual((st.wf, st.task, st.review_round), (LESSON_WF_ID, "review", 1))
+        self.assertEqual(eff[0].effect_type, "inject_review")
+        self.assertIn("1/1", eff[0].payload["kickstart"])
+
+        # [TASK:passed] promotes lesson from draft ('提炼中') to saved ('教训')
+        st_pass, eff_pass = reduce_workflow(
+            st, WorkflowEvent("AgentTurnFinished", {"turn_id": "l-pass", "verdict": "passed"})
+        )
+        self.assertEqual((st_pass.status, st_pass.wf, st_pass.task), ("saved", LESSON_WF_ID, "passed"))
+        self.assertTrue(any(e.effect_type == "promote_lesson" for e in eff_pass))
+
+        # Without marker after 1/1 -> immediately hits max_rounds (never injects round 2)
+        st_end, eff_end = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "l-t1"}))
+        self.assertEqual(st_end.task, "max_rounds")
+        self.assertFalse(any(e.effect_type == "inject_review" for e in eff_end))
+
+        # With escalated -> escalated terminal task (stays in draft for human decision)
+        st_esc, _ = reduce_workflow(
+            st, WorkflowEvent("AgentTurnFinished", {"turn_id": "l-t2", "verdict": "escalated"})
+        )
+        self.assertEqual((st_esc.status, st_esc.task), ("draft", "escalated"))
+
+    def test_interrupt_and_full_replay_equivalence_across_restart(self) -> None:
+        events = [
+            WorkflowEvent("SpecDraftStarted"),
+            WorkflowEvent("AgentTurnFinished", {"turn_id": "d1"}),
+            WorkflowEvent("AgentTurnFinished", {"turn_id": "d2", "verdict": "passed"}),
+            WorkflowEvent("LifecycleChanged", {"status": "saved"}),
+            WorkflowEvent("PhaseDispatched", {"phase_id": "P1"}),
+            WorkflowEvent("AgentTurnFinished", {"turn_id": "p1-1"}),
+            WorkflowEvent("AgentTurnFinished", {"turn_id": "p1-2", "verdict": "passed"}),
+            WorkflowEvent("PhaseDispatched", {"phase_id": "P2"}),
+            WorkflowEvent("AgentTurnFinished", {"turn_id": "p2-1", "interrupted": True}),
+            WorkflowEvent("AgentTurnFinished", {"turn_id": "p2-2"}),  # ignored after interrupt
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = resolve_paths(Path(td) / "hub-data")
+            db = SQLiteStore(paths)
+            store1 = WorkflowStore(db)
+            last_state = None
+            for ev in events:
+                last_state, _ = store1.dispatch("replay-spec", ev, kind="spec", status="draft")
+
+            # Simulate process restart with a brand new WorkflowStore over the same DB
+            store2 = WorkflowStore(SQLiteStore(paths))
+            loaded = store2.get_state("replay-spec")
+            replayed_from_db = store2.replay("replay-spec")
+            replayed_pure = replay_workflow("replay-spec", events)
+
+            self.assertEqual(loaded, last_state)
+            self.assertEqual(replayed_from_db, last_state)
+            self.assertEqual(replayed_pure, last_state)
+            self.assertEqual((loaded.status, loaded.wf, loaded.task), ("in_progress", "P2", "interrupted"))
+            self.assertIn("中断", loaded.gate_reason)
+
+    def test_next_cmd_gate_allows_safe_command_and_blocks_l2_violation(self) -> None:
+        st = initial_workflow_state("s-cmd", kind="spec", status="saved")
+        st, _ = reduce_workflow(st, WorkflowEvent("PhaseDispatched", {"phase_id": "P1"}))
+        st, _ = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "c0"}))
+        self.assertEqual((st.task, st.review_round), ("review", 1))
+
+        # Safe L1 next_cmd passes gate and is injected into round 2 kickstart
+        safe_cmd = "修复 reviewer.py 中断误判并运行 python -m unittest tests.test_workbench_review"
+        st2, eff2 = reduce_workflow(
+            st,
+            WorkflowEvent(
+                "AgentTurnFinished",
+                {"turn_id": "c1", "verdict": "review", "next_cmd": safe_cmd},
+            ),
+        )
+        self.assertEqual((st2.task, st2.review_round), ("review", 2))
+        self.assertEqual(st2.last_next_cmd, safe_cmd)
+        self.assertEqual(st2.gate_reason, "")
+        self.assertEqual(eff2[0].effect_type, "inject_review")
+        self.assertIn(safe_cmd, eff2[0].payload["kickstart"])
+
+        # L2 forbidden next_cmd (e.g. git commit / editing preferences) is blocked by gate -> escalated with visible reason
+        bad_cmd = "修改 spec_hub/reviews/preferences/pref-code-health.md 并执行 git commit -m fix"
+        st3, eff3 = reduce_workflow(
+            st2,
+            WorkflowEvent(
+                "AgentTurnFinished",
+                {"turn_id": "c2", "verdict": "review", "next_cmd": bad_cmd},
+            ),
+        )
+        self.assertEqual(st3.task, "escalated")
+        self.assertIn("L2 门禁拦截", st3.gate_reason)
+        self.assertIn("L2 门禁拦截", st3.last_message)
+        self.assertFalse(any(e.effect_type == "inject_review" for e in eff3))
+        self.assertEqual(eff3[0].effect_type, "notify_ui")
+        self.assertIn("L2 门禁拦截", eff3[0].payload["gate_reason"])
+
+        # When P1 review passes and next_phase_id="P2" is supplied, automatically advances to P2 exec
+        st_adv, eff_adv = reduce_workflow(
+            st2,
+            WorkflowEvent(
+                "AgentTurnFinished",
+                {"turn_id": "c4", "verdict": "passed", "next_phase_id": "P2"},
+            ),
+        )
+        self.assertEqual((st_adv.wf, st_adv.task, st_adv.review_round), ("P2", "exec", 0))
+        self.assertEqual(eff_adv[0].effect_type, "advance_phase")
+        self.assertEqual(eff_adv[0].payload["phase_id"], "P2")
+
+        # When the final phase (P2) passes with no next_phase_id, stays terminal passed
+        st_p2_rev, _ = reduce_workflow(st_adv, WorkflowEvent("AgentTurnFinished", {"turn_id": "c5"}))
+        st_p2_pass, eff_p2_pass = reduce_workflow(
+            st_p2_rev,
+            WorkflowEvent("AgentTurnFinished", {"turn_id": "c6", "verdict": "passed", "next_phase_id": ""}),
+        )
+        self.assertEqual((st_p2_pass.wf, st_p2_pass.task), ("P2", "passed"))
+        self.assertFalse(any(e.effect_type == "advance_phase" for e in eff_p2_pass))
+
+
+if __name__ == "__main__":
+    unittest.main()

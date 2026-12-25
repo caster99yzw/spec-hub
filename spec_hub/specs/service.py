@@ -420,6 +420,7 @@ class SpecService:
         project_name: str,
         title: str,
         content: str | None = None,
+        status: str = "saved",
         category: str = "",
         source_spec_slug: str | None = None,
         source_session_id: str | None = None,
@@ -429,6 +430,8 @@ class SpecService:
         touched_paths: list[str] | None = None,
         existing_code: str | None = None,
     ) -> dict[str, Any]:
+        if status not in VALID_STATUSES:
+            raise ValueError(f"Invalid lesson status: {status}")
         project = self.projects.require(project_name)
         source_spec: dict[str, Any] | None = None
         if source_spec_slug:
@@ -453,6 +456,7 @@ class SpecService:
                 project_name=project["name"],
                 project_root=project["root_path"],
                 date_str=date_str,
+                status=status,
                 category=category.strip(),
                 source_spec_code=source_spec["code"] if source_spec else "",
                 source_spec_slug=source_spec["slug"] if source_spec else "",
@@ -473,7 +477,7 @@ class SpecService:
             title=parsed.title or title.strip() or code,
             project_id=project["id"],
             project_name=project["name"],
-            status="saved",
+            status=status,
             storage_mode="central",
             file_path=str(target.resolve()),
             phases=parsed.phases_as_dicts(),
@@ -572,6 +576,20 @@ class SpecService:
             "hook_results": hook_results,
         }
 
+    def _sync_workflow_lifecycle(self, spec: dict[str, Any], new_status: str) -> None:
+        """Keep `workflow_states` synchronized whenever `specs.status` changes via CLI or API."""
+        slug = str(spec.get("slug") or "").strip()
+        if not slug:
+            return
+        from spec_hub.workflow import WorkflowEvent, WorkflowStore
+
+        WorkflowStore(self.store).dispatch(
+            slug,
+            WorkflowEvent("LifecycleChanged", {"status": new_status}),
+            kind=str(spec.get("kind") or "spec"),
+            status=new_status,
+        )
+
     def set_status(
         self,
         slug: str,
@@ -613,6 +631,7 @@ class SpecService:
             no_hooks=no_hooks,
         )
         updated = self.specs.get(slug) or updated
+        self._sync_workflow_lifecycle(updated, new_status)
         updated["hook_results"] = before + after
         return updated
 
@@ -714,7 +733,13 @@ class SpecService:
         updated["hook_results"] = before + after
         return updated
 
-    def archive_spec(self, slug: str, *, no_hooks: bool = False) -> dict[str, Any]:
+    def archive_spec(
+        self,
+        slug: str,
+        *,
+        no_hooks: bool = False,
+        exclude_from_search: bool = False,
+    ) -> dict[str, Any]:
         rec = self.sync_spec(slug)
         project = self.projects.require(rec["project"])
         old_status = rec["status"]
@@ -778,9 +803,13 @@ class SpecService:
         if from_draft:
             ext_data["archived_from"] = "draft"
             ext_data["exclude_from_search"] = True
+        if exclude_from_search:
+            ext_data["exclude_from_search"] = True
 
         updated = self.specs.save(
             slug=rec["slug"],
+            code=rec["code"],
+            kind=rec["kind"],
             title=parsed.title if parsed else rec["title"],
             project_id=rec["project_id"],
             project_name=rec["project"],
@@ -807,8 +836,20 @@ class SpecService:
             no_hooks=no_hooks,
         )
         updated = self.specs.get(slug) or updated
+        self._sync_workflow_lifecycle(updated, "archived")
         updated["hook_results"] = before + after
         return updated
+
+    def delete_lesson(self, ref: str) -> dict[str, Any]:
+        """Physically delete a discarded LESSON (both markdown file and SQLite records)."""
+        deleted = self.specs.delete_lesson(ref)
+        file_path = Path(deleted["file_path"])
+        if file_path.is_file():
+            try:
+                file_path.unlink()
+            except OSError:
+                pass
+        return deleted
 
     # ── Local OS Shortcuts ────────────────────────────────────────────────
 

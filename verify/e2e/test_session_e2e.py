@@ -126,7 +126,28 @@ def test_real_conpty_multi_session_hooks_clear_and_verify_isolation(live_workben
         assert stop2["status"] == "idle"
         assert "hook_output" not in stop2
 
-        # 4. Closing verify sessions removes them cleanly without affecting main session
+        # 4. SubagentStart keeps main session `running` across intermediate Stop until SubagentStop
+        sub_start = client.post(
+            f"/api/sessions/{main_sid}/hook",
+            json={"hook_event_name": "SubagentStart", "agent_id": "e2e-sub-1"},
+        ).json()
+        assert sub_start["status"] == "running"
+        stop_during_sub = client.post(
+            f"/api/sessions/{main_sid}/hook",
+            json={"hook_event_name": "Stop", "last_assistant_message": "等待 Subagent…"},
+        ).json()
+        assert stop_during_sub["status"] == "running"
+        client.post(
+            f"/api/sessions/{main_sid}/hook",
+            json={"hook_event_name": "SubagentStop", "agent_id": "e2e-sub-1"},
+        )
+        stop_after_sub = client.post(
+            f"/api/sessions/{main_sid}/hook",
+            json={"hook_event_name": "Stop", "last_assistant_message": "[TASK:passed]"},
+        ).json()
+        assert stop_after_sub["status"] == "idle"
+
+        # 5. Closing verify sessions removes them cleanly without affecting main session
         assert client.delete(f"/api/sessions/{v1['session_id']}").status_code == 200
         assert client.delete(f"/api/sessions/{v2['session_id']}").status_code == 200
 

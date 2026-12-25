@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spec-hub"
-version = "0.4.2"
+version = "0.5.0"
 description = "CLI-First vertical Spec lifecycle manager, multi-Claude workbench, and lifecycle plugin system"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -32,6 +32,10 @@ where = ["."]
 include = ["spec_hub*"]
 
 [tool.setuptools.package-data]
+"spec_hub.reviews" = [
+    "preferences/*.md",
+    "preferences/*/*.md",
+]
 "spec_hub.workbench" = [
     "prompts/*.md",
     "static/*",

@@ -319,6 +319,7 @@ def default_lesson_template(
     project_name: str,
     project_root: str = "",
     date_str: str,
+    status: str = "saved",
     category: str = "",
     source_spec_code: str = "",
     source_spec_slug: str = "",
@@ -330,9 +331,16 @@ def default_lesson_template(
 ) -> str:
     """Standard Markdown format for an independent LESSON-NNN asset."""
     root_part = f" (`{project_root}`)" if project_root else ""
+    status_label = {
+        "draft": "提炼中（draft）",
+        "saved": "已保存（saved）",
+        "in_progress": "提炼中（in_progress）",
+        "done": "已完成（done）",
+        "archived": "已归档（archived）",
+    }.get(status, f"已保存（{status}）")
     meta_lines = [
         f"> 编号：{code}",
-        f"> 状态：已保存（saved） · 创建于 {date_str}",
+        f"> 状态：{status_label} · 创建于 {date_str}",
         f"> 项目：{project_name}{root_part}",
     ]
     if category:
