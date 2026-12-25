@@ -1,8 +1,8 @@
-# Spec Hub (`v0.5.1`)
+# Spec Hub (`v0.6.0`)
 
 CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工作台与声明式生命周期插件系统。
 
-> 当前版本：**v0.5.1**
+> 当前版本：**v0.6.0**
 
 ## 设计边界与脱敏约束
 
@@ -36,6 +36,7 @@ spec-hub/
 │   ├── verifies/     # 仓库级常驻 verify/*.md 扫描、递归子仓 Git Diff 检测与产物目录管理
 │   ├── workbench/    # 127.0.0.1 双栏工作台、pywebview 桌面壳、多页签 ConPTY 会话、L1 自动 Review 闭环与离线静态资源
 │   ├── plugins/      # 声明式 plugin.json 清单、插件安装/卸载/作用域与生命周期 Hook 调度
+│   ├── intake/       # 极简 SQLite 接单池与工作台托管自动接单 Daemon（Pull-Only 插件解耦）
 │   ├── storage/      # data/ 目录解析与 SQLite + FTS5 trigram 迁移管理
 │   └── cli.py        # 全局 CLI `spechub`（全命令支持 `--json`）
 ├── tests/            # 单元测试（快速、逻辑正确，使用进程内 FakeGit / FakePtyProcess）
@@ -82,6 +83,10 @@ spec-hub/
   - `spechub plugin scope <name> (--projects P1,P2 | --all)`
   - `spechub plugin list [--json]`
   - `spechub plugin test <name> <event> <slug>`
+- **自动接单池（Intake）**
+  - `spechub intake list [--status queued|claimed|done|dismissed|error] [--project P] [--json]`
+  - `spechub intake pull [--plugin <name>] [--json]`
+  - 工作台左下角「接单池」托盘式上弹菜单托管 Daemon 启停、待接单忽略与已接单跳转原生 Spec（不遮挡/切走主工作区）；启动 Daemon 后自动周期拉单并直接取件创建 `draft` Spec、拉起可见终端进入既有起草与 Spec Review 管线（不跨大阶段自动进入编码、不阻塞同项目起草），原生归档/完成 Spec 时单向同步订单为 `done`（严禁自动 `git commit / push / archive`）。
 
 ## 生命周期 Plugin / Hook 协议
 
@@ -104,7 +109,7 @@ spec-hub/
 }
 ```
 
-- 支持事件：`before_save`、`after_save`、`before_status_change`、`after_status_change`、`after_phase_done`、`before_archive`、`after_archive`、`before_session_start`。
+- 支持事件：`before_save`、`after_save`、`before_status_change`、`after_status_change`、`after_phase_done`、`before_archive`、`after_archive`、`before_session_start`、`intake_pull`、`after_intake_claimed`。
 - 通信协议：通过子进程 `stdin` 传入 JSON（`event`, `spec`, `project`, `changes`, `ext_data`），读取 `stdout` JSON（`ok`, `message`, `ext_links: [{label, url}]`, `ext_data: {...}`, `env: {...}` — 其中 `env` 在 `before_session_start` 时注入会话环境，不覆盖已有环境变量）。
 - 失败策略：`on_error: "block"` 阻断操作并如实报错；`on_error: "warn"` 记录诊断信息继续执行。
 - 隔离性：所有插件登记在 `data/plugins.json`（Git URL 克隆在 `data/plugins/<name>/`），按 `mtime` 热重载，只读 CLI 命令零插件加载开销。

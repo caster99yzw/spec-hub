@@ -888,3 +888,149 @@ html, body {
 .gate-issues-list li::marker {
   color: var(--amber);
 }
+
+/* Intake Pool Tray-Style Bottom Popover Menu */
+.intake-popover-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.intake-pool-btn {
+  position: relative;
+}
+.intake-pool-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.intake-popover {
+  position: fixed;
+  left: 12px;
+  bottom: 52px;
+  width: min(280px, calc(100vw - 24px));
+  max-height: 50vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-1, #141824);
+  border: 1px solid var(--border-strong, rgba(122, 162, 255, 0.25));
+  border-radius: var(--radius-md, 10px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  z-index: 60;
+  overflow: hidden;
+}
+.intake-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-2);
+}
+.intake-popover-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.intake-popover-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+.intake-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.intake-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  border: 1px solid transparent;
+}
+.intake-row.clickable {
+  cursor: pointer;
+}
+.intake-row.clickable:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+.intake-row-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.intake-row-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.intake-row-meta {
+  font-size: 11px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.intake-row-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.intake-row-status {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-0);
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+.intake-row-status.queued {
+  background: rgba(122, 162, 255, 0.14);
+  color: var(--accent-bright, #7aa2ff);
+}
+.intake-row-status.claimed {
+  background: var(--bg-0);
+  color: var(--text-2);
+}
+.intake-row-status.error {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
+.intake-row-status.done {
+  background: rgba(63, 209, 139, 0.12);
+  color: var(--green, #3fd18b);
+}
+.intake-dismiss-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 14px;
+  line-height: 1;
+  border-radius: 4px;
+}
+.intake-dismiss-btn:hover {
+  color: var(--text-1);
+  background: var(--bg-hover);
+}
+

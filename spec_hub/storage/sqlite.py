@@ -103,6 +103,43 @@ CREATE TABLE IF NOT EXISTS workflow_events (
 
 CREATE INDEX IF NOT EXISTS idx_workflow_events_slug ON workflow_events(slug, seq);
 
+CREATE TABLE IF NOT EXISTS intake_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plugin_name TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    project_name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    priority INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK(status IN ('queued', 'claimed', 'done', 'dismissed', 'error')),
+    spec_slug TEXT,
+    ext_links_json TEXT NOT NULL DEFAULT '[]',
+    ext_data_json TEXT NOT NULL DEFAULT '{}',
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(plugin_name, external_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_intake_orders_status ON intake_orders(status, priority DESC, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_intake_orders_project ON intake_orders(project_name, status);
+CREATE INDEX IF NOT EXISTS idx_intake_orders_spec_slug ON intake_orders(spec_slug);
+
+CREATE TABLE IF NOT EXISTS intake_cursors (
+    plugin_name TEXT PRIMARY KEY,
+    cursor TEXT NOT NULL DEFAULT '',
+    last_pulled_at TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS intake_settings (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    poll_interval_seconds INTEGER NOT NULL DEFAULT 60,
+    max_concurrent INTEGER NOT NULL DEFAULT 2,
+    updated_at TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS specs_fts USING fts5(
     spec_id UNINDEXED,
     slug,

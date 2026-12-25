@@ -563,6 +563,138 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
         page.locator(f'.spec-card[data-slug="{live_workbench.spec_slug}"]').click()
         page.locator("#reviewer-asset-select").wait_for(state="hidden", timeout=5_000)
 
+        # 10. Intake Pool tray popover & live Daemon E2E:
+        #     install mock intake_pull plugin (2 same-project Chinese orders),
+        #     test dismiss & jump, then click "启动" to verify live Daemon auto-pulls & claims
+        #     both into draft Specs with visible terminals, and archiving syncs order -> "已完成"
+        import json as _json_intake
+        from spec_hub.intake import IntakeRepository
+        from spec_hub.plugins import PluginRegistry
+
+        plg_dir = live_workbench.output_dir / "mock-intake-e2e"
+        plg_dir.mkdir(parents=True, exist_ok=True)
+        (plg_dir / "pull.py").write_text(
+            "import json\n"
+            "print(json.dumps({\n"
+            "  'ok': True, 'cursor': 'e2e-c1',\n"
+            "  'items': [\n"
+            "    {'external_id': 'E2E-1', 'project': 'alpha-app', 'title': 'E2E 接单池待办', 'priority': 5},\n"
+            "    {'external_id': 'E2E-2', 'project': 'alpha-app', 'title': 'E2E 同项目并行草稿A', 'priority': 4},\n"
+            "    {'external_id': 'E2E-3', 'project': 'alpha-app', 'title': 'E2E 同项目并行草稿B', 'priority': 3}\n"
+            "  ]\n"
+            "}, ensure_ascii=False))\n",
+            encoding="utf-8",
+        )
+        (plg_dir / "plugin.json").write_text(
+            _json_intake.dumps(
+                {
+                    "name": "mock-intake-e2e",
+                    "version": "1.0.0",
+                    "description": "E2E mock intake source",
+                    "hooks": [
+                        {
+                            "event": "intake_pull",
+                            "command": ["{python}", "{plugin_dir}/pull.py"],
+                            "timeout_seconds": 10,
+                            "on_error": "warn",
+                        }
+                    ],
+                    "required_env": [],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        PluginRegistry(resolve_paths(live_workbench.data_dir)).install(str(plg_dir))
+
+        # Seed one claimed order bound to live_workbench.spec_slug to verify click-to-jump
+        intake_repo = IntakeRepository(svc.store)
+        intake_repo.ingest_items(
+            "mock-intake-e2e",
+            [{"external_id": "E2E-CLAIMED", "project": "alpha-app", "title": "E2E 已接单跳转"}],
+            registered_projects={"alpha-app"},
+        )
+        intake_repo.claim_next_queued(spec_slug=live_workbench.spec_slug)
+
+        # Pull via API first to verify queued UI rendering & dismiss before enabling Daemon
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            pull_resp = client.post("/api/intake/pull", json={})
+            assert pull_resp.status_code == 200
+
+        page.click("#btn-intake-pool")
+        page.locator("#intake-popover").wait_for(state="visible", timeout=5_000)
+        assert page.locator("#spec-workspace").is_visible()
+        assert page.locator("#btn-intake-pull").count() == 0
+        pending_row = page.locator('#intake-order-list .intake-row[data-status="queued"]').first
+        pending_row.wait_for(state="visible", timeout=6_000)
+        assert "E2E 接单池待办" in pending_row.inner_text()
+        assert "待接单" in pending_row.inner_text()
+        page.screenshot(path=str(live_workbench.screenshots_dir / "06-intake-pool.png"))
+
+        # Dismiss E2E-1 inside popover
+        pending_row.locator(".intake-dismiss-btn").click()
+        page.wait_for_function(
+            "() => !document.getElementById('intake-order-list').innerText.includes('E2E 接单池待办')",
+            timeout=5_000,
+        )
+
+        # Click "启动" -> live Daemon immediately wakes up and claims BOTH same-project queued orders (E2E-2 & E2E-3)
+        page.click("#btn-intake-toggle-daemon")
+        page.wait_for_function(
+            "() => (document.getElementById('btn-intake-toggle-daemon')?.innerText || '').trim() === '停止'",
+            timeout=5_000,
+        )
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            import time as _time
+
+            claimed_both = False
+            deadline = _time.monotonic() + 12.0
+            e2e2_slug = ""
+            while _time.monotonic() < deadline:
+                orders_now = client.get("/api/intake/orders").json()["orders"]
+                by_ext = {o["external_id"]: o for o in orders_now}
+                if (
+                    by_ext.get("E2E-2", {}).get("status") == "claimed"
+                    and by_ext.get("E2E-3", {}).get("status") == "claimed"
+                    and by_ext["E2E-2"].get("spec_slug")
+                    and by_ext["E2E-3"].get("spec_slug")
+                ):
+                    claimed_both = True
+                    e2e2_slug = by_ext["E2E-2"]["spec_slug"]
+                    break
+                _time.sleep(0.25)
+            assert claimed_both, "Live Daemon did not auto-claim both same-project queued orders"
+
+            # Verify claimed Spec is draft with live visible ConPTY session & intact Chinese title
+            sp2 = client.get(f"/api/specs/{e2e2_slug}").json()
+            assert sp2["status"] == "draft"
+            assert sp2["title"] == "E2E 同项目并行草稿A"
+            assert sp2["session"] is not None
+
+            # Archiving the claimed Spec one-way syncs the intake order to `done` ("已完成")
+            arch = client.post(f"/api/specs/{e2e2_slug}/archive", json={"no_hooks": True})
+            assert arch.status_code == 200
+
+        # Refresh popover & verify E2E-2 shows "已完成", stop Daemon, then click claimed row to jump
+        page.click("#btn-intake-toggle-daemon")
+        page.wait_for_function(
+            "() => (document.getElementById('btn-intake-toggle-daemon')?.innerText || '').trim() === '启动'",
+            timeout=5_000,
+        )
+        done_row = page.locator(f'#intake-order-list .intake-row[data-spec-slug="{e2e2_slug}"]')
+        done_row.wait_for(state="visible", timeout=5_000)
+        assert "已完成" in done_row.inner_text()
+
+        claimed_row = page.locator(
+            f'#intake-order-list .intake-row[data-spec-slug="{live_workbench.spec_slug}"]'
+        )
+        claimed_row.wait_for(state="visible", timeout=5_000)
+        assert "已接单" in claimed_row.inner_text()
+        claimed_row.click()
+        page.locator("#intake-popover").wait_for(state="hidden", timeout=5_000)
+        assert page.locator("#spec-workspace").is_visible()
+
         assert console_errors == [], f"Unexpected browser console errors: {console_errors}"
         assert page_errors == [], f"Unexpected uncaught page errors: {page_errors}"
     finally:

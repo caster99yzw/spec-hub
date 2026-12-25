@@ -576,6 +576,15 @@ class SpecService:
             "hook_results": hook_results,
         }
 
+    def _sync_intake_order_done(self, spec_slug: str) -> None:
+        """One-way terminal sync: mark any bound intake order `done` when its Spec finishes/archives."""
+        slug = str(spec_slug or "").strip()
+        if not slug:
+            return
+        from spec_hub.intake import IntakeRepository
+
+        IntakeRepository(self.store).mark_done_by_spec_slug(slug)
+
     def _sync_workflow_lifecycle(self, spec: dict[str, Any], new_status: str) -> None:
         """Keep `workflow_states` synchronized whenever `specs.status` changes via CLI or API."""
         slug = str(spec.get("slug") or "").strip()
@@ -632,6 +641,8 @@ class SpecService:
         )
         updated = self.specs.get(slug) or updated
         self._sync_workflow_lifecycle(updated, new_status)
+        if new_status == "done":
+            self._sync_intake_order_done(updated["slug"])
         updated["hook_results"] = before + after
         return updated
 
@@ -837,6 +848,7 @@ class SpecService:
         )
         updated = self.specs.get(slug) or updated
         self._sync_workflow_lifecycle(updated, "archived")
+        self._sync_intake_order_done(updated["slug"])
         updated["hook_results"] = before + after
         return updated
 

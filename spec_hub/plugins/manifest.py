@@ -18,6 +18,8 @@ VALID_EVENTS = (
     "before_archive",
     "after_archive",
     "before_session_start",
+    "intake_pull",
+    "after_intake_claimed",
 )
 VALID_ON_ERROR = ("block", "warn")
 

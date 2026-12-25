@@ -39,20 +39,19 @@ class HookDispatcher:
         self.paths = paths or resolve_paths()
         self.registry = registry or PluginRegistry(self.paths)
 
-    def _run_hook(
+    def _exec_hook_process(
         self,
         *,
-        plugin_name: str,
         plugin_dir: Path,
         hook: dict[str, Any],
         payload: dict[str, Any],
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any] | None, str | None, int | None]:
+        """Run a short-lived plugin hook subprocess and return `(parsed_json, error_msg, exit_code)`."""
         argv = expand_command(hook["command"], plugin_dir)
         timeout = float(hook.get("timeout_seconds", 30))
-        on_error = hook.get("on_error", "warn")
-        event = hook["event"]
 
         try:
+            env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
             proc = subprocess.run(
                 argv,
                 input=json.dumps(payload, ensure_ascii=False),
@@ -62,29 +61,12 @@ class HookDispatcher:
                 errors="replace",
                 timeout=timeout,
                 cwd=str(plugin_dir),
+                env=env,
             )
         except subprocess.TimeoutExpired:
-            return {
-                "plugin": plugin_name,
-                "event": event,
-                "ok": False,
-                "on_error": on_error,
-                "message": f"Hook timed out after {timeout}s",
-                "ext_links": [],
-                "ext_data": {},
-                "exit_code": None,
-            }
+            return None, f"Hook timed out after {timeout}s", None
         except OSError as exc:
-            return {
-                "plugin": plugin_name,
-                "event": event,
-                "ok": False,
-                "on_error": on_error,
-                "message": f"Failed to launch hook: {exc}",
-                "ext_links": [],
-                "ext_data": {},
-                "exit_code": None,
-            }
+            return None, f"Failed to launch hook: {exc}", None
 
         stdout = (proc.stdout or "").strip()
         stderr = (proc.stderr or "").strip()
@@ -103,38 +85,40 @@ class HookDispatcher:
                 if parsed_out and parsed_out.get("message")
                 else (stderr or stdout or f"Exited with code {proc.returncode}")
             )
-            return {
-                "plugin": plugin_name,
-                "event": event,
-                "ok": False,
-                "on_error": on_error,
-                "message": msg,
-                "ext_links": [],
-                "ext_data": {},
-                "exit_code": proc.returncode,
-            }
+            return None, msg, proc.returncode
 
         if parsed_out is None:
             if not stdout:
-                return {
-                    "plugin": plugin_name,
-                    "event": event,
-                    "ok": True,
-                    "on_error": on_error,
-                    "message": "",
-                    "ext_links": [],
-                    "ext_data": {},
-                    "exit_code": 0,
-                }
+                return {}, None, 0
+            return None, f"Hook returned non-JSON stdout: {stdout[:200]}", 0
+
+        return parsed_out, None, 0
+
+    def _run_hook(
+        self,
+        *,
+        plugin_name: str,
+        plugin_dir: Path,
+        hook: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        on_error = hook.get("on_error", "warn")
+        event = hook["event"]
+        parsed_out, err_msg, exit_code = self._exec_hook_process(
+            plugin_dir=plugin_dir,
+            hook=hook,
+            payload=payload,
+        )
+        if err_msg is not None or parsed_out is None:
             return {
                 "plugin": plugin_name,
                 "event": event,
                 "ok": False,
                 "on_error": on_error,
-                "message": f"Hook returned non-JSON stdout: {stdout[:200]}",
+                "message": err_msg or "Hook execution failed",
                 "ext_links": [],
                 "ext_data": {},
-                "exit_code": 0,
+                "exit_code": exit_code,
             }
 
         ext_links = parsed_out.get("ext_links") or []
@@ -155,6 +139,132 @@ class HookDispatcher:
             "ext_data": ext_data if isinstance(ext_data, dict) else {},
             "env": clean_env,
             "exit_code": 0,
+        }
+
+    def list_intake_plugins(self, plugin_name: str | None = None) -> list[dict[str, Any]]:
+        """Return enabled installed plugin entries that declare at least one `intake_pull` hook."""
+        plugins = self.registry.read().get("plugins") or []
+        matched: list[dict[str, Any]] = []
+        for entry in plugins:
+            name = str(entry.get("name") or "")
+            if plugin_name and name != plugin_name:
+                continue
+            if not entry.get("enabled", True):
+                continue
+            plugin_dir = Path(entry["path"])
+            try:
+                manifest = load_manifest(plugin_dir)
+            except Exception:
+                continue
+            if any(h["event"] == "intake_pull" for h in manifest["hooks"]):
+                matched.append(entry)
+        return matched
+
+    def pull_intake(
+        self,
+        *,
+        plugin_name: str,
+        projects: list[str],
+        cursor: str = "",
+    ) -> dict[str, Any]:
+        """Invoke a local plugin's `intake_pull` hook and validate its standard JSON response."""
+        entry = next(
+            (p for p in self.registry.read()["plugins"] if p.get("name") == plugin_name),
+            None,
+        )
+        if entry is None:
+            raise KeyError(f"Plugin '{plugin_name}' is not installed")
+        if not entry.get("enabled", True):
+            return {
+                "plugin": plugin_name,
+                "ok": False,
+                "message": f"Plugin '{plugin_name}' is disabled",
+                "cursor": cursor,
+                "items": [],
+            }
+
+        plugin_dir = Path(entry["path"])
+        try:
+            manifest = load_manifest(plugin_dir)
+        except Exception as exc:
+            return {
+                "plugin": plugin_name,
+                "ok": False,
+                "message": f"Failed to load manifest: {exc}",
+                "cursor": cursor,
+                "items": [],
+            }
+
+        hooks = [h for h in manifest["hooks"] if h["event"] == "intake_pull"]
+        if not hooks:
+            return {
+                "plugin": plugin_name,
+                "ok": False,
+                "message": f"Plugin '{plugin_name}' does not declare an 'intake_pull' hook",
+                "cursor": cursor,
+                "items": [],
+            }
+
+        scope = entry.get("projects") or []
+        effective_projects = [p for p in projects if not scope or p in scope]
+
+        cur_cursor = cursor
+        collected_items: list[dict[str, Any]] = []
+        messages: list[str] = []
+
+        for hook in hooks:
+            payload = {
+                "event": "intake_pull",
+                "projects": effective_projects,
+                "cursor": cur_cursor,
+            }
+            parsed_out, err_msg, _exit_code = self._exec_hook_process(
+                plugin_dir=plugin_dir,
+                hook=hook,
+                payload=payload,
+            )
+            if err_msg is not None or parsed_out is None:
+                return {
+                    "plugin": plugin_name,
+                    "ok": False,
+                    "message": err_msg or "intake_pull hook failed",
+                    "cursor": cur_cursor,
+                    "items": collected_items,
+                }
+            if not bool(parsed_out.get("ok", True)):
+                return {
+                    "plugin": plugin_name,
+                    "ok": False,
+                    "message": str(parsed_out.get("message") or "intake_pull returned ok=false"),
+                    "cursor": cur_cursor,
+                    "items": collected_items,
+                }
+            raw_items = parsed_out.get("items")
+            if raw_items is None:
+                raw_items = []
+            if not isinstance(raw_items, list):
+                return {
+                    "plugin": plugin_name,
+                    "ok": False,
+                    "message": "intake_pull response 'items' must be a JSON list",
+                    "cursor": cur_cursor,
+                    "items": collected_items,
+                }
+            for item in raw_items:
+                if isinstance(item, dict):
+                    collected_items.append(item)
+            if "cursor" in parsed_out and parsed_out["cursor"] is not None:
+                cur_cursor = str(parsed_out["cursor"])
+            msg = str(parsed_out.get("message") or "").strip()
+            if msg:
+                messages.append(msg)
+
+        return {
+            "plugin": plugin_name,
+            "ok": True,
+            "message": "; ".join(messages),
+            "cursor": cur_cursor,
+            "items": collected_items,
         }
 
     def dispatch(

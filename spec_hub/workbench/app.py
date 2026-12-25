@@ -15,7 +15,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from spec_hub import __release_date__, __version__, __version_display__
-from spec_hub.plugins import HookBlockedError, PluginRegistry
+from spec_hub.intake import IntakeDaemon, IntakeRepository
+from spec_hub.plugins import HookBlockedError, HookDispatcher, PluginRegistry
 from spec_hub.reviews import load_preferences
 from spec_hub.specs import SpecService
 from spec_hub.storage import HubPaths, resolve_paths
@@ -172,6 +173,20 @@ class PluginScopeReq(BaseModel):
     all_projects: bool = False
 
 
+class IntakeDaemonReq(BaseModel):
+    enabled: bool
+    poll_interval_seconds: int | None = None
+    max_concurrent: int | None = None
+
+
+class IntakePullReq(BaseModel):
+    plugin: str | None = None
+
+
+class IntakeDismissReq(BaseModel):
+    reason: str = ""
+
+
 def create_app(paths: HubPaths | None = None) -> FastAPI:
     cfg = paths or resolve_paths()
     service = SpecService(cfg)
@@ -185,6 +200,16 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
     workflow_engine = WorkflowEngine(service, sessions, workflow)
     sessions.on_session_stop = workflow_engine.handle_session_stop
     sessions.on_user_prompt = workflow_engine.handle_user_prompt
+    intake_repo = IntakeRepository(service.store)
+    intake_daemon = IntakeDaemon(
+        service=service,
+        sessions=sessions,
+        workflow=workflow,
+        repo=intake_repo,
+        dispatcher=HookDispatcher(cfg, plugins),
+        draft_system_prompt=DRAFT_SYSTEM_GUARD,
+        auto_start=True,
+    )
     distiller.visible_distill_launcher = (
         lambda spec, csid, tpath: workflow_engine.start_visible_lesson_distill(
             spec=spec,
@@ -198,6 +223,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         try:
             yield
         finally:
+            intake_daemon.stop()
             sessions.close_all()
             distiller.stop()
 
@@ -209,6 +235,8 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
     app.state.distiller = distiller
     app.state.workflow = workflow
     app.state.workflow_engine = workflow_engine
+    app.state.intake_repo = intake_repo
+    app.state.intake_daemon = intake_daemon
 
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -509,7 +537,9 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             return sessions.server_base_url
         host = request.url.hostname or ""
         if host in ("127.0.0.1", "localhost") and request.url.port:
-            return f"{request.url.scheme}://{host}:{request.url.port}"
+            base = f"{request.url.scheme}://{host}:{request.url.port}"
+            sessions.server_base_url = base
+            return base
         return None
 
     @app.get("/api/active-work")
@@ -1131,6 +1161,56 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             "session": sess.to_summary(),
             "prompt": sys_prompt,
         }
+
+    # ── Intake Pool & Auto-Claim Daemon ─────────────────────────────────────
+
+    @app.get("/api/intake/orders")
+    def list_intake_orders(
+        status: str | None = Query(default=None),
+        project: str | None = Query(default=None),
+    ):
+        try:
+            orders = intake_repo.list_orders(status=status, project=project)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "orders": orders,
+            "daemon": intake_daemon.get_status(),
+        }
+
+    @app.post("/api/intake/pull")
+    def trigger_intake_pull(req: IntakePullReq | None = None):
+        body = req or IntakePullReq()
+        try:
+            res = intake_daemon.pull_now(plugin_name=body.plugin)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        return {
+            "pull": res,
+            "orders": intake_repo.list_orders(),
+            "daemon": intake_daemon.get_status(),
+        }
+
+    @app.post("/api/intake/daemon")
+    def set_intake_daemon(req: IntakeDaemonReq, request: Request):
+        _request_hook_base(request)
+        status = intake_daemon.set_enabled(
+            req.enabled,
+            poll_interval_seconds=req.poll_interval_seconds,
+            max_concurrent=req.max_concurrent,
+        )
+        return {"daemon": status}
+
+    @app.post("/api/intake/orders/{order_id}/dismiss")
+    def dismiss_intake_order(order_id: int, req: IntakeDismissReq | None = None):
+        body = req or IntakeDismissReq()
+        try:
+            order = intake_repo.dismiss(order_id, reason=body.reason)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"order": order}
 
     @app.websocket("/ws/terminal/{session_id}")
     async def ws_terminal(websocket: WebSocket, session_id: str, since: int = 0):
