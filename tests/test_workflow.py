@@ -71,8 +71,18 @@ class TestWorkflowReducerAndStore(unittest.TestCase):
         st, _ = reduce_workflow(st, WorkflowEvent("PhaseDispatched", {"phase_id": "P1"}))
         self.assertEqual((st.status, st.wf, st.task), ("in_progress", "P1", "exec"))
 
-        # P1 finishes exec -> review 1/3 -> PASS -> passed
-        st, eff = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "p1-t1"}))
+        # Zero-mutation turn during coding exec (e.g. discussion / troubleshooting / background command)
+        # stays in exec and does NOT prematurely inject Review.
+        st_nomut, eff_nomut = reduce_workflow(
+            st, WorkflowEvent("AgentTurnFinished", {"turn_id": "p1-t0", "mutated": False})
+        )
+        self.assertEqual((st_nomut.wf, st_nomut.task, st_nomut.review_round), ("P1", "exec", 0))
+        self.assertEqual(eff_nomut, [])
+
+        # P1 finishes exec with file mutations -> review 1/3 -> PASS -> passed
+        st, eff = reduce_workflow(
+            st_nomut, WorkflowEvent("AgentTurnFinished", {"turn_id": "p1-t1", "mutated": True})
+        )
         self.assertEqual((st.wf, st.task, st.review_round), ("P1", "review", 1))
         self.assertIn("spechub review prompt coding s-code --phase P1", eff[0].payload["kickstart"])
 
@@ -88,10 +98,13 @@ class TestWorkflowReducerAndStore(unittest.TestCase):
         self.assertEqual(st_follow, st)
         self.assertEqual(eff_follow, [])
 
-        # Dispatch P2 -> if round 1 mutated files, even verdict="passed" MUST advance to round 2 (no self-pass!)
+        # Dispatch P2 -> explicit verdict="review" without mutations can still enter review;
+        # if round 1 mutated files, even verdict="passed" MUST advance to round 2 (no self-pass!)
         st, _ = reduce_workflow(st, WorkflowEvent("PhaseDispatched", {"phase_id": "P2"}))
         self.assertEqual((st.wf, st.task, st.review_round), ("P2", "exec", 0))
-        st, eff = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "p2-t1"}))
+        st, eff = reduce_workflow(
+            st, WorkflowEvent("AgentTurnFinished", {"turn_id": "p2-t1", "verdict": "review"})
+        )
         self.assertEqual((st.task, st.review_round), ("review", 1))
         st, eff = reduce_workflow(
             st,
@@ -226,7 +239,7 @@ class TestWorkflowReducerAndStore(unittest.TestCase):
     def test_next_cmd_gate_allows_safe_command_and_blocks_l2_violation(self) -> None:
         st = initial_workflow_state("s-cmd", kind="spec", status="saved")
         st, _ = reduce_workflow(st, WorkflowEvent("PhaseDispatched", {"phase_id": "P1"}))
-        st, _ = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "c0"}))
+        st, _ = reduce_workflow(st, WorkflowEvent("AgentTurnFinished", {"turn_id": "c0", "mutated": True}))
         self.assertEqual((st.task, st.review_round), ("review", 1))
 
         # Safe L1 next_cmd passes gate and is injected into round 2 kickstart
@@ -273,7 +286,7 @@ class TestWorkflowReducerAndStore(unittest.TestCase):
         self.assertEqual(eff_adv[0].payload["phase_id"], "P2")
 
         # When the final phase (P2) passes with no next_phase_id, stays terminal passed
-        st_p2_rev, _ = reduce_workflow(st_adv, WorkflowEvent("AgentTurnFinished", {"turn_id": "c5"}))
+        st_p2_rev, _ = reduce_workflow(st_adv, WorkflowEvent("AgentTurnFinished", {"turn_id": "c5", "mutated": True}))
         st_p2_pass, eff_p2_pass = reduce_workflow(
             st_p2_rev,
             WorkflowEvent("AgentTurnFinished", {"turn_id": "c6", "verdict": "passed", "next_phase_id": ""}),

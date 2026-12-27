@@ -79,12 +79,25 @@ def build_lesson_distill_kickstart_line(
     spec_code: str,
     spec_file_path: str,
     lesson_file_path: str,
+    extra_transcript_paths: list[str] | None = None,
 ) -> str:
-    """Build the single-line terminal instruction to distill a LESSON from a source session."""
+    """Build the single-line terminal instruction to distill a LESSON from one or more source sessions."""
+    all_paths = [transcript_path] + [
+        p for p in (extra_transcript_paths or []) if p and p != transcript_path
+    ]
+    if len(all_paths) > 1:
+        joined = "、".join(f"`{p}`" for p in all_paths)
+        src_desc = (
+            f"源 Spec `{spec_code}`（`{spec_file_path}`）关联的 {len(all_paths)} 份会话 transcript（{joined}）"
+        )
+    else:
+        src_desc = (
+            f"源会话 `{claude_session_id}`（transcript：`{transcript_path}`）与源 Spec `{spec_code}`（`{spec_file_path}`）"
+        )
     return (
-        f"请从源会话 `{claude_session_id}`（transcript：`{transcript_path}`）与源 Spec `{spec_code}`（`{spec_file_path}`）"
-        f"中提炼可复用的工程教训与红线，直接精炼写入 `{lesson_file_path}`（保留编号/项目元信息，严禁复述 Spec 原文，"
+        f"请从{src_desc}"
+        f"中综合去重提炼可复用的工程教训与红线，直接精炼写入 `{lesson_file_path}`（保留编号/项目元信息，严禁复述 Spec 原文，"
         f"只保留真实摩擦/纠偏/返工踩坑，最多 1~3 条红线与教训）。"
-        f"若源会话为顺风局无真实教训，请清空红线并在末尾单独一行输出 `[TASK:escalated]` 提示人工丢弃；"
+        f"若全部会话均为顺风局无真实教训，请清空红线并在末尾单独一行输出 `[TASK:escalated]` 提示人工丢弃；"
         f"若提炼完成，请直接结束本轮回复，系统将自动进入 Lesson Review。\r"
     )

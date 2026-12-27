@@ -1114,6 +1114,62 @@ class TestWorkbenchSessions(unittest.TestCase):
                     s2["claude_session_id"],
                 ]
 
+    def test_submit_line_retries_cr_when_hook_ack_missing_and_stops_on_ack(self) -> None:
+        from spec_hub.specs import SpecService
+        from spec_hub.workbench.sessions import SessionManager
+
+        tmp_path = self.tmp_path / "submit-ack"
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        proj_dir = tmp_path / "proj"
+        proj_dir.mkdir()
+        paths = resolve_paths(tmp_path / "hub-data")
+        svc = SpecService(paths)
+        proj = svc.add_project("demo", proj_dir)
+        mgr = SessionManager(svc.store)
+        fake_pty = FakePtyProcess(["claude.cmd"], cwd=str(proj_dir), dimensions=(32, 120), env={})
+        try:
+            with patch("spec_hub.workbench.sessions._spawn_pty", return_value=fake_pty):
+                sess = mgr.start_session(
+                    project_id=proj["id"],
+                    project_name="demo",
+                    cwd=str(proj_dir),
+                    mode="implement",
+                    command="claude.cmd",
+                    hook_base_url="http://127.0.0.1:8770",
+                )
+            # Simulate Claude SessionStart -> session becomes idle & hook_driven
+            mgr.handle_claude_hook(sess.session_id, {"hook_event_name": "SessionStart", "session_id": "csid-ack"})
+            self.assertTrue(sess.ready_event.is_set())
+
+            # Submit line without UserPromptSubmit ack -> should retry CR up to max_enter_retries
+            mgr.submit_line(
+                sess.session_id,
+                "请执行 Review\r",
+                enter_delay=0.01,
+                retry_enter_interval=0.03,
+                max_enter_retries=2,
+            )
+            time.sleep(0.15)
+            cr_count = sum(1 for chunk in fake_pty.writes if chunk == "\r")
+            self.assertEqual(cr_count, 3)  # 1 initial CR + 2 retries
+
+            # Now simulate prompt accepted (UserPromptSubmit) -> no extra retry CRs
+            fake_pty.writes.clear()
+            mgr.submit_line(
+                sess.session_id,
+                "第二条指令\r",
+                enter_delay=0.01,
+                retry_enter_interval=0.05,
+                max_enter_retries=2,
+            )
+            time.sleep(0.025)
+            mgr.handle_claude_hook(sess.session_id, {"hook_event_name": "UserPromptSubmit", "session_id": "csid-ack"})
+            time.sleep(0.14)
+            cr_count_acked = sum(1 for chunk in fake_pty.writes if chunk == "\r")
+            self.assertEqual(cr_count_acked, 1)
+        finally:
+            mgr.close_all()
+
     def test_health_and_cli_expose_version_with_release_date(self) -> None:
         import re
         from spec_hub import __release_date__, __version__, __version_display__

@@ -320,10 +320,11 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         auto_start=True,
     )
     distiller.visible_distill_launcher = (
-        lambda spec, csid, tpath: workflow_engine.start_visible_lesson_distill(
+        lambda spec, csid, tpath, extra_paths=None: workflow_engine.start_visible_lesson_distill(
             spec=spec,
             claude_session_id=csid,
             transcript_path=tpath,
+            extra_transcript_paths=extra_paths,
         )
     )
 

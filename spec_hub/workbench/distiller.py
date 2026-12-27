@@ -313,7 +313,7 @@ class LessonDistiller:
         min_user_turns: int = MIN_USER_TURNS,
         auto_start: bool = True,
         on_lesson_created: Callable[[dict[str, Any]], None] | None = None,
-        visible_distill_launcher: Callable[[dict[str, Any], str, str], dict[str, Any] | None] | None = None,
+        visible_distill_launcher: Callable[..., dict[str, Any] | None] | None = None,
     ) -> None:
         self.service = service
         self._llm_runner = llm_runner or (lambda prompt, cwd: run_headless_claude_distill(prompt, cwd=cwd))
@@ -405,12 +405,25 @@ class LessonDistiller:
         }
 
     def enqueue_pending_for_spec(self, spec_id: int) -> int:
-        """Queue all sessions for `spec_id` whose `distill_status` is still unset (NULL/pending)."""
+        """Queue pending sessions for `spec_id` whose `distill_status` is still unset (NULL/pending).
+
+        When a `visible_distill_launcher` is configured (live workbench mode), all pending sessions
+        for the same Spec are consolidated into a single batch job (`csid='__spec_batch__'`) so
+        archiving one Spec creates at most ONE visible draft LESSON card and terminal.
+        """
+        pending = [
+            row
+            for row in self.service.specs.list_spec_claude_sessions(spec_id)
+            if row.get("distill_status") in (None, "", "pending")
+        ]
+        if not pending:
+            return 0
+        if self.visible_distill_launcher is not None:
+            return 1 if self.enqueue(spec_id, "__spec_batch__", force=False) else 0
         count = 0
-        for row in self.service.specs.list_spec_claude_sessions(spec_id):
-            if row.get("distill_status") in (None, "", "pending"):
-                if self.enqueue(spec_id, row["claude_session_id"], force=False):
-                    count += 1
+        for row in pending:
+            if self.enqueue(spec_id, row["claude_session_id"], force=False):
+                count += 1
         return count
 
     def wait_idle(self, timeout: float = 5.0) -> bool:
@@ -436,7 +449,10 @@ class LessonDistiller:
                 with self._lock:
                     self._active_key = key
                 try:
-                    self.distill_session(spec_id, csid, force=force)
+                    if csid == "__spec_batch__":
+                        self.distill_spec_pending(spec_id)
+                    else:
+                        self.distill_session(spec_id, csid, force=force)
                 except Exception:
                     pass
                 finally:
@@ -446,6 +462,96 @@ class LessonDistiller:
                         self._inflight.pop(key, None)
             finally:
                 self._queue.task_done()
+
+    def distill_spec_pending(self, spec_id: int) -> dict[str, Any]:
+        """Consolidate all pending sessions for `spec_id` into at most ONE visible LESSON card."""
+        pending = [
+            row
+            for row in self.service.specs.list_spec_claude_sessions(spec_id)
+            if row.get("distill_status") in (None, "", "pending")
+        ]
+        if not pending:
+            return {"status": "empty", "spec_id": spec_id, "count": 0}
+
+        spec = self.service.specs.get_by_id(spec_id)
+        if not spec or spec.get("kind") != "spec":
+            for row in pending:
+                self.service.specs.update_spec_claude_session_distill(
+                    spec_id=spec_id,
+                    claude_session_id=row["claude_session_id"],
+                    distill_status="skipped",
+                    distill_error="spec_deleted",
+                )
+            return {"status": "skipped", "spec_id": spec_id, "reason": "spec_deleted"}
+
+        qualified: list[tuple[str, str]] = []
+        for row in pending:
+            csid = (row.get("claude_session_id") or "").strip()
+            if not csid:
+                continue
+            tfile = locate_claude_transcript(
+                csid,
+                transcript_path=row.get("transcript_path"),
+                cwd=row.get("cwd") or spec.get("project_root_path"),
+            )
+            if not tfile:
+                self.service.specs.update_spec_claude_session_distill(
+                    spec_id=spec_id,
+                    claude_session_id=csid,
+                    distill_status="skipped",
+                    distill_error="transcript_not_found",
+                )
+                continue
+            digest = clean_claude_transcript(tfile)
+            if digest.user_turns < self.min_user_turns:
+                self.service.specs.update_spec_claude_session_distill(
+                    spec_id=spec_id,
+                    claude_session_id=csid,
+                    distill_status="skipped",
+                    distill_error=f"too_short ({digest.user_turns} < {self.min_user_turns} user turns)",
+                    transcript_path=str(tfile),
+                )
+                continue
+            qualified.append((csid, str(tfile)))
+
+        if not qualified:
+            return {"status": "skipped", "spec_id": spec_id, "reason": "no_qualified_sessions"}
+
+        if self.visible_distill_launcher is not None:
+            primary_csid, primary_tpath = qualified[0]
+            extra_paths = [tp for _, tp in qualified[1:]]
+            try:
+                launched = self.visible_distill_launcher(
+                    spec, primary_csid, primary_tpath, extra_paths
+                )
+            except TypeError:
+                launched = self.visible_distill_launcher(spec, primary_csid, primary_tpath)
+            except Exception:
+                launched = None
+            if launched and isinstance(launched.get("lesson"), dict):
+                lesson = launched["lesson"]
+                for csid, tpath in qualified:
+                    self.service.specs.update_spec_claude_session_distill(
+                        spec_id=spec_id,
+                        claude_session_id=csid,
+                        distill_status="done",
+                        lesson_id=lesson["id"],
+                        distill_error=None,
+                        transcript_path=tpath,
+                    )
+                return {
+                    "status": "done",
+                    "spec_id": spec_id,
+                    "session_count": len(qualified),
+                    "lesson_id": lesson["id"],
+                    "lesson_code": lesson["code"],
+                    "lesson_slug": lesson["slug"],
+                    "file_path": lesson["file_path"],
+                    "visible": True,
+                }
+
+        results = [self.distill_session(spec_id, csid, force=False) for csid, _ in qualified]
+        return {"status": "done", "spec_id": spec_id, "results": results}
 
     def distill_session(
         self,
@@ -474,10 +580,10 @@ class LessonDistiller:
             self.service.specs.update_spec_claude_session_distill(
                 spec_id=spec_id,
                 claude_session_id=csid,
-                distill_status="failed",
-                distill_error=f"Spec id={spec_id} not found",
+                distill_status="skipped",
+                distill_error="spec_deleted",
             )
-            return {"status": "failed", "claude_session_id": csid, "error": "spec_not_found"}
+            return {"status": "skipped", "claude_session_id": csid, "reason": "spec_deleted"}
 
         transcript_file = locate_claude_transcript(
             csid,

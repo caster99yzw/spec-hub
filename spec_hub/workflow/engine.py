@@ -189,6 +189,7 @@ class WorkflowEngine:
         spec: dict[str, Any],
         claude_session_id: str,
         transcript_path: str,
+        extra_transcript_paths: list[str] | None = None,
         command: str | None = None,
     ) -> dict[str, Any] | None:
         """Create a draft LESSON card ('提炼中') and launch a visible Claude session to distill it.
@@ -224,6 +225,7 @@ class WorkflowEngine:
             spec_code=spec["code"],
             spec_file_path=spec["file_path"],
             lesson_file_path=lesson["file_path"],
+            extra_transcript_paths=extra_transcript_paths,
         )
         sess = self.sessions.start_session(
             project_id=lesson["project_id"],

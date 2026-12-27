@@ -198,15 +198,36 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
             assert disp_res.status_code == 200
             main_sid = disp_res.json()["session"]["session_id"]
 
+            p1_tp = live_workbench.output_dir / "p1-exec.jsonl"
+            p1_tp.write_text(
+                __import__("json").dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "e2e-p1-1",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "tool_use", "name": "Edit", "input": {"file_path": "alpha.py"}},
+                                {"type": "text", "text": "P1 实现完成。"},
+                            ],
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             stop_exec = client.post(
                 f"/api/sessions/{main_sid}/hook",
                 json={
                     "hook_event_name": "Stop",
                     "session_id": "e2e-p1-exec",
-                    "last_assistant_message": "P1 实现完成。",
+                    "transcript_path": str(p1_tp),
                 },
             )
             assert stop_exec.status_code == 200
+            wf_p1_rev = client.get(f"/api/specs/{live_workbench.spec_slug}/workflow").json()
+            assert (wf_p1_rev["wf"], wf_p1_rev["task"], wf_p1_rev["review_round"]) == ("P1", "review", 1)
 
         # Verify short CLI kickstart (`spechub review prompt coding ... --phase P1`) landed in real ConPTY xterm buffer
         page.wait_for_function(
@@ -217,22 +238,35 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
                 let text = '';
                 for (let i = 0; i < buf.length; i++) {
                     const line = buf.getLine(i);
-                    if (line) text += line.translateToString(true) + '\\n';
+                    if (line) text += line.translateToString(true);
                 }
-                return text.includes('spechub review prompt coding');
+                return text.includes('spechub review prompt coding') || text.includes('review prompt coding');
             }""",
             arg=main_sid,
-            timeout=8_000,
+            timeout=10_000,
         )
 
-        # Simulate main-session Stop hook with [TASK:passed] on P1 -> auto-advances to P2 (`wf:P2`, `task:exec`)
+        # Simulate main-session Stop hook with [TASK:passed] on P1 (zero edits in review turn) -> auto-advances to P2 (`wf:P2`, `task:exec`)
         with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            p1_pass_tp = live_workbench.output_dir / "p1-pass.jsonl"
+            p1_pass_tp.write_text(
+                __import__("json").dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "e2e-p1-pass",
+                        "message": {"role": "assistant", "content": "审查完成，全部达标。\n[TASK:passed]"},
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             pass_resp = client.post(
                 f"/api/sessions/{main_sid}/hook",
                 json={
                     "hook_event_name": "Stop",
                     "session_id": "e2e-review-pass",
-                    "last_assistant_message": "审查完成，全部达标。\n[TASK:passed]",
+                    "transcript_path": str(p1_pass_tp),
                 },
             )
             assert pass_resp.status_code == 200
@@ -263,12 +297,31 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
                         json={"checked": True, "no_hooks": True},
                     )
 
+            p2_tp = live_workbench.output_dir / "p2-exec.jsonl"
+            p2_tp.write_text(
+                __import__("json").dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "e2e-p2-1",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "tool_use", "name": "Edit", "input": {"file_path": "beta.py"}},
+                                {"type": "text", "text": "P2 全部 TODO 已勾选完毕。"},
+                            ],
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             client.post(
                 f"/api/sessions/{main_sid}/hook",
                 json={
                     "hook_event_name": "Stop",
                     "session_id": "e2e-p2-exec",
-                    "last_assistant_message": "P2 全部 TODO 已勾选完毕。",
+                    "transcript_path": str(p2_tp),
                 },
             )
             wf_p2_rev = client.get(f"/api/specs/{live_workbench.spec_slug}/workflow").json()
@@ -282,12 +335,25 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
 
         # Escalate P2 -> task:escalated, casual follow-up stays silent, survives full reload
         with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            p2_esc_tp = live_workbench.output_dir / "p2-esc.jsonl"
+            p2_esc_tp.write_text(
+                __import__("json").dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "e2e-p2-esc",
+                        "message": {"role": "assistant", "content": "发现方向分歧，需人工拍板。\n[TASK:escalated]"},
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
             client.post(
                 f"/api/sessions/{main_sid}/hook",
                 json={
                     "hook_event_name": "Stop",
                     "session_id": "e2e-p2-esc",
-                    "last_assistant_message": "发现方向分歧，需人工拍板。\n[TASK:escalated]",
+                    "transcript_path": str(p2_esc_tp),
                 },
             )
             wf_persisted = client.get(

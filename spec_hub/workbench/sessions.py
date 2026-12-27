@@ -284,6 +284,8 @@ class ClaudeSession:
     subscribers: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
     lock: threading.Lock = field(default_factory=threading.Lock)
     stop_event: threading.Event = field(default_factory=threading.Event)
+    ready_event: threading.Event = field(default_factory=threading.Event)
+    prompt_submit_count: int = 0
     reader_thread: threading.Thread | None = None
     loop: asyncio.AbstractEventLoop | None = None
 
@@ -366,9 +368,12 @@ class ClaudeSession:
                 self.status = "idle"
                 self.active_tool = None
                 self.active_subagents.clear()
+                self.ready_event.set()
             elif event_name == "UserPromptSubmit":
                 self.status = "running"
                 self.active_tool = None
+                self.prompt_submit_count += 1
+                self.ready_event.set()
             elif event_name == "PreToolUse":
                 self.status = "running"
                 self.active_tool = tool_name
@@ -1198,15 +1203,23 @@ class SessionManager:
         t.start()
 
         if initial_input:
-            def _send_delayed() -> None:
-                time.sleep(0.35)
+            expect_hook_ready = bool(hook_settings_file)
+
+            def _send_when_ready() -> None:
+                if expect_hook_ready:
+                    # Wait for Claude CLI SessionStart hook (ConPTY cold start takes 2-5s on Windows);
+                    # fall back after 8s so non-hook or slow environments never hang silently.
+                    session.ready_event.wait(timeout=8.0)
+                    time.sleep(0.25)
+                else:
+                    time.sleep(0.35)
                 if session.compute_live_status() != "exited":
                     try:
                         self.submit_line(session_id, initial_input)
                     except Exception:
                         pass
 
-            threading.Thread(target=_send_delayed, daemon=True).start()
+            threading.Thread(target=_send_when_ready, daemon=True).start()
 
         return session
 
@@ -1294,20 +1307,65 @@ class SessionManager:
             if session.status != "exited" and not session.hook_driven:
                 session.status = "running"
 
-    def submit_line(self, session_id: str, text: str, *, enter_delay: float = 0.15) -> None:
-        """Write text to PTY then send CR separately so TUI apps (e.g. Claude Ink) submit it."""
+    def submit_line(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        enter_delay: float | None = None,
+        retry_enter_interval: float = 1.5,
+        max_enter_retries: int = 2,
+    ) -> None:
+        """Write text to PTY then send CR separately so TUI apps (e.g. Claude Ink) submit it.
+
+        For hook-driven Claude sessions, monitors `prompt_submit_count` after sending CR and
+        retries CR up to `max_enter_retries` times if the prompt appears stuck in the input box.
+        """
         body = text.rstrip("\r\n")
+        session = self.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Session not found: {session_id}")
+        with session.lock:
+            baseline_submits = session.prompt_submit_count
+            track_hook_ack = bool(session.hook_driven or session.hook_settings_file)
+
         if body:
             self.write_input(session_id, body)
         if text.endswith(("\r", "\n")):
-            def _press_enter() -> None:
-                time.sleep(enter_delay)
+            eff_delay = (
+                enter_delay
+                if enter_delay is not None
+                else (0.35 if len(body) >= 120 else 0.20)
+            )
+
+            def _press_enter_with_ack() -> None:
+                if eff_delay > 0:
+                    time.sleep(eff_delay)
                 try:
                     self.write_input(session_id, "\r")
                 except Exception:
-                    pass
+                    return
 
-            threading.Thread(target=_press_enter, daemon=True).start()
+                if not track_hook_ack or max_enter_retries <= 0 or retry_enter_interval <= 0:
+                    return
+
+                for _ in range(max_enter_retries):
+                    time.sleep(retry_enter_interval)
+                    if session.compute_live_status() == "exited":
+                        return
+                    with session.lock:
+                        if not session.hook_driven:
+                            return
+                        if session.prompt_submit_count > baseline_submits:
+                            return
+                        if session.status != "idle":
+                            return
+                    try:
+                        self.write_input(session_id, "\r")
+                    except Exception:
+                        return
+
+            threading.Thread(target=_press_enter_with_ack, daemon=True).start()
 
     def resize(self, session_id: str, cols: int, rows: int) -> None:
         session = self.get_session(session_id)

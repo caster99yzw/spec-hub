@@ -142,12 +142,37 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
                 break
         _wait_workflow(client, slug, expected_wf="P1", expected_task="exec", expected_round=0)
 
-        # 5. Re-run P1 exec -> review 1/3 -> zero-edit [TASK:passed] -> auto-advances to P2/exec!
+        # 5. Zero-mutation turn during P1 exec (e.g. discussion/background task) stays in P1/exec!
+        _write_transcript(
+            tp,
+            [
+                {"type": "user", "uuid": "cu-3a", "message": {"role": "user", "content": "先查一下后台任务状态"}},
+                {"type": "assistant", "uuid": "ca-3a", "message": {"role": "assistant", "content": "后台任务仍在运行中。"}},
+            ],
+        )
+        client.post(
+            f"/api/sessions/{sid}/hook",
+            json={"hook_event_name": "Stop", "session_id": "csid-coding-e2e", "transcript_path": str(tp)},
+        )
+        wf_nomut = _wait_workflow(client, slug, expected_wf="P1", expected_task="exec", expected_round=0)
+        assert "未修改文件" in wf_nomut["last_message"]
+
+        # 5b. Re-run P1 exec with real Edit -> review 1/3 -> zero-edit [TASK:passed] -> auto-advances to P2/exec!
         _write_transcript(
             tp,
             [
                 {"type": "user", "uuid": "cu-3", "message": {"role": "user", "content": "继续复验，不要提交"}},
-                {"type": "assistant", "uuid": "ca-3", "message": {"role": "assistant", "content": "已按要求只复验。"}},
+                {
+                    "type": "assistant",
+                    "uuid": "ca-3",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "name": "Edit", "input": {"file_path": "a.py"}},
+                            {"type": "text", "text": "已按要求修改并复验。"},
+                        ],
+                    },
+                },
             ],
         )
         client.post(
@@ -169,12 +194,22 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
         )
         _wait_workflow(client, slug, expected_wf="P2", expected_task="exec", expected_round=0)
 
-        # 6. P2 exec -> review 1/3 -> [TASK:passed] -> settles at P2/passed (no P3)
+        # 6. P2 exec with Edit -> review 1/3 -> [TASK:passed] -> settles at P2/passed (no P3)
         _write_transcript(
             tp,
             [
                 {"type": "user", "uuid": "cu-5", "message": {"role": "user", "content": "实现 P2"}},
-                {"type": "assistant", "uuid": "ca-5", "message": {"role": "assistant", "content": "P2 已完成。"}},
+                {
+                    "type": "assistant",
+                    "uuid": "ca-5",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "name": "Edit", "input": {"file_path": "b.py"}},
+                            {"type": "text", "text": "P2 已完成。"},
+                        ],
+                    },
+                },
             ],
         )
         client.post(

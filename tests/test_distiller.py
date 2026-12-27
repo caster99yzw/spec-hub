@@ -285,6 +285,98 @@ class TestDistiller(unittest.TestCase):
         if os.name == "nt":
             assert captured["creationflags"] & subprocess.CREATE_NO_WINDOW
 
+    def test_visible_distill_consolidates_multiple_sessions_per_spec_and_skips_deleted_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            proj_dir = tmp / "demo-proj"
+            proj_dir.mkdir()
+            paths = resolve_paths(tmp / "hub-data")
+            svc = SpecService(paths)
+            svc.add_project("demo", proj_dir)
+            spec = svc.new_spec("multi-sess-spec", project_name="demo", title="多会话合并提炼", no_hooks=True)
+
+            t1 = tmp / "sess-1.jsonl"
+            t2 = tmp / "sess-2.jsonl"
+            t_short = tmp / "sess-short.jsonl"
+            _write_transcript(
+                t1,
+                [
+                    ("user", "开始做 P1"),
+                    ("assistant", "完成初版"),
+                    ("user", "不对，不要硬编码"),
+                    ("assistant", "已改配置化"),
+                    ("user", "可以了"),
+                ],
+            )
+            _write_transcript(
+                t2,
+                [
+                    ("user", "跑 verify"),
+                    ("assistant", "发现性能退化"),
+                    ("user", "排查 N+1"),
+                    ("assistant", "已改为聚合查询"),
+                    ("user", "全绿"),
+                ],
+            )
+            _write_transcript(t_short, [("user", "hi")])
+
+            svc.specs.record_spec_claude_session(
+                spec_id=spec["id"], claude_session_id="csid-1", mode="implement", transcript_path=str(t1)
+            )
+            svc.specs.record_spec_claude_session(
+                spec_id=spec["id"], claude_session_id="csid-2", mode="verify", transcript_path=str(t2)
+            )
+            svc.specs.record_spec_claude_session(
+                spec_id=spec["id"], claude_session_id="csid-short", mode="chat", transcript_path=str(t_short)
+            )
+
+            launched_calls: list[tuple] = []
+
+            def fake_launcher(sp, primary_csid, primary_tpath, extra_paths=None):
+                launched_calls.append((sp["slug"], primary_csid, primary_tpath, list(extra_paths or [])))
+                lesson = svc.create_lesson(
+                    project_name="demo",
+                    title="合并提炼教训",
+                    status="draft",
+                    source_spec_slug=sp["slug"],
+                    source_session_id=primary_csid,
+                )
+                return {"lesson": lesson}
+
+            distiller = LessonDistiller(
+                svc,
+                visible_distill_launcher=fake_launcher,
+                auto_start=True,
+                min_user_turns=3,
+            )
+            try:
+                # Multiple pending sessions collapse into ONE batch enqueue and ONE visible LESSON card
+                self.assertEqual(distiller.enqueue_pending_for_spec(spec["id"]), 1)
+                self.assertTrue(distiller.wait_idle(timeout=5.0))
+            finally:
+                distiller.stop()
+
+            self.assertEqual(len(launched_calls), 1)
+            self.assertEqual(launched_calls[0][1], "csid-1")
+            self.assertEqual(launched_calls[0][2], str(t1))
+            self.assertEqual(launched_calls[0][3], [str(t2)])
+
+            links = {r["claude_session_id"]: r for r in svc.list_spec_sessions("multi-sess-spec")}
+            self.assertEqual(links["csid-1"]["distill_status"], "done")
+            self.assertEqual(links["csid-2"]["distill_status"], "done")
+            self.assertEqual(links["csid-1"]["lesson_id"], links["csid-2"]["lesson_id"])
+            self.assertEqual(links["csid-short"]["distill_status"], "skipped")
+
+            # Deleted spec orphan session must be marked `skipped` (not `failed`)
+            spec_del = svc.new_spec("to-delete-spec", project_name="demo", title="待删 Spec", no_hooks=True)
+            svc.specs.record_spec_claude_session(
+                spec_id=spec_del["id"], claude_session_id="orphan-csid", mode="implement"
+            )
+            with patch.object(svc.specs, "get_by_id", return_value=None):
+                orphan_res = distiller.distill_session(spec_del["id"], "orphan-csid", force=False)
+            self.assertEqual(orphan_res["status"], "skipped")
+            self.assertEqual(orphan_res["reason"], "spec_deleted")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -128,6 +128,7 @@ class FakePtyProcess:
         self.rows, self.cols = dimensions
         self.env = dict(env)
         self._alive = True
+        self.writes: list[str] = []
         self._q: queue.Queue[str | None] = queue.Queue()
         self._q.put(f"{cwd}>\r\n")
 
@@ -151,6 +152,7 @@ class FakePtyProcess:
     def write(self, data: str) -> None:
         if not self._alive:
             raise OSError("FakePtyProcess is not alive")
+        self.writes.append(data)
         self._q.put(data)
 
     def isalive(self) -> bool:

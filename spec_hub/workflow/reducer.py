@@ -527,18 +527,23 @@ def reduce_workflow(
                 return nxt, effects
 
         # 4) `exec` (or `pending`) finished -> enter `review` round 1.
-        #    For Spec drafting (`domain == "spec"`), if the turn made zero file mutations
-        #    (e.g. initial clarifying questions before writing the draft) and emitted no
-        #    explicit review/passed verdict, stay in `exec` and wait for the human reply
-        #    instead of prematurely injecting Spec Review.
+        #    For Spec drafting and Coding (`domain in ("spec", "coding")`), if the turn made zero
+        #    file mutations (e.g. clarifying questions, discussion, troubleshooting, or launching
+        #    a background command) and emitted no explicit review/passed verdict, stay in `exec`
+        #    instead of prematurely injecting Review.
         if eff_state.task in ("exec", "pending"):
-            if domain == "spec" and not mutated and verdict not in ("review", "passed"):
+            if domain in ("spec", "coding") and not mutated and verdict not in ("review", "passed"):
+                wait_msg = (
+                    "等待需求澄清与草稿落盘"
+                    if domain == "spec"
+                    else f"{eff_state.wf} 执行中（本轮未修改文件，未触发自动 Review）"
+                )
                 nxt = replace(
                     eff_state,
                     task="exec",
                     max_rounds=max_r,
                     last_turn_id=turn_id or eff_state.last_turn_id,
-                    last_message="等待需求澄清与草稿落盘",
+                    last_message=wait_msg,
                     version=eff_state.version + 1,
                 )
                 return nxt, []

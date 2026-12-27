@@ -283,7 +283,19 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
 
                 _write_jsonl(
                     tp,
-                    [{"type": "assistant", "uuid": "p1-1", "message": {"role": "assistant", "content": "P1 已全部勾完"}}],
+                    [
+                        {
+                            "type": "assistant",
+                            "uuid": "p1-1",
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "tool_use", "name": "Edit", "input": {"file_path": "app.py"}},
+                                    {"type": "text", "text": "P1 已全部勾完"},
+                                ],
+                            },
+                        }
+                    ],
                 )
                 client.post(
                     f"/api/sessions/{sid}/hook",
