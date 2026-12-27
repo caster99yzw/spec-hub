@@ -65,6 +65,7 @@ class TestPreferencesAndReviewCli(unittest.TestCase):
             "pref-test-verify",
             "pref-docs-version",
             "pref-ux-minimalism",
+            "pref-collaboration",
         }
         self.assertEqual(ids, expected)
         for pref in prefs:
@@ -75,9 +76,13 @@ class TestPreferencesAndReviewCli(unittest.TestCase):
         coding_ids = {p.id for p in load_preferences(builtin_dir, scope="coding")}
         lesson_ids = {p.id for p in load_preferences(builtin_dir, scope="lesson")}
         self.assertIn("pref-architecture", spec_ids)
+        self.assertIn("pref-collaboration", spec_ids)
         self.assertNotIn("pref-code-health", spec_ids)
         self.assertEqual(coding_ids, expected)
-        self.assertEqual(lesson_ids, {"pref-architecture", "pref-docs-version"})
+        self.assertEqual(
+            lesson_ids,
+            {"pref-architecture", "pref-docs-version", "pref-test-verify", "pref-collaboration"},
+        )
 
     def test_parse_validation_errors(self) -> None:
         with tempfile.TemporaryDirectory() as td:

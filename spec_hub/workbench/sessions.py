@@ -1083,6 +1083,7 @@ class SessionManager:
         env = os.environ.copy()
         env.setdefault("TERM", "xterm-256color")
         env.setdefault("COLORTERM", "truecolor")
+        env.pop("NO_COLOR", None)
         env.pop("CLAUDECODE", None)
         env.pop("CLAUDE_CODE_ENTRYPOINT", None)
         if hook_settings_file:

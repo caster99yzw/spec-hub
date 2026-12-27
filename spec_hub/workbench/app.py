@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
+import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 import sys
@@ -49,6 +51,113 @@ from spec_hub.workflow import (
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 REVIEWER_PROFILE_SLUG = "__reviewer_profile__"
+
+
+def _run_git_silent(args: list[str], *, cwd: str | Path, timeout: float = 2.0) -> subprocess.CompletedProcess[str]:
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return subprocess.run(["git", *args], **kwargs)
+
+
+def _compute_file_git_diff(file_path: str | Path | None) -> str:
+    """Return unified diff vs HEAD for a tracked/untracked file inside a git repo, or '' if clean/outside git."""
+    if not file_path:
+        return ""
+    p = Path(file_path)
+    if not p.is_file():
+        return ""
+    try:
+        resolved = p.resolve()
+        top = _run_git_silent(["rev-parse", "--show-toplevel"], cwd=resolved.parent, timeout=2.0)
+        if top.returncode != 0 or not top.stdout.strip():
+            return ""
+        repo_root = Path(top.stdout.strip()).resolve()
+        rel = resolved.relative_to(repo_root).as_posix()
+
+        res = _run_git_silent(["diff", "--no-color", "HEAD", "--", rel], cwd=repo_root, timeout=3.0)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout
+
+        st = _run_git_silent(["status", "--porcelain", "--", rel], cwd=repo_root, timeout=2.0)
+        if st.returncode == 0 and st.stdout.startswith("??"):
+            lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+            return "".join(
+                difflib.unified_diff(
+                    [],
+                    lines,
+                    fromfile="/dev/null",
+                    tofile=f"b/{rel}",
+                )
+            )
+    except Exception:
+        return ""
+    return ""
+
+
+def _compute_repo_files_git_diffs(
+    repo_root: Path,
+    file_paths: list[Path],
+) -> dict[Path, str]:
+    """Batch-compute unified diffs for multiple files in the same git repo using at most 2 silent git calls."""
+    if not file_paths:
+        return {}
+    resolved_root = repo_root.resolve()
+    rel_map: dict[str, Path] = {}
+    for fp in file_paths:
+        try:
+            r = fp.resolve()
+            rel = r.relative_to(resolved_root).as_posix()
+            rel_map[rel] = r
+        except Exception:
+            continue
+    if not rel_map:
+        return {}
+
+    diffs: dict[Path, str] = {}
+    rels = list(rel_map.keys())
+    try:
+        res = _run_git_silent(["diff", "--no-color", "HEAD", "--", *rels], cwd=resolved_root, timeout=3.0)
+        if res.returncode == 0 and res.stdout.strip():
+            cur_rel: str | None = None
+            buf: list[str] = []
+            for line in res.stdout.splitlines(keepends=True):
+                if line.startswith("diff --git "):
+                    if cur_rel and cur_rel in rel_map and buf:
+                        diffs[rel_map[cur_rel]] = "".join(buf)
+                    buf = [line]
+                    # Parse `diff --git a/<path> b/<path>`
+                    parts = line.strip().split(" b/", 1)
+                    cur_rel = parts[1].strip('"') if len(parts) == 2 else None
+                else:
+                    buf.append(line)
+            if cur_rel and cur_rel in rel_map and buf:
+                diffs[rel_map[cur_rel]] = "".join(buf)
+
+        # Check untracked files in one shot
+        st = _run_git_silent(["status", "--porcelain", "--", *rels], cwd=resolved_root, timeout=2.0)
+        if st.returncode == 0 and st.stdout.strip():
+            for line in st.stdout.splitlines():
+                if not line.startswith("?? "):
+                    continue
+                rel = line[3:].strip().strip('"')
+                if rel in rel_map and rel_map[rel] not in diffs:
+                    target = rel_map[rel]
+                    if target.is_file():
+                        flines = target.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                        diffs[target] = "".join(
+                            difflib.unified_diff([], flines, fromfile="/dev/null", tofile=f"b/{rel}")
+                        )
+    except Exception:
+        return diffs
+    return diffs
 
 DRAFT_SYSTEM_GUARD = (
     "【Spec Hub 草稿阶段硬性约束】当前 Spec 处于草稿（draft）阶段："
@@ -446,7 +555,9 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
     @app.get("/api/specs/{slug}")
     def show_spec(slug: str):
         try:
-            return _with_session(service.show_spec(slug, include_content=True))
+            doc = _with_session(service.show_spec(slug, include_content=True))
+            doc["diff"] = _compute_file_git_diff(doc.get("file_path"))
+            return doc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -1057,9 +1168,13 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             if PROMPTS_DIR.is_dir()
             else []
         )
+        all_paths = [Path(pref.source_path) for pref in prefs if Path(pref.source_path).is_file()] + list(prompt_files)
+        diff_map = _compute_repo_files_git_diffs(get_repo_root(), all_paths)
+
         assets: list[dict[str, Any]] = []
         for pref in prefs:
             p = Path(pref.source_path)
+            resolved_p = p.resolve()
             raw_content = p.read_text(encoding="utf-8") if p.is_file() else pref.body
             mtime_ns = p.stat().st_mtime_ns if p.is_file() else 0
             assets.append(
@@ -1070,14 +1185,16 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                     "title": f"偏好 · {pref.title}",
                     "scope": list(pref.scopes),
                     "origin": pref.origin,
-                    "file_path": str(p.resolve()),
+                    "file_path": str(resolved_p),
                     "mtime_ns": mtime_ns,
                     "content": raw_content,
+                    "diff": diff_map.get(resolved_p, ""),
                 }
             )
         review_prompt_assets: list[dict[str, Any]] = []
         exec_prompt_assets: list[dict[str, Any]] = []
         for pf in prompt_files:
+            resolved_pf = pf.resolve()
             raw_content = pf.read_text(encoding="utf-8")
             mtime_ns = pf.stat().st_mtime_ns
             group, group_label, display_title = describe_prompt_asset(pf.stem)
@@ -1088,9 +1205,10 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 "title": display_title,
                 "scope": [],
                 "origin": "builtin",
-                "file_path": str(pf.resolve()),
+                "file_path": str(resolved_pf),
                 "mtime_ns": mtime_ns,
                 "content": raw_content,
+                "diff": diff_map.get(resolved_pf, ""),
             }
             if group == "review_prompt":
                 review_prompt_assets.append(entry)

@@ -715,6 +715,13 @@ html, body {
 
 .doc-raw { flex: 1; margin: 0; padding: 20px 24px; overflow: auto; font-family: var(--mono); font-size: 13px; line-height: 1.7; color: var(--text-2); white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
 
+.doc-diff { flex: 1; margin: 0; padding: 14px 0; overflow: auto; font-family: var(--mono); font-size: 13px; line-height: 1.65; user-select: text; -webkit-user-select: text; }
+.doc-diff-line { padding: 0 20px; white-space: pre-wrap; word-break: break-word; color: var(--text-2); }
+.doc-diff-line.add { background: rgba(63, 209, 139, 0.12); color: #9ff0c8; }
+.doc-diff-line.del { background: rgba(242, 109, 125, 0.14); color: #ffb4bd; }
+.doc-diff-line.hunk { background: rgba(94, 139, 255, 0.10); color: var(--accent-bright); margin-top: 6px; padding-top: 2px; padding-bottom: 2px; }
+.doc-diff-line.meta { color: var(--text-3); font-size: 12px; }
+
 /* ── Modals & Project Manager ─────────────────────────────────────────── */
 
 .modal { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; }

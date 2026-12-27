@@ -958,18 +958,60 @@ async function selectSpec(slug) {
 
 let lastRenderedDocSlug = null;
 let lastRenderedDocContent = null;
+let lastRenderedDocDiff = null;
 
-function renderMarkdown(mdText, { preserveScroll = false, slug = null } = {}) {
+function renderDocDiff(diffText) {
+  const diffEl = document.getElementById("doc-diff");
+  if (!diffEl) return;
+  diffEl.innerHTML = "";
+  const text = (diffText || "").trimEnd();
+  if (!text) return;
+  const frag = document.createDocumentFragment();
+  for (const line of text.split("\n")) {
+    const div = document.createElement("div");
+    let cls = "doc-diff-line";
+    if (line.startsWith("@@")) {
+      cls += " hunk";
+    } else if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ")) {
+      cls += " meta";
+    } else if (line.startsWith("+")) {
+      cls += " add";
+    } else if (line.startsWith("-")) {
+      cls += " del";
+    }
+    div.className = cls;
+    div.textContent = line || " ";
+    frag.appendChild(div);
+  }
+  diffEl.appendChild(frag);
+}
+
+function renderMarkdown(mdText, { preserveScroll = false, slug = null, diff = "" } = {}) {
   const renderedEl = document.getElementById("doc-rendered");
   const rawEl = document.getElementById("doc-raw");
+  const diffEl = document.getElementById("doc-diff");
   const text = mdText || "";
-  if (preserveScroll && slug === lastRenderedDocSlug && text === lastRenderedDocContent) {
+  const diffText = (diff || "").trim();
+  const hasDiff = diffText.length > 0;
+  const diffBtn = document.getElementById("btn-doc-diff");
+  if (diffBtn) diffBtn.classList.toggle("hidden", !hasDiff);
+  if (!hasDiff && state.docMode === "diff") {
+    state.docMode = "rendered";
+  }
+
+  if (
+    preserveScroll &&
+    slug === lastRenderedDocSlug &&
+    text === lastRenderedDocContent &&
+    diffText === lastRenderedDocDiff
+  ) {
     applyDocMode();
     return;
   }
 
   const prevRenderedScroll = preserveScroll ? renderedEl.scrollTop : 0;
   const prevRawScroll = preserveScroll ? rawEl.scrollTop : 0;
+  const prevDiffScroll = preserveScroll && diffEl ? diffEl.scrollTop : 0;
 
   rawEl.textContent = text;
   if (window.marked && typeof window.marked.parse === "function") {
@@ -977,24 +1019,35 @@ function renderMarkdown(mdText, { preserveScroll = false, slug = null } = {}) {
   } else {
     renderedEl.textContent = text;
   }
+  renderDocDiff(diffText);
   lastRenderedDocSlug = slug;
   lastRenderedDocContent = text;
+  lastRenderedDocDiff = diffText;
   applyDocMode();
 
   if (preserveScroll) {
     renderedEl.scrollTop = prevRenderedScroll;
     rawEl.scrollTop = prevRawScroll;
+    if (diffEl) diffEl.scrollTop = prevDiffScroll;
   }
 }
 
 function applyDocMode() {
   const renderedEl = document.getElementById("doc-rendered");
   const rawEl = document.getElementById("doc-raw");
-  const isRendered = state.docMode === "rendered";
-  renderedEl.classList.toggle("hidden", !isRendered);
-  rawEl.classList.toggle("hidden", isRendered);
-  document.getElementById("btn-doc-rendered").classList.toggle("active", isRendered);
-  document.getElementById("btn-doc-raw").classList.toggle("active", !isRendered);
+  const diffEl = document.getElementById("doc-diff");
+  const diffBtn = document.getElementById("btn-doc-diff");
+  const hasDiff = !!(diffBtn && !diffBtn.classList.contains("hidden"));
+  if (state.docMode === "diff" && !hasDiff) {
+    state.docMode = "rendered";
+  }
+  const mode = state.docMode || "rendered";
+  renderedEl.classList.toggle("hidden", mode !== "rendered");
+  rawEl.classList.toggle("hidden", mode !== "raw");
+  if (diffEl) diffEl.classList.toggle("hidden", mode !== "diff");
+  document.getElementById("btn-doc-rendered").classList.toggle("active", mode === "rendered");
+  document.getElementById("btn-doc-raw").classList.toggle("active", mode === "raw");
+  if (diffBtn) diffBtn.classList.toggle("active", mode === "diff");
 }
 
 function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
@@ -1053,7 +1106,7 @@ function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
     linksEl.appendChild(a);
   }
 
-  renderMarkdown(sp.content || "", { preserveScroll, slug: sp.slug });
+  renderMarkdown(sp.content || "", { preserveScroll, slug: sp.slug, diff: sp.diff || "" });
   renderPhasesBar(sp);
 
   const hideAgentActions = isAgentDisabledForSpec(sp);
@@ -2713,6 +2766,7 @@ function renderReviewerDoc({ preserveScroll = false } = {}) {
   renderMarkdown(current ? current.content : "（未找到偏好或 Prompt 文档）", {
     preserveScroll,
     slug: current ? `reviewer:${current.id}` : "reviewer:empty",
+    diff: current ? current.diff || "" : "",
   });
 }
 
@@ -3368,6 +3422,14 @@ function wireEvents() {
     state.docMode = "raw";
     applyDocMode();
   });
+
+  const docDiffBtn = document.getElementById("btn-doc-diff");
+  if (docDiffBtn) {
+    docDiffBtn.addEventListener("click", () => {
+      state.docMode = "diff";
+      applyDocMode();
+    });
+  }
 
   const intakePoolBtn = document.getElementById("btn-intake-pool");
   if (intakePoolBtn) intakePoolBtn.addEventListener("click", toggleIntakePopover);

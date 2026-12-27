@@ -1,8 +1,8 @@
-# Spec Hub (`v0.6.0`)
+# Spec Hub (`v0.6.1`)
 
 CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工作台与声明式生命周期插件系统。
 
-> 当前版本：**v0.6.0**
+> 当前版本：**v0.6.1**
 
 ## 设计边界与脱敏约束
 
@@ -113,6 +113,12 @@ spec-hub/
 - 通信协议：通过子进程 `stdin` 传入 JSON（`event`, `spec`, `project`, `changes`, `ext_data`），读取 `stdout` JSON（`ok`, `message`, `ext_links: [{label, url}]`, `ext_data: {...}`, `env: {...}` — 其中 `env` 在 `before_session_start` 时注入会话环境，不覆盖已有环境变量）。
 - 失败策略：`on_error: "block"` 阻断操作并如实报错；`on_error: "warn"` 记录诊断信息继续执行。
 - 隔离性：所有插件登记在 `data/plugins.json`（Git URL 克隆在 `data/plugins/<name>/`），按 `mtime` 热重载，只读 CLI 命令零插件加载开销。
+
+## 开发与交付约定
+
+- **前端缓存版本同步**：改动 `spec_hub/workbench/static/` 下的 `app.js` 或 `style.css` 时，必须同步递增 `index.html` 中对应的 `?v=` 查询参数。
+- **生命周期状态单一收口**：涉及 `specs.status` 与工作流状态联动的变更（如 `set_status`、`archive_spec`）必须统一收口在 `SpecService` 内，确保 CLI 与 Web 双入口行为一致。
+- **自动化推进边界**：阶段内 L1 自检返工默认在可见终端自动闭环；严禁未经人工确认跨大阶段自动推进（如 `draft -> saved -> in_progress`）。
 
 ## 版本规范（SemVer）
 

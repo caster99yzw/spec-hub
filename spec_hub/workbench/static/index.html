@@ -6,7 +6,7 @@
   <title>Spec Hub</title>
   <link rel="icon" type="image/x-icon" href="/static/spechub.ico" />
   <link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
-  <link rel="stylesheet" href="/static/style.css?v=32" />
+  <link rel="stylesheet" href="/static/style.css?v=33" />
 </head>
 <body>
   <div id="app" class="shell">
@@ -195,12 +195,14 @@
                 <div class="mini-seg">
                   <button id="btn-doc-rendered" class="mini-seg-btn active">排版</button>
                   <button id="btn-doc-raw" class="mini-seg-btn">源码</button>
+                  <button id="btn-doc-diff" class="mini-seg-btn hidden">修改</button>
                 </div>
                 <select id="reviewer-asset-select" class="reviewer-asset-select hidden" aria-label="选择 Reviewer 人设或 Prompt 文档"></select>
               </div>
             </div>
             <article id="doc-rendered" class="markdown-body"></article>
             <pre id="doc-raw" class="doc-raw hidden"></pre>
+            <div id="doc-diff" class="doc-diff hidden"></div>
           </div>
         </section>
       </div>
@@ -365,6 +367,6 @@
   <script src="/static/vendor/marked/marked.min.js"></script>
   <script src="/static/vendor/xterm/xterm.js"></script>
   <script src="/static/vendor/xterm/addon-fit.js"></script>
-  <script src="/static/app.js?v=45"></script>
+  <script src="/static/app.js?v=46"></script>
 </body>
 </html>
