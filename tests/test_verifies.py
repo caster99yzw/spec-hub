@@ -430,17 +430,40 @@ class TestVerifies(unittest.TestCase):
             # Mirror 1: whole `verify/` directory symlinked into another repo
             mirror_dir_proj = tmp_path / "marvel-host"
             mirror_dir_proj.mkdir(parents=True)
+            mirror = mirror_dir_proj / "verify"
             try:
-                (mirror_dir_proj / "verify").symlink_to(real_verify, target_is_directory=True)
-            except (OSError, NotImplementedError) as exc:
-                self.skipTest(f"Directory symlink unavailable in test environment: {exc}")
+                mirror.symlink_to(real_verify, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                # Windows junctions support real path traversal without symlink privileges.
+                import _winapi
+
+                _winapi.CreateJunction(str(real_verify), str(mirror))
+            assert mirror.resolve() == real_verify.resolve()
 
             # Mirror 2: real `verify/` directory containing both a local case and an external symlinked .md
             mixed_proj = tmp_path / "mixed-host"
             mixed_verify = mixed_proj / "verify"
             mixed_verify.mkdir(parents=True)
             (mixed_verify / "local-only.md").write_text("# Local Only\n", encoding="utf-8")
-            (mixed_verify / "linked-eval.md").symlink_to(real_case)
+            linked = mixed_verify / "linked-eval.md"
+            try:
+                linked.symlink_to(real_case)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                # Hard links share content but retain their own paths. Simulate only
+                # the file symlink's resolved target, leaving all other I/O real.
+                linked.hardlink_to(real_case)
+                resolve = Path.resolve
+
+                def resolve_link(path: Path, strict: bool = False) -> Path:
+                    return resolve(real_case if path == linked else path, strict=strict)
+
+                self.enterContext(patch.object(Path, "resolve", resolve_link))
+            assert linked.resolve() == real_case.resolve()
+            assert len(list_project_verifies("mixed-host", mixed_proj, allow_external_symlinks=True)) == 2
 
             # Canonical repo owns its own verify
             assert [c["name"] for c in list_project_verifies("vfx-skills", real_proj)] == ["eval-a"]

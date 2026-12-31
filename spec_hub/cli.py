@@ -8,9 +8,11 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
+from pathlib import Path
 from typing import Any
 
-from spec_hub import __version__
+from spec_hub import __release_date__, __version__, __version_display__
 from spec_hub.intake import IntakeRepository, VALID_ORDER_STATUSES, pull_intake_plugins
 from spec_hub.plugins import HookBlockedError, HookDispatcher, PluginRegistry
 from spec_hub.reviews import load_preferences
@@ -68,6 +70,22 @@ def _launch_claude_cli(
     return subprocess.run(cmd, cwd=cwd, env=env).returncode
 
 
+def _repository_version() -> str | None:
+    try:
+        with Path("pyproject.toml").open("rb") as source:
+            project = tomllib.load(source).get("project")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read pyproject.toml: {exc}") from exc
+    if not isinstance(project, dict) or project.get("name") != "spec-hub":
+        return None
+    version = project.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError("Missing or invalid [project].version in pyproject.toml")
+    return version
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spechub",
@@ -81,6 +99,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"spechub {__version__}")
 
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_version = sub.add_parser("version", help="Show tool and current Spec Hub repository versions")
+    p_version.add_argument("--json", action="store_true", dest="as_json")
 
     # ── project ───────────────────────────────────────────────────────────
     p_proj = sub.add_parser("project", help="Manage registered projects")
@@ -389,6 +410,19 @@ def main(argv: list[str] | None = None) -> int:
     as_json = bool(getattr(args, "as_json", False))
 
     try:
+        if args.command == "version":
+            repo_version = _repository_version()
+            if as_json:
+                _print_json({
+                    "tool_version": __version__,
+                    "release_date": __release_date__,
+                    "repo_version": repo_version,
+                })
+            else:
+                print(f"Tool: {__version_display__}")
+                print(f"Repository: {('v' + repo_version) if repo_version else 'N/A'}")
+            return 0
+
         paths = resolve_paths(args.data_dir)
         service = SpecService(paths)
         cmd = args.command

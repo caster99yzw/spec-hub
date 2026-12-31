@@ -1,8 +1,24 @@
-# Spec Hub (`v0.6.2`)
+# Spec Hub
 
 CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工作台与声明式生命周期插件系统。
 
-> 当前版本：**v0.6.2**
+> 仓库版本 **v0.7.0** · 对应工具版本 **v0.7.0** · 版本日期 **2026-12-31**
+
+## 查看仓库与工具版本
+
+| 要确认的内容 | 查看方式 | 版本来源 |
+| --- | --- | --- |
+| 当前检出的源码准备构建哪个版本 | 在仓库根目录运行 `spechub version`，查看 `Repository` | `pyproject.toml` 的 `[project].version`，也决定安装包版本 |
+| 当前终端实际运行哪个工具 | 任意目录运行 `spechub --version`，或查看 `spechub version` 的 `Tool` | 当前命令加载的 `spec_hub/__init__.py` 中的 `__version__` 和 `__release_date__` |
+| 已启动的工作台运行哪个版本 | 查看工作台版本标识或请求 `GET /api/health` | 服务进程启动时加载的工具版本，CLI 和桌面端共用同一套版本号 |
+
+在仓库根目录运行 `spechub version --json` 可供脚本比较两个版本。以下是版本一致时的输出。
+
+```json
+{"tool_version": "0.7.0", "release_date": "2026-12-31", "repo_version": "0.7.0"}
+```
+
+命令只检查当前目录的 `pyproject.toml`。目录中没有该文件或项目名不是 `spec-hub` 时，仓库版本显示为 `N/A`，JSON 中为 `null`。版本不同仍返回成功，脚本应自行比较两个字段。要定位具体源码提交，另用 `git rev-parse --short HEAD`。
 
 ## 设计边界与脱敏约束
 
@@ -11,18 +27,19 @@ CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工�
 
 ## 安装与桌面入口
 
-```bash
-# 在仓库根目录安装全局 CLI（包含 spechub 与无黑框桌面入口 spechub-desktop）
-pip install .
+使用 Python 3.11+。Windows 开发机在仓库根目录执行以下 PowerShell 命令。
 
-# 开发模式安装
-pip install -e ".[dev]"
-
-# 生成 Windows 桌面快捷方式（直接指向已安装的 spechub-desktop CLI）
-spechub install-shortcut
+```powershell
+.\scripts\install.ps1 -Dev
+spechub version --json
+spechub install-shortcut  # 可选，生成桌面快捷方式
 ```
 
-安装后全机任意目录可用 `spechub`（CLI）与 `spechub-desktop`（原生桌面窗口）。
+[安装脚本](scripts/install.ps1) 默认以 **editable 模式** 安装，直接指向脚本所在仓库。加 `-Dev` 会一并安装测试和打包依赖，等价于 `python -m pip install -e ".[dev]"`。默认使用 PATH 中的 Python，可用 `-Python .\.venv\Scripts\python.exe` 指定已有虚拟环境。脚本会核对实际导入路径和包版本。
+
+- **开发机**每次启动 CLI 都加载开发目录中的代码。拉取源码后重启已运行的工作台。版本、依赖、入口或仓库位置变化后，重新执行安装脚本。用 `python -m pip show spec-hub` 查看 `Editable project location`。
+- **发布包用户**可用 `python -m pip install --upgrade <wheel文件路径>` 安装固定版本。请使用独立环境，避免覆盖开发机的 editable 安装。
+- **命令找不到或版本不一致时**，用 `Get-Command spechub -All` 核对 PATH。激活目标环境或将其 Scripts 目录加入 PATH 后，可在任意目录启动 `spechub` 和 Windows 桌面入口 `spechub-desktop`。
 
 ## 业务目录结构
 
@@ -39,6 +56,7 @@ spec-hub/
 │   ├── intake/       # 极简 SQLite 接单池与工作台托管自动接单 Daemon（Pull-Only 插件解耦）
 │   ├── storage/      # data/ 目录解析与 SQLite + FTS5 trigram 迁移管理
 │   └── cli.py        # 全局 CLI `spechub`（全命令支持 `--json`）
+├── scripts/          # Windows editable 安装、发布检查和构建
 ├── tests/            # 单元测试（快速、逻辑正确，使用进程内 FakeGit / FakePtyProcess）
 ├── verify/           # Spec Hub 自身常驻 E2E 验证规范与 Playwright + ConPTY 脚本（日常 pytest 不执行）
 └── data/             # 运行期数据（.gitignore 排除，不污染核心源码）
@@ -46,6 +64,7 @@ spec-hub/
 
 ## CLI-First 确定性原语（所有命令支持 `--json`）
 
+- **版本查询** — `spechub version [--json]`，简短输出用 `spechub --version`
 - **项目管理**
   - `spechub project add <name> <root_path>`
   - `spechub project list`
@@ -120,11 +139,74 @@ spec-hub/
 - **生命周期状态单一收口**：涉及 `specs.status` 与工作流状态联动的变更（如 `set_status`、`archive_spec`）必须统一收口在 `SpecService` 内，确保 CLI 与 Web 双入口行为一致。
 - **自动化推进边界**：阶段内 L1 自检返工默认在可见终端自动闭环；严禁未经人工确认跨大阶段自动推进（如 `draft -> saved -> in_progress`）。
 
-## 版本规范（SemVer）
+## 版本规范与发布流程
+
+### 发布账号与 Git 身份
+
+官方仓库为 [caster99yzw/spec-hub](https://github.com/caster99yzw/spec-hub)，发布账号为 **`caster99yzw`**，发布分支为 `master`。维护者首次在本机克隆仓库后，在仓库根目录设置发布署名，并在提交和打标签前核对实际身份及推送地址。
+
+```powershell
+git config --local user.name caster99yzw
+git config --show-scope --get user.name
+git var GIT_AUTHOR_IDENT
+git var GIT_COMMITTER_IDENT
+git remote get-url --push origin
+```
+
+确认用户名显示为 `local` 作用域的 `caster99yzw`，作者和提交者的姓名、邮箱符合预期，推送目标为 `github.com/caster99yzw/spec-hub`。带注释标签默认使用提交者身份。其他贡献者请保留自己的署名。
+
+`--local` 只影响当前克隆，保留全局配置和已有提交、标签。Git 的 `user.name` 只设置署名，GitHub 登录账号由 HTTPS 凭据或 SSH 密钥决定。若需让 GitHub 将提交关联到发布账号，另请核对 `user.email` 是否为该账号已验证的邮箱或其 GitHub 提供的隐私邮箱。
+
+### 版本规则
 
 本项目遵循 [Semantic Versioning](https://semver.org/)（`MAJOR.MINOR.PATCH`）：
 
 - **MAJOR（主版本）**：不兼容的 CLI、数据格式或插件协议破坏性变更。
 - **MINOR（次版本）**：向后兼容的新功能、新 CLI 子命令、新 Hook 事件或重要架构升级（如 `0.1.x -> 0.2.0`）。
 - **PATCH（修订号）**：向后兼容的 Bug 修复、UI/体验微调与文档优化（如 `0.2.0 -> 0.2.1`）。
-- 每次提交同步更新 `pyproject.toml`、`spec_hub/__init__.py` 与本 `README.md` 顶部的版本号保持一致；变更历史以 Git commit 为准，不在 README 中重复维护。
+
+### 1. 确定版本并同步文件
+
+每次提交前按上述规则确定版本，低位随高位升级归零。同步修改 `pyproject.toml` 的 `version`、`spec_hub/__init__.py` 的 `__version__` 和 `__release_date__`，以及 README 顶部和 JSON 示例。包版本使用纯数字三段式，Git 标签加 `v` 前缀，日期采用 `YYYY-MM-DD`。变更历史保留在 Git 中。
+
+### 2. 测试、打包与验包
+
+在仓库根目录执行以下 PowerShell 命令。更新版本后先刷新 editable 安装。
+
+```powershell
+.\scripts\install.ps1 -Dev
+.\scripts\release.ps1 -CheckOnly
+```
+
+[发布脚本](scripts/release.ps1) 默认使用当前 Python，也接受 `-Python` 参数。脚本依次执行以下检查，任一步失败即停止。
+
+1. 运行 `python -m pytest -q -rs`，核对源码、包配置和 README 版本。检查跳过的用例是否影响本次发布。
+2. 运行 `python -m build`，生成源码包和 wheel。
+3. 在专用环境 `.venv/release-check` 安装 wheel 并执行 `pip check`。离开仓库根目录验证 `--version`，再回到根目录核对工具版本、仓库版本和日期。该环境仅供验包，脚本会重新安装其中的依赖。
+4. 将 wheel、源码包和校验文件 `SHA256SUMS` 放在 `dist/vX.Y.Z/`。仅分发本次成功验证且列在校验文件中的产物。
+
+`-CheckOnly` 仅验证和打包，不创建标签。日常测试只覆盖 `tests/`。涉及工作台、终端或自动流程时，按 [工作台 E2E 规范](verify/workbench-e2e.md) 准备环境并执行 `python -m pytest verify/e2e/ -v`，再启动验包环境的 `spechub.exe ui` 检查页面和 `/api/health`。
+
+### 3. 正式发布并自动打标签
+
+审核并提交发布改动，确认目标分支及远端，先同步远端标签。正式发布时省略 `-CheckOnly`。
+
+```powershell
+git fetch origin --tags
+.\scripts\release.ps1
+```
+
+正式发布要求工作区干净且本地没有同名标签。脚本重新执行全部检查，确认工作区仍干净、HEAD 未变化后，自动为验过的提交创建带注释的本地标签 `vX.Y.Z`。已有标签不会被覆盖。脚本不代为提交、推送或上传。
+
+### 4. 推送与分发
+
+仅在正式发布成功后执行以下命令，检查标签指向的提交，再推送当前分支和这一个标签。
+
+```powershell
+$tag = git describe --exact-match HEAD
+git show --no-patch $tag
+git push origin HEAD
+git push origin "refs/tags/$tag"
+```
+
+将本次验证过的 wheel、源码包和 `SHA256SUMS` 随对应标签分发。推送标签不会自动上传到 PyPI。使用者可用 `python -m pip install --upgrade <wheel文件路径>` 安装并复查 `spechub --version`。若需回退，安装上一版已验证的 wheel 并重启工作台，先确认数据格式兼容性。已发布标签保持不变，修复后递增版本重新发布。
