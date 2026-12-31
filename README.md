@@ -1,8 +1,8 @@
 # Spec Hub
 
-CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工作台与声明式生命周期插件系统。
+CLI-First 垂直 Spec 生命周期管理、支持 Claude Code 和 OpenAI Codex 的多会话桌面工作台与声明式生命周期插件系统。
 
-> 仓库版本 **v0.7.0** · 对应工具版本 **v0.7.0** · 版本日期 **2026-12-31**
+> 仓库版本 **v0.8.0** · 对应工具版本 **v0.8.0** · 版本日期 **2026-12-31**
 
 ## 查看仓库与工具版本
 
@@ -15,7 +15,7 @@ CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工�
 在仓库根目录运行 `spechub version --json` 可供脚本比较两个版本。以下是版本一致时的输出。
 
 ```json
-{"tool_version": "0.7.0", "release_date": "2026-12-31", "repo_version": "0.7.0"}
+{"tool_version": "0.8.0", "release_date": "2026-12-31", "repo_version": "0.8.0"}
 ```
 
 命令只检查当前目录的 `pyproject.toml`。目录中没有该文件或项目名不是 `spec-hub` 时，仓库版本显示为 `N/A`，JSON 中为 `null`。版本不同仍返回成功，脚本应自行比较两个字段。要定位具体源码提交，另用 `git rev-parse --short HEAD`。
@@ -27,7 +27,7 @@ CLI-First 垂直 Spec 生命周期管理、原生桌面多并发 Claude CLI 工�
 
 ## 安装与桌面入口
 
-使用 Python 3.11+。Windows 开发机在仓库根目录执行以下 PowerShell 命令。
+使用 Python 3.11+。重新安装前先保存工作并退出该环境的工作台和 CLI，避免 Windows 锁定启动程序。Windows 开发机在仓库根目录执行以下 PowerShell 命令。
 
 ```powershell
 .\scripts\install.ps1 -Dev
@@ -41,11 +41,37 @@ spechub install-shortcut  # 可选，生成桌面快捷方式
 - **发布包用户**可用 `python -m pip install --upgrade <wheel文件路径>` 安装固定版本。请使用独立环境，避免覆盖开发机的 editable 安装。
 - **命令找不到或版本不一致时**，用 `Get-Command spechub -All` 核对 PATH。激活目标环境或将其 Scripts 目录加入 PATH 后，可在任意目录启动 `spechub` 和 Windows 桌面入口 `spechub-desktop`。
 
+## 选择 Agent、模型和 Effort
+
+1. 在运行工作台的环境中安装并登录所需 CLI，用 `codex --version` 或 `claude --version` 检查 PATH。两者都通过 ConPTY 嵌入原生交互终端。Codex 已在 CLI 0.180.0 验证。
+2. 打开工作台左下角的滑杆按钮 **Agent 设置**。选择全局默认 Agent、模型和推理强度（Effort）。模型留空、Effort 选“默认”时跟随 CLI 配置。Codex 可刷新模型目录，选中具体模型后按它支持的档位选择。目录可见不保证账号有调用权限。Claude 可输入自定义模型名，模型及档位需由本机 CLI 支持。
+3. 展开 **按会话类型覆盖默认设置**，只调整有特殊需求的行。例如全局选 Codex 和 High，Verify 只改为 Low，Lesson 单独选 Claude Code、Sonnet 和 Medium。点击 **保存设置**。新建草稿时可在“本次会话”临时覆盖，不改变默认值。
+
+| 配置行 | 使用这套配置的操作 |
+| --- | --- |
+| Spec 主会话 | 新建、自动接单、修订、Spec Review、Coding、各 Phase 的 Review 与返工 |
+| Lesson 提炼 | 独立的提炼会话、Lesson Review 与修正，以及命令行后台提炼 |
+| Verify 验证 | 每个验证页签 |
+| Archive 归档 | 审查、测试、本地提交和发布构建的独立终端 |
+| Chat 聊天 | 独立对话页签 |
+| Reviewer 人设 | 维护工程偏好和提示词，不参与主会话的自动 Review |
+| 语义增强 | 独立的增强页签 |
+
+**配置按会话生效。** 新会话按本次选择、会话类型、全局默认、CLI 默认的顺序取值。显式切换 Agent 时使用对应 Agent 的设置。修改默认值不影响运行中的会话。自动 Review、返工、后续 Phase 继续使用同一主会话，不另起审查进程。
+
+- **恢复或切换**。工作台恢复时使用该工作目录和会话类型最近保存的绑定。Claude 用原会话 UUID，Codex 用线程 ID。要换 Agent，先结束主会话，再点 **新主会话**。旧记录保留，新的 Agent 不会获得旧会话的原生上下文。Chat 和语义增强页签每次新建。
+- **终端操作**。直接在 Claude Code 或 Codex 终端输入，使用原生快捷键、斜杠命令和审批界面。首次使用请按 CLI 提示登录并确认项目权限。Codex 可用 `/model` 切换当前会话模型。工作台只在读取模型列表时调用 `codex app-server`。
+- **自动 Review**。Claude 通过 Hooks、Codex 通过本地会话日志（`CODEX_HOME/sessions`，默认 `~/.codex/sessions`）识别回合结束。请保持同一线程，使用工作台新建或恢复会话。禁用日志或在终端内切换线程会影响自动 Review 和恢复。
+- **数据与兼容性**。设置和绑定保存在当前数据目录的 SQLite 中，Codex 提炼直接读取 CLI 的本地会话记录，不改动 CLI 全局配置。未保存设置时，有 Claude 历史或已安装 Claude 的环境优先使用 Claude，仅检测到 Codex 的新环境默认用 Codex。已有 Claude 会话可继续恢复。缺少原 CLI 时需重新安装或显式新建会话。
+- **接口**。`GET /api/agents` 返回 CLI 检测结果和设置，`PUT /api/agents` 接收完整的 `settings` 对象，`GET /api/agents/codex/models` 读取本机模型目录。设置只保存 Agent、模型和 Effort，不保存登录凭据。
+
 ## 业务目录结构
 
 ```text
 spec-hub/
 ├── spec_hub/
+│   ├── agents/       # 会话配置、Codex 会话跟踪与模型发现
+│   ├── archives/     # 归档任务、发布规范、标签和远端校验
 │   ├── projects/     # 项目工作区注册、删除与存量 .claude/spec/ 导入
 │   ├── specs/        # Spec Markdown 文档解析/规范化写回、FTS5 检索仓储与生命周期服务
 │   ├── workflow/     # 单一状态源 WorkflowStore（纯函数 Reducer + SQLite 事件流回放 + 三域轮次预算）
@@ -85,7 +111,8 @@ spec-hub/
   - `spechub archive <slug> [--no-hooks]`
 - **快捷操作与桌面工作台**
   - `spechub open-dir <slug>` / `spechub open-doc <slug>`
-  - `spechub claude <slug> [--phase P1]`
+  - `spechub agent <slug> [--phase P1] [--model MODEL] [--effort LEVEL]` 按主会话配置启动原生 CLI，附加 `--json` 只预览提示词和配置
+  - `spechub codex <slug>` 和 `spechub claude <slug>` 显式选择 CLI，支持相同参数。工作台自动 Review 需从桌面或 Web 工作台启动
   - `spechub create-session --project <P> [--query "..."]`
   - `spechub ui [--port 8770]` / `spechub desktop` / `spechub install-shortcut`
 - **仓库级常驻验证（Verify）**
@@ -94,7 +121,7 @@ spec-hub/
 - **工程偏好与三域 Review（Spec / Coding / Lesson）**
   - `spechub pref list [--project <name>] [--scope spec|coding|lesson|all] [--json]`
   - `spechub review prompt <spec|coding|lesson> <slug> [--phase <P1>] [--json]`
-  - 偏好源码真源位于 `spec_hub/reviews/preferences/pref-*.md`（支持 `spec_hub/reviews/preferences/<project>/*.md` 项目级 overlay）；工作台由单一持久化 `WorkflowStore`（纯函数 Reducer + SQLite 事件流）驱动三域阶段内可见终端自动 Review（默认轮次上限：Spec 2 轮 / Coding 每 Phase 3 轮 / Lesson 2 轮，回复末行输出 `[TASK:passed]` / `[TASK:review]` / `[TASK:escalated]` 驱动状态流转，且本轮修改过文件强制进下一轮复审），跨阶段与修改 Skill/Preference 一律留给 L2 人工确认，左下角「Reviewer 人设」入口专门以 `spec-hub` 为 `cwd` 迭代人设与内置 Prompt/Skill。
+  - 偏好源码真源位于 `spec_hub/reviews/preferences/pref-*.md`（支持 `spec_hub/reviews/preferences/<project>/*.md` 项目级 overlay）；工作台由单一持久化 `WorkflowStore`（纯函数 Reducer + SQLite 事件流）驱动三域阶段内可见终端自动 Review（默认轮次上限：Spec 2 轮 / Coding 每 Phase 3 轮 / Lesson 2 轮，回复末行输出 `[TASK:passed]` / `[TASK:review]` / `[TASK:escalated]` 驱动状态流转，本轮修改过文件时必须复审，若已达轮次上限则停在 `max_rounds` 等待人工介入，不能自行通过或推进 Phase），跨阶段与修改 Skill/Preference 一律留给 L2 人工确认，左下角「Reviewer 人设」入口专门以 `spec-hub` 为 `cwd` 迭代人设与内置 Prompt/Skill。
 - **生命周期插件**
   - `spechub plugin install <local_dir_or_git_url> [--ref R] [--projects P1,P2]`
   - `spechub plugin uninstall <name>`
@@ -106,6 +133,22 @@ spec-hub/
   - `spechub intake list [--status queued|claimed|done|dismissed|error] [--project P] [--json]`
   - `spechub intake pull [--plugin <name>] [--json]`
   - 工作台左下角「接单池」托盘式上弹菜单托管 Daemon 启停、待接单忽略与已接单跳转原生 Spec（不遮挡/切走主工作区）；启动 Daemon 后自动周期拉单并直接取件创建 `draft` Spec、拉起可见终端进入既有起草与 Spec Review 管线（不跨大阶段自动进入编码、不阻塞同项目起草），原生归档/完成 Spec 时单向同步订单为 `done`（严禁自动 `git commit / push / archive`）。
+
+## 工作台归档与发布
+
+开发中的 Spec 完成全部阶段 TODO 后，点击 **归档**。核对弹窗中的 origin 地址和当前分支，选择一种策略。点击 **发布并归档** 即授权本次提交和推送。工作台会为同一项目、分支和远端记住上次使用的策略。
+
+| 选择 | 执行内容 |
+| --- | --- |
+| 提交、构建、打标签并推送 | Agent 审查代码、文档和测试，按项目规范更新版本、执行测试、提交和构建。工作台核对 HEAD、创建附注标签 `vX.Y.Z`，一次推送分支与标签并校验远端 |
+| 提交并推送 | 审查、测试、提交并推送当前分支，跳过版本发布与标签 |
+| 仅归档 | 保留原归档操作，适用于非 Git 项目或不需要推送的交付 |
+
+**归档中** 是后台任务分组。可切换到其他 Spec 继续工作，保持工作台运行即可。打开原 Spec 的「归档」终端可查看审查、测试、构建结果及权限请求。归档 Agent 读取 Spec 和可用的开发记录、工作流、Review、Verify 路径。可在 **Agent 设置 → 按会话类型覆盖默认设置 → Archive 归档** 选择模型和 Effort。通用规则见 [归档执行规范](spec_hub/archives/archive.md)，项目补充要求可写入数据目录下的 `archives/<项目名>.md`。
+
+**失败恢复**。审核、构建、推送或远端核验失败时，Spec 保持开发中，侧栏显示「等待处理」。修复后点 **继续归档**。已记录审核通过的提交时直接复核并重试发布，不重复提交或覆盖标签。中断后首次打开工作台会保留任务，须手动继续。Git 推送和本地归档不能跨系统回滚，若推送成功后本地归档失败，重试会先检查远端是否已一致。
+
+发布要求项目根目录就是仓库根目录，origin 有唯一且相同的读写地址，远端支持原子推送。每次任务只接受起始提交或其直接后继的一个新提交，工作区须干净。远端已有分支须位于起始提交或目标提交。发布不强推、不上传 PyPI 或 GitHub Release 附件。测试与构建由 Agent 按项目规范执行并报告，工作台独立检查 Git 状态和远端引用。确认成功后执行正式归档并排队提炼 Lesson。强制归档、自动接单和 `spechub archive <slug>` 不会发起推送。
 
 ## 生命周期 Plugin / Hook 协议
 

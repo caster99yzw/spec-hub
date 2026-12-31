@@ -169,3 +169,21 @@ class FakePtyProcess:
 
     def close(self, force: bool = True) -> None:
         self.terminate(force=force)
+
+
+class FakeRpc:
+    def call(self, method, params):
+        if method == "model/list":
+            return {"data": [
+                {
+                    "model": "test" if i == 1 else f"test-{i}",
+                    "displayName": f"Test {i}",
+                    "defaultReasoningEffort": "ultra" if i == 1 else "low",
+                    "supportedReasoningEfforts": [{"reasoningEffort": "ultra" if i == 1 else "low"}],
+                }
+                for i in range(1, 10)
+            ]}
+        raise AssertionError(method)
+
+    def close(self):
+        pass

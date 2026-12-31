@@ -444,10 +444,9 @@ def reduce_workflow(
                 )
             ]
 
-        # 3) Explicit `passed`: only valid during `review`, and if files were mutated in this turn
-        #    while more review rounds remain, force one more review round instead of self-passing.
+        # Only a zero-edit review may pass. At the limit the normal budget gate stops the loop.
         if verdict == "passed" and eff_state.task == "review":
-            if mutated and eff_state.review_round < max_r:
+            if mutated:
                 verdict = "review"
                 gate_note = "门禁驳回自判（本轮修改过文件，强制进入下一轮复审）"
             else:

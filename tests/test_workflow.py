@@ -20,6 +20,25 @@ from spec_hub.workflow import (
 
 
 class TestWorkflowReducerAndStore(unittest.TestCase):
+    def test_mutation_on_last_round_never_passes_or_advances(self):
+        from dataclasses import replace
+
+        for kind, status, phase, limit in [
+            ("spec", "draft", SPEC_WF_ID, 2),
+            ("spec", "in_progress", "P1", 3),
+            ("lesson", "draft", LESSON_WF_ID, 2),
+        ]:
+            with self.subTest(kind=kind, status=status):
+                state = replace(
+                    initial_workflow_state("last-review", kind=kind, status=status),
+                    wf=phase, task="review", review_round=limit, max_rounds=limit,
+                )
+                nxt, effects = reduce_workflow(state, WorkflowEvent("AgentTurnFinished", {
+                    "turn_id": "final", "mutated": True, "verdict": "passed", "next_phase_id": "P2",
+                }))
+                self.assertEqual((nxt.task, nxt.status, nxt.wf), ("max_rounds", status, phase))
+                self.assertEqual([e.effect_type for e in effects], ["notify_ui"])
+
     def test_spec_domain_two_round_budget_and_pass(self) -> None:
         self.assertEqual(DEFAULT_MAX_ROUNDS["spec"], 2)
         st = initial_workflow_state("s-draft", kind="spec", status="draft")

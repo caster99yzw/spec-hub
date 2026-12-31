@@ -106,7 +106,20 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
         # 5. Zero-clear switching: type a marker in Verify Tab #1, switch away & back
         v1_slot = page.locator(f'.xterm-slot[data-session-id="{v1_sid}"]')
         v1_slot.wait_for(state="visible", timeout=5_000)
-        page.wait_for_timeout(600)
+        # Wait for the test shell to consume the Verify kickstart and return to
+        # the prompt. Its delayed Enter must not split the marker mid-keystroke.
+        page.wait_for_function(
+            """sid => {
+                const buf = state.termPool[sid]?.term.buffer.active;
+                if (!buf) return false;
+                const lines = Array.from({length: buf.length},
+                    (_, i) => buf.getLine(i)?.translateToString(true) || "");
+                const text = lines.join("").trimEnd();
+                return text.includes("report.md") && /[>$#]$/.test(text);
+            }""",
+            arg=v1_sid,
+            timeout=10_000,
+        )
         page.keyboard.type("echo ZERO_CLEAR_MARKER_E2E")
         page.keyboard.press("Enter")
         page.wait_for_function(

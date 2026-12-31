@@ -1041,3 +1041,16 @@ html, body {
   background: var(--bg-hover);
 }
 
+
+/* Agent preferences and thread composer */
+#agent-settings { margin: auto; width: min(760px, 96vw); max-height: 90vh; overflow: auto;
+  background: var(--bg-1); color: var(--text-1); border: 1px solid var(--border-strong);
+  border-radius: 12px; box-shadow: 0 20px 72px #0009; color-scheme: dark; }
+#agent-settings::backdrop { background: #05070cb0; }
+#agent-settings summary { cursor: pointer; color: var(--accent-bright); padding: 10px 0; }
+.agent-row { display: grid; align-items: center; gap: 8px; grid-template-columns: 1fr 1.3fr 1.7fr 1fr; font-size: 13px; }
+.agent-row .field { min-width: 0; padding: 8px; }
+.agent-model { display: grid; min-width: 0; gap: 6px; }
+#agent-overrides { display: grid; gap: 8px; }
+.agent-caption { color: var(--text-2); font-size: 12px; line-height: 1.6; }
+@media (max-width: 650px) { .agent-row { grid-template-columns: 1fr 1fr; } }

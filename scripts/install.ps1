@@ -5,6 +5,19 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path "$PSScriptRoot/..").Path
+$scriptsDir = & $Python -c "import sysconfig; print(sysconfig.get_path('scripts'))"
+if ($LASTEXITCODE) { throw "Cannot locate Python scripts directory." }
+foreach ($name in @("spechub.exe", "spechub-desktop.exe")) {
+    $launcher = Join-Path $scriptsDir $name
+    if (Test-Path -LiteralPath $launcher) {
+        try {
+            $handle = [IO.File]::Open($launcher, "Open", "ReadWrite", "None")
+            $handle.Dispose()
+        } catch [IO.IOException] {
+            throw "$launcher is in use. Close this Spec Hub instance before reinstalling."
+        }
+    }
+}
 $target = if ($Dev) { "${root}[dev]" } else { $root }
 & $Python -m pip install --editable $target
 if ($LASTEXITCODE) { throw "Editable installation failed." }

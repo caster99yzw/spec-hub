@@ -47,6 +47,10 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
         self.tmp_path = Path(self._td.name).resolve()
         self.addCleanup(self._td.cleanup)
 
+        # Keep legacy terminal tests independent of installed agents and network access.
+        env = patch.dict("os.environ", {"SPECHUB_PTY_CMD": _shell_cmd()})
+        env.start()
+        self.addCleanup(env.stop)
         p1 = patch.object(sess_mod, "_spawn_pty", FakePtyProcess.spawn)
         p2 = patch.object(
             dist_mod,

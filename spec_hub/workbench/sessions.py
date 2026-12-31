@@ -1,10 +1,11 @@
-"""Concurrent Claude CLI session management (Windows ConPTY + Hook state machine + ring buffer)."""
+"""Concurrent Claude Code and Codex sessions, workflow events and terminal replay."""
 
 from __future__ import annotations
 
 import asyncio
 import collections
 import json
+import logging
 import os
 import re
 import shutil
@@ -17,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from spec_hub.agents import codex
+from spec_hub.agents.settings import Profile, binding, load_settings
 from spec_hub.storage import SQLiteStore, utc_now_iso
 from spec_hub.verifies import VERIFY_OUTPUT_DIR_ENV
 
@@ -246,7 +249,7 @@ def _build_claude_hook_settings_file() -> str:
 
 
 @dataclass
-class ClaudeSession:
+class AgentSession:
     session_id: str
     spec_id: int | None
     spec_slug: str | None
@@ -256,6 +259,11 @@ class ClaudeSession:
     cwd: str
     command: str
     pty: Any
+    profile: Profile = Profile(agent="claude")
+    role: str = "main"
+    thread_id: str | None = None
+    document: Path | None = None
+    document_state: tuple[int, int] | None = None
     label: str = ""
     output_dir: str | None = None
     report_path: str | None = None
@@ -285,6 +293,7 @@ class ClaudeSession:
     lock: threading.Lock = field(default_factory=threading.Lock)
     stop_event: threading.Event = field(default_factory=threading.Event)
     ready_event: threading.Event = field(default_factory=threading.Event)
+    on_turn_end: Callable | None = field(default=None, repr=False)
     prompt_submit_count: int = 0
     reader_thread: threading.Thread | None = None
     loop: asyncio.AbstractEventLoop | None = None
@@ -552,6 +561,8 @@ class ClaudeSession:
         return {
             "session_id": self.session_id,
             "claude_session_id": self.claude_session_id,
+            **self.profile.model_dump(),
+            "thread_id": self.thread_id,
             "transcript_path": self.transcript_path,
             "resumed": self.resumed,
             "spec_id": self.spec_id,
@@ -573,11 +584,8 @@ class ClaudeSession:
         }
 
 
-def _resolve_default_command() -> str:
-    override = os.environ.get("SPECHUB_PTY_CMD")
-    if override:
-        return override
-    return shutil.which("claude") or shutil.which("cmd.exe") or "cmd.exe"
+# Public name retained for integrations written before multi-agent support.
+ClaudeSession = AgentSession
 
 
 def _spawn_pty(
@@ -601,14 +609,14 @@ class SessionManager:
         store: SQLiteStore,
         *,
         on_session_end: Callable[[int, str], None] | None = None,
-        on_session_stop: Callable[[ClaudeSession, dict[str, Any]], None] | None = None,
-        on_user_prompt: Callable[[ClaudeSession, dict[str, Any]], None] | None = None,
+        on_session_stop: Callable[[AgentSession, dict[str, Any]], None] | None = None,
+        on_user_prompt: Callable[[AgentSession, dict[str, Any]], None] | None = None,
     ) -> None:
         self.store = store
         self.on_session_end = on_session_end
         self.on_session_stop = on_session_stop
         self.on_user_prompt = on_user_prompt
-        self._sessions: dict[str, ClaudeSession] = {}
+        self._sessions: dict[str, AgentSession] = {}
         self._spec_session_index: dict[str, str] = {}
         self._spec_side_sessions: dict[str, list[str]] = {}
         self._lock = threading.Lock()
@@ -630,9 +638,11 @@ class SessionManager:
                 pass
 
     def sync_session_from_pid_file(
-        self, session: ClaudeSession, *, force_persist: bool = False
+        self, session: AgentSession, *, force_persist: bool = False
     ) -> str | None:
         """Sync authoritative `sessionId` from `~/.claude/sessions/<pid>.json` into memory and DB."""
+        if session.profile.agent == "codex":
+            return None
         pid = getattr(session.pty, "pid", None)
         meta = _read_claude_pid_session_file(pid)
         if not meta:
@@ -877,7 +887,7 @@ class SessionManager:
         except Exception:
             pass
 
-    def _notify_session_stop(self, session: ClaudeSession, payload: dict[str, Any]) -> None:
+    def _notify_session_stop(self, session: AgentSession, payload: dict[str, Any]) -> None:
         if self.on_session_stop is None or session.is_side_tab:
             return
         try:
@@ -885,7 +895,7 @@ class SessionManager:
         except Exception:
             pass
 
-    def _notify_user_prompt(self, session: ClaudeSession, payload: dict[str, Any]) -> None:
+    def _notify_user_prompt(self, session: AgentSession, payload: dict[str, Any]) -> None:
         if self.on_user_prompt is None or session.is_side_tab:
             return
         try:
@@ -934,6 +944,8 @@ class SessionManager:
         session = self.get_session(session_id)
         if not session:
             return {"ok": False, "error": "session_not_found"}
+        if session.profile.agent == "codex":
+            return {"ok": False, "error": "not_claude"}
         event_name = str(payload.get("hook_event_name") or payload.get("event") or "").strip()
         result = session.apply_hook_event(payload)
         try:
@@ -985,6 +997,8 @@ class SessionManager:
                     # spuriously spawns a distilling lesson card.
                     if end_reason == "clear" and not self._shutting_down:
                         self._notify_session_end(session.spec_id, csid)
+            if event_name == "Stop" and session.on_turn_end and result["status"] == "idle":
+                session.on_turn_end(session, payload)
             if event_name == "UserPromptSubmit" and not session.is_side_tab:
                 self._notify_user_prompt(session, payload)
             if (
@@ -997,6 +1011,66 @@ class SessionManager:
         except Exception:
             pass
         return {"ok": True, **result}
+
+    def _bind(self, session: AgentSession) -> None:
+        with self.store.connect() as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO agent_bindings(session_id, slug, cwd, role, profile, thread_id)
+                   VALUES(?,?,?,?,?,?)""",
+                (session.session_id, session.spec_slug, session.cwd, session.role,
+                 session.profile.model_dump_json(), session.thread_id),
+            )
+
+    @staticmethod
+    def _document_state(path: Path | None) -> tuple[int, int] | None:
+        if path is not None:
+            try:
+                stat = path.stat()
+                return stat.st_mtime_ns, stat.st_size
+            except OSError:
+                pass
+        return None
+
+    def _follow_codex(self, session: AgentSession, rollout: codex.Rollout) -> None:
+        while not session.stop_event.wait(0.35) and session.pty.isalive():
+            try:
+                for event, payload in rollout.events():
+                    self._codex_event(session, event, payload)
+            except (OSError, ValueError, KeyError):
+                logging.getLogger(__name__).exception("Cannot read Codex rollout")
+                session.stop_event.wait(2)
+
+    def _codex_event(self, session: AgentSession, event: str, payload: dict[str, Any]) -> None:
+        if session.stop_event.is_set():
+            return
+        if event == "ThreadPersisted":
+            session.thread_id = payload["thread_id"]
+            session.transcript_path = payload["path"]
+            self._bind(session)
+            if session.spec_id is not None and not session.is_side_tab:
+                self._record_spec_claude_session(
+                    spec_id=session.spec_id, claude_session_id="codex-" + session.thread_id,
+                    transcript_path=session.transcript_path, mode=session.mode, cwd=session.cwd,
+                )
+            return
+        # A shell command can update a central Spec outside the worktree diff.
+        if event == "Stop":
+            current = self._document_state(session.document)
+            if session.document_state != current:
+                payload["mutated"] = True
+            session.document_state = current
+        result = session.apply_hook_event({"event": event, **payload})
+        self._record_status(session.session_id, result["status"])
+        if event == "Stop" and "hook_output" in result and not payload.get("interrupted"):
+            self.submit_line(session.session_id, result["hook_output"]["reason"] + "\r")
+        if event == "Stop" and session.on_turn_end:
+            session.on_turn_end(session, payload)
+        if session.is_side_tab or session.mode == "reviewer":
+            return
+        if event == "UserPromptSubmit":
+            self._notify_user_prompt(session, payload)
+        elif event == "Stop":
+            self._notify_session_stop(session, payload)
 
     def start_session(
         self,
@@ -1019,7 +1093,11 @@ class SessionManager:
         append_system_prompt: str | None = None,
         output_dir: str | Path | None = None,
         extra_env: dict[str, str] | None = None,
-    ) -> ClaudeSession:
+        profile: Profile | None = None,
+        role: str | None = None,
+        thread_id: str | None = None,
+        on_turn_end: Callable | None = None,
+    ) -> AgentSession:
         is_side_tab = mode in ("verify", "chat")
         if not is_side_tab and reuse_existing and spec_slug:
             existing = self.get_session_for_spec(spec_slug)
@@ -1028,7 +1106,23 @@ class SessionManager:
                     self.submit_line(existing.session_id, initial_input)
                 return existing
 
-        base_cmd = command or _resolve_default_command()
+        role = role or (mode if mode in ("chat", "verify", "reviewer") else "main")
+        command = command or os.environ.get("SPECHUB_PTY_CMD")
+        previous = binding(self.store, spec_slug, cwd, role) if (
+            resume and spec_slug and not is_side_tab and not command
+        ) else None
+        if previous:
+            profile = Profile.model_validate_json(previous["profile"])
+            thread_id = previous["thread_id"]
+        elif command:
+            profile = Profile(agent="codex" if Path(command).stem.lower() == "codex" else "claude")
+        elif resume and claude_session_id and not profile:
+            profile = Profile(agent="claude")
+        profile = profile or load_settings(self.store).resolve(role)
+        is_codex = profile.agent == "codex"
+        base_cmd = command or shutil.which(profile.agent)
+        if not base_cmd:
+            raise FileNotFoundError(f"未找到 {profile.agent}，请检查 PATH 或 Agent 设置")
         if not os.path.isdir(cwd):
             raise FileNotFoundError(f"Session cwd does not exist: {cwd}")
 
@@ -1039,7 +1133,7 @@ class SessionManager:
         # Attach deterministic Claude session UUID so next open can `--resume <uuid>`.
         # Chat tabs always launch fresh; verify tabs can `--resume` when explicitly restoring a prior verify tab.
         is_claude_bin = "claude" in os.path.basename(base_cmd).lower()
-        eff_claude_sid = claude_session_id if (not is_side_tab or mode == "verify") else None
+        eff_claude_sid = claude_session_id if not is_codex and (not is_side_tab or mode == "verify") else None
         did_resume = False
         hook_settings_file: str | None = None
         spawn_cmd: str | list[str] = base_cmd
@@ -1072,6 +1166,7 @@ class SessionManager:
                 eff_claude_sid = str(uuid.uuid4())
                 spawn_cmd = [base_cmd, "--session-id", eff_claude_sid]
 
+            spawn_cmd.extend(profile.cli_args())
             eff_hook_base = (hook_base_url or self.server_base_url or "").rstrip("/")
             if eff_hook_base:
                 try:
@@ -1086,7 +1181,8 @@ class SessionManager:
             eff_hook_base = ""
 
         env = os.environ.copy()
-        env.setdefault("TERM", "xterm-256color")
+        env.update(self.store.paths.agent_env)
+        env["TERM"] = "xterm-256color"
         env.setdefault("COLORTERM", "truecolor")
         env.pop("NO_COLOR", None)
         env.pop("CLAUDECODE", None)
@@ -1130,6 +1226,19 @@ class SessionManager:
                     env.setdefault(str(k), str(v))
 
         try:
+            if is_codex:
+                thread_id = thread_id if resume else None
+                did_resume = bool(thread_id)
+                rollout = codex.Rollout(env, session_id, thread_id)
+                spawn_cmd = [codex.executable(base_cmd), "--no-daemon"]
+                if thread_id:
+                    spawn_cmd.extend(["resume", thread_id])
+                spawn_cmd.extend(profile.cli_args())
+                if append_system_prompt:
+                    spawn_cmd.extend(["-c", "developer_instructions=" + json.dumps(
+                        append_system_prompt, ensure_ascii=False)])
+                if initial_input:
+                    spawn_cmd.extend(["--", initial_input.rstrip("\r\n")])
             pty = _spawn_pty(spawn_cmd, cwd=cwd, dimensions=(rows, cols), env=env)
         except Exception:
             if log_fh is not None:
@@ -1144,7 +1253,7 @@ class SessionManager:
                     pass
             raise
 
-        session = ClaudeSession(
+        session = AgentSession(
             session_id=session_id,
             spec_id=spec_id,
             spec_slug=spec_slug,
@@ -1158,6 +1267,11 @@ class SessionManager:
             cwd=cwd,
             command=base_cmd,
             pty=pty,
+            on_turn_end=on_turn_end,
+            profile=profile,
+            role=role,
+            thread_id=thread_id if is_codex else None,
+            transcript_path=str(rollout.path) if is_codex and rollout.path else None,
             claude_session_id=eff_claude_sid,
             resumed=did_resume,
             cols=cols,
@@ -1175,6 +1289,16 @@ class SessionManager:
             cwd=cwd,
             output_dir=resolved_output_dir,
         )
+        if (not is_codex and is_claude_bin) or did_resume:
+            self._bind(session)
+        if is_codex:
+            if spec_id is not None and not is_side_tab:
+                with self.store.connect() as conn:
+                    doc = conn.execute("SELECT file_path FROM specs WHERE id=?", (spec_id,)).fetchone()
+                    if doc:
+                        session.document = Path(doc["file_path"])
+                        session.document_state = self._document_state(session.document)
+            session.apply_hook_event({"event": "SessionStart"})
         if spec_id is not None and eff_claude_sid:
             try:
                 self._record_spec_claude_session(
@@ -1202,7 +1326,10 @@ class SessionManager:
                     self._spec_session_index[spec_slug] = session_id
         t.start()
 
-        if initial_input:
+        if is_codex:
+            threading.Thread(target=self._follow_codex, args=(session, rollout),
+                             name=f"spechub-codex-{session_id}", daemon=True).start()
+        elif initial_input:
             expect_hook_ready = bool(hook_settings_file)
 
             def _send_when_ready() -> None:
@@ -1223,7 +1350,7 @@ class SessionManager:
 
         return session
 
-    def _reader_loop(self, session: ClaudeSession) -> None:
+    def _reader_loop(self, session: AgentSession) -> None:
         pty = session.pty
         try:
             while not session.stop_event.is_set():
@@ -1240,6 +1367,8 @@ class SessionManager:
         finally:
             session.notify_exit()
             try:
+                if session.on_turn_end:
+                    session.on_turn_end(session, {"interrupted": True})
                 self._record_status(session.session_id, "exited", ended=True)
                 if session.spec_id is not None and session.claude_session_id:
                     self._record_spec_claude_session(
@@ -1265,11 +1394,11 @@ class SessionManager:
             except Exception:
                 pass
 
-    def get_session(self, session_id: str) -> ClaudeSession | None:
+    def get_session(self, session_id: str) -> AgentSession | None:
         with self._lock:
             return self._sessions.get(session_id)
 
-    def get_session_for_spec(self, spec_slug: str) -> ClaudeSession | None:
+    def get_session_for_spec(self, spec_slug: str) -> AgentSession | None:
         with self._lock:
             sid = self._spec_session_index.get(spec_slug)
             return self._sessions.get(sid) if sid else None
@@ -1277,7 +1406,7 @@ class SessionManager:
     def list_sessions_for_spec(self, spec_slug: str) -> list[dict[str, Any]]:
         """Return the main session (if any) followed by active side-tab sessions (`verify`/`chat`) for `spec_slug`."""
         with self._lock:
-            ordered: list[ClaudeSession] = []
+            ordered: list[AgentSession] = []
             main_sid = self._spec_session_index.get(spec_slug)
             if main_sid and main_sid in self._sessions:
                 ordered.append(self._sessions[main_sid])
@@ -1327,7 +1456,7 @@ class SessionManager:
             raise KeyError(f"Session not found: {session_id}")
         with session.lock:
             baseline_submits = session.prompt_submit_count
-            track_hook_ack = bool(session.hook_driven or session.hook_settings_file)
+            track_hook_ack = session.profile.agent == "claude" and bool(session.hook_driven or session.hook_settings_file)
 
         if body:
             self.write_input(session_id, body)
@@ -1335,6 +1464,9 @@ class SessionManager:
             eff_delay = (
                 enter_delay
                 if enter_delay is not None
+                # Codex on ConPTY buffers rapid keystrokes as a paste. An
+                # early Enter inserts a newline instead of submitting it.
+                else 0.85 if session.profile.agent == "codex"
                 else (0.35 if len(body) >= 120 else 0.20)
             )
 
@@ -1383,47 +1515,52 @@ class SessionManager:
             pass
 
     def list_resumable_verify_sessions(self, spec_id: int) -> list[dict[str, Any]]:
-        """Return unclosed prior `verify` sessions for `spec_id` that have a resumable Claude transcript."""
+        return self.resumable_verify_by_spec([spec_id]).get(spec_id, [])
+
+    def resumable_verify_by_spec(self, spec_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        if not spec_ids:
+            return {}
+        placeholders = ",".join("?" for _ in spec_ids)
         with self.store.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT s.id, s.spec_id, s.project_id, p.name AS project_name,
-                       s.label, s.cwd, s.output_dir, s.claude_session_id, s.started_at
+                       s.label, s.cwd, s.output_dir, s.claude_session_id, s.started_at, b.thread_id, b.profile
                 FROM sessions s
+                LEFT JOIN agent_bindings b ON b.session_id=s.id
                 JOIN projects p ON p.id = s.project_id
-                WHERE s.spec_id = ?
+                WHERE s.spec_id IN ({placeholders})
                   AND s.mode = 'verify'
                   AND s.closed_by_user = 0
-                  AND s.claude_session_id IS NOT NULL
-                  AND s.claude_session_id != ''
+                  AND (s.claude_session_id != '' OR b.thread_id IS NOT NULL)
                 ORDER BY s.started_at ASC, s.rowid ASC
                 """,
-                (spec_id,),
+                spec_ids,
             ).fetchall()
 
         with self._lock:
             live_csids = {
-                s.claude_session_id
+                (s.spec_id, s.thread_id or s.claude_session_id)
                 for s in self._sessions.values()
                 if s.is_verify
-                and s.spec_id == spec_id
                 and s.compute_live_status() != "exited"
-                and s.claude_session_id
+                and (s.thread_id or s.claude_session_id)
             }
 
-        resumable: list[dict[str, Any]] = []
-        seen_csids: set[str] = set()
+        resumable: dict[int, list[dict[str, Any]]] = {}
+        seen_csids = live_csids
         for r in rows:
-            csid = str(r["claude_session_id"] or "").strip()
+            csid = str(r["thread_id"] or r["claude_session_id"] or "").strip()
             cwd = str(r["cwd"] or "")
-            if not csid or csid in live_csids or csid in seen_csids:
+            key = (r["spec_id"], csid)
+            if not csid or key in seen_csids:
                 continue
             if not cwd or not os.path.isdir(cwd):
                 continue
-            if not _claude_session_transcript_exists(csid, cwd=cwd):
+            if not r["thread_id"] and not _claude_session_transcript_exists(csid, cwd=cwd):
                 continue
-            seen_csids.add(csid)
-            resumable.append(
+            seen_csids.add(key)
+            resumable.setdefault(r["spec_id"], []).append(
                 {
                     "prior_session_id": str(r["id"]),
                     "spec_id": int(r["spec_id"]),
@@ -1432,7 +1569,9 @@ class SessionManager:
                     "label": str(r["label"] or ""),
                     "cwd": cwd,
                     "output_dir": str(r["output_dir"]) if r["output_dir"] else None,
-                    "claude_session_id": csid,
+                    "claude_session_id": r["claude_session_id"],
+                    "thread_id": r["thread_id"],
+                    "profile": r["profile"],
                 }
             )
         return resumable
@@ -1446,10 +1585,10 @@ class SessionManager:
         cols: int = 120,
         rows: int = 32,
         hook_base_url: str | None = None,
-    ) -> list[ClaudeSession]:
+    ) -> list[AgentSession]:
         """Re-spawn all unclosed, resumable `verify` tabs for a spec after workbench restart."""
         candidates = self.list_resumable_verify_sessions(spec_id)
-        restored: list[ClaudeSession] = []
+        restored: list[AgentSession] = []
         for item in candidates:
             prior_id = item["prior_session_id"]
             try:
@@ -1463,6 +1602,8 @@ class SessionManager:
                     spec_slug=spec_slug,
                     command=command,
                     claude_session_id=item["claude_session_id"],
+                    thread_id=item["thread_id"],
+                    profile=Profile.model_validate_json(item["profile"]) if item["profile"] else None,
                     resume=True,
                     reuse_existing=False,
                     cols=cols,
@@ -1498,7 +1639,12 @@ class SessionManager:
                 session.pty.close(force=True)
             except Exception:
                 pass
-        session.notify_exit()
+        # The reader flushes the last status to SQLite in its finally block.
+        reader = session.reader_thread
+        if reader and reader is not threading.current_thread():
+            reader.join(timeout=2)
+        if session.compute_live_status() != "exited":
+            session.notify_exit()
         if session.is_side_tab and session.spec_slug:
             with self._lock:
                 slist = self._spec_side_sessions.get(session.spec_slug)
@@ -1522,6 +1668,7 @@ class SessionManager:
     def close_all(self) -> None:
         self._shutting_down = True
         self._snapshot_stop.set()
+        self._snapshot_thread.join(timeout=2)
         try:
             self.snapshot_all_sessions(force_persist=True)
         except Exception:
@@ -1534,3 +1681,8 @@ class SessionManager:
             ]
         for sid in live_sids:
             self.stop_session(sid, closed_by_user=False)
+        # An independently exited process may still be committing its last update.
+        for session in list(self._sessions.values()):
+            reader = session.reader_thread
+            if reader and reader.is_alive() and reader is not threading.current_thread():
+                reader.join(timeout=2)

@@ -4,6 +4,7 @@ const STATUS_GROUPS = [
   { key: "draft", label: "草稿" },
   { key: "saved", label: "创建" },
   { key: "in_progress", label: "开发中" },
+  { key: "archiving", label: "归档中" },
   { key: "archived", label: "归档" },
   { key: "lesson_distilling", label: "提炼中" },
   { key: "lesson", label: "教训" },
@@ -104,7 +105,7 @@ function aggregateSpecStatus(sp) {
 
 function getActiveTabForSpec(sp) {
   if (!sp) return "main";
-  const saved = state.activeTabBySpec[sp.slug];
+  const saved = state.activeTabBySpec[sp.slug] || sp.archive_job?.session_id;
   if (saved && saved !== "main") {
     const exists = getSpecSideSessions(sp).some((v) => v.session_id === saved);
     if (exists) return saved;
@@ -244,7 +245,7 @@ async function toggleAgentPane() {
   const mainSess = getSpecMainSession(sp);
   const hasLiveMain = !!(mainSess && mainSess.status !== "exited");
   if (!hasLiveMain) {
-    await startClaudeSession({ markInProgress: false, preserveLayout: true });
+    await startAgentSession({ markInProgress: false, preserveLayout: true });
   } else {
     renderTerminalTabs();
     attachTerminal(mainSess.session_id);
@@ -756,6 +757,7 @@ function renderSpecGroups() {
   for (const grp of STATUS_GROUPS) {
     // Separate LESSON items into "提炼中" (draft/in_progress) and "教训" (saved/done/archived)
     const items = state.specs.filter((s) => {
+      if (s.archive_job) return grp.key === "archiving";
       if (grp.key === "lesson_distilling") {
         return s.kind === "lesson" && (s.status === "draft" || s.status === "in_progress");
       }
@@ -803,7 +805,7 @@ function renderSpecGroups() {
         const dotTitle =
           liveSideCount > 0
             ? `会话状态: ${sessStatus}（含 ${liveSideCount} 个扩展页签）`
-            : `Claude 会话: ${sessStatus}`;
+            : `Agent 会话: ${sessStatus}`;
         const row1 = document.createElement("div");
         row1.className = "spec-card-row1";
         row1.innerHTML = `
@@ -813,7 +815,7 @@ function renderSpecGroups() {
         `;
         card.appendChild(row1);
 
-        const dateText = (sp.doc_date || sp.created_at || "").slice(0, 10);
+        const dateText = archiveLabel(sp) || (sp.doc_date || sp.created_at || "").slice(0, 10);
         const row2 = document.createElement("div");
         row2.className = "spec-card-row2";
         row2.innerHTML = `
@@ -891,13 +893,13 @@ async function selectSpec(slug) {
   const hasLiveSession = !!(sp.session && sp.session.status !== "exited");
   let restoredMain = false;
 
-  if (!hasLiveSession) {
+  if (!hasLiveSession && !sp.archive_job) {
     const isLesson = sp.kind === "lesson";
     const isDraft = !isLesson && sp.status === "draft";
     const shouldResumeMain =
       (isLesson && (sp.status === "draft" || sp.status === "in_progress")) ||
       isDraft ||
-      (sp.status === "in_progress" && !!sp.claude_session_id);
+      (sp.status === "in_progress" && !!(sp.codex_thread_id || sp.claude_session_id));
     if (shouldResumeMain) {
       try {
         const dims = estimateTerminalDims();
@@ -916,9 +918,9 @@ async function selectSpec(slug) {
       } catch (err) {
         showBanner(
           isDraft
-            ? `启动草稿 Claude 失败: ${err.message}`
+            ? `启动草稿会话失败: ${err.message}`
             : isLesson
-              ? `启动 Lesson Claude 失败: ${err.message}`
+              ? `启动 Lesson 会话失败: ${err.message}`
               : `自动恢复会话失败: ${err.message}`,
           "warn"
         );
@@ -927,7 +929,7 @@ async function selectSpec(slug) {
   }
 
   // Restore any unclosed Verify tabs that were running before workbench shutdown
-  const restoredVerifyCount = await restoreVerifySessionsForSpec(sp, {
+  const restoredVerifyCount = sp.archive_job ? 0 : await restoreVerifySessionsForSpec(sp, {
     showAgentIfRestored: !hasLiveSession && !restoredMain,
   });
 
@@ -940,8 +942,8 @@ async function selectSpec(slug) {
     } else if (restoredMain) {
       showBanner(
         sp.status === "draft"
-          ? `已自动恢复 ${sp.code} 的草稿 Claude 会话`
-          : `已自动恢复 ${sp.code} 的 Claude 会话`,
+          ? `已自动恢复 ${sp.code} 的草稿会话`
+          : `已自动恢复 ${sp.code} 的 Agent 会话`,
         "info"
       );
     } else if (restoredVerifyCount > 0) {
@@ -1058,6 +1060,7 @@ function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
   //   draft -> 保存 (+ 强制归档) | saved -> 开始执行 (+ 强制归档) | in_progress -> 归档 | archived -> none
   const isLesson = sp.kind === "lesson";
   const stageBtn = document.getElementById("btn-stage-action");
+  stageBtn.disabled = ["reviewing", "publishing"].includes(sp.archive_job?.state);
   const quickArchiveBtn = document.getElementById("btn-quick-archive");
   if (isLesson) {
     stageBtn.className = "btn btn-primary hidden";
@@ -1084,7 +1087,7 @@ function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
     quickArchiveBtn.title = "跳过归档门禁直接归档此 Spec";
     quickArchiveBtn.classList.remove("hidden");
   } else if (sp.status === "in_progress") {
-    stageBtn.textContent = "归档";
+    stageBtn.textContent = sp.archive_job?.state === "paused" ? "继续归档" : archiveLabel(sp) || "归档";
     stageBtn.className = "btn btn-primary";
     stageBtn.dataset.action = "archive";
     quickArchiveBtn.classList.add("hidden");
@@ -1120,7 +1123,9 @@ function specSummaryChanged(cur, summary) {
     cur.file_mtime_ns !== summary.file_mtime_ns ||
     cur.updated_at !== summary.updated_at ||
     cur.status !== summary.status ||
+    JSON.stringify(cur.archive_job) !== JSON.stringify(summary.archive_job) ||
     cur.title !== summary.title ||
+    cur.codex_thread_id !== summary.codex_thread_id ||
     cur.claude_session_id !== summary.claude_session_id
   ) {
     return true;
@@ -1176,6 +1181,14 @@ async function refreshSelectedSpec() {
   }
 
   state.selectedSpec = fresh;
+  if (cur.archive_job && fresh.status === "archived") {
+    const release = fresh.ext_data?.release;
+    const label = release?.tag || release?.commit?.slice(0, 8);
+    showBanner(label ? fresh.code + " 已发布并归档 · " + label : fresh.code + " 已归档");
+    delete state.activeTabBySpec[slug];
+    renderWorkspace();
+    return;
+  }
   renderWorkspaceMetadataAndDoc(fresh, { preserveScroll: true });
   renderTerminalTabs();
 }
@@ -1282,7 +1295,7 @@ function renderPhasesBar(sp) {
   }
   const gateFailed =
     taskBase === "escalated" || taskBase === "max_rounds" || taskBase === "interrupted";
-  const gateHint = wf.gate_reason || (gateFailed ? wf.last_message : "");
+  const gateHint = sp.archive_job?.error || wf.gate_reason || (gateFailed ? wf.last_message : "");
   if (gateHint) {
     const note = document.createElement("span");
     note.className = gateFailed ? "wf-gate-note wf-gate-note-warn" : "wf-gate-note";
@@ -1333,7 +1346,7 @@ function renderPhasesBar(sp) {
       goBtn.textContent = `执行 ${currentPhase.id}`;
       goBtn.addEventListener("click", () => {
         goBtn.blur();
-        dispatchPhaseToClaude(currentPhase.id);
+        dispatchPhaseToAgent(currentPhase.id);
       });
       right.appendChild(goBtn);
     }
@@ -1341,9 +1354,9 @@ function renderPhasesBar(sp) {
   }
 }
 
-// ── Claude Execution & Resume ────────────────────────────────────────────
+// ── Agent Execution & Resume ────────────────────────────────────────────
 
-async function startClaudeSession({ markInProgress, preserveLayout = false }) {
+async function startAgentSession({ markInProgress, preserveLayout = false, fresh = false }) {
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
   try {
@@ -1357,11 +1370,11 @@ async function startClaudeSession({ markInProgress, preserveLayout = false }) {
     }
 
     const firstPending =
-      markInProgress && !sp.claude_session_id
+      markInProgress && !sp.codex_thread_id && !sp.claude_session_id
         ? (sp.phases || []).find((p) => !p.completed)
         : null;
 
-    const shouldResume = sp.status !== "archived" && sp.status !== "done";
+    const shouldResume = !fresh && sp.status !== "archived" && sp.status !== "done";
     const dims = estimateTerminalDims();
     const sess = await api(`/api/specs/${encodeURIComponent(sp.slug)}/session`, {
       method: "POST",
@@ -1374,6 +1387,7 @@ async function startClaudeSession({ markInProgress, preserveLayout = false }) {
     upsertSpecSession(sp, sess);
     state.activeTabBySpec[sp.slug] = "main";
     if (sess.claude_session_id) sp.claude_session_id = sess.claude_session_id;
+    if (sess.thread_id) sp.codex_thread_id = sess.thread_id;
     if (preserveLayout) {
       renderTerminalTabs();
       applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
@@ -1382,7 +1396,7 @@ async function startClaudeSession({ markInProgress, preserveLayout = false }) {
       renderWorkspace();
     }
     if (sess.resumed) {
-      showBanner(`已恢复 ${sp.code} 上次的 Claude 会话`, "info");
+      showBanner(`已恢复 ${sp.code} 上次的 Agent 会话`, "info");
     } else if (markInProgress) {
       showBanner(`已开始执行 ${sp.code}（进入开发中）`, "info");
     }
@@ -1474,6 +1488,8 @@ function openGateModal({
   if (modalBody) {
     modalBody.classList.toggle("hidden", items.length === 0 && !hasInput);
   }
+  document.getElementById("archive-policy").classList.add("hidden");
+  document.getElementById("btn-archive-only").classList.add("hidden");
   const forceBtn = document.getElementById("btn-force-gate");
   forceBtn.textContent = forceLabel;
   forceBtn.className = `btn btn-${forceVariant === "primary" ? "primary" : "danger"}`;
@@ -1602,6 +1618,24 @@ async function forceArchiveSelectedSpec() {
   });
 }
 
+function archiveLabel(sp) {
+  return { reviewing: "审查中", publishing: "发布中", paused: "等待处理" }[sp.archive_job?.state];
+}
+
+async function startPublication(sp, target, policy) {
+  try {
+    const job = await api(`/api/specs/${encodeURIComponent(sp.slug)}/publication`, {
+      method: "POST", body: JSON.stringify({target, policy}),
+    });
+    if (job.session_id) state.activeTabBySpec[sp.slug] = job.session_id;
+    if (state.selectedSlug === sp.slug) await selectSpec(sp.slug);
+    await loadSpecs();
+  } catch (err) {
+    showBanner(err.message, "error");
+    await loadSpecs({syncSelected:true});
+  }
+}
+
 async function archiveSelectedSpecWithGate() {
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
@@ -1616,7 +1650,34 @@ async function archiveSelectedSpecWithGate() {
     });
     return;
   }
-  await executeArchiveSpec(sp);
+  let preview;
+  try {
+    preview = await api(`/api/specs/${encodeURIComponent(sp.slug)}/publication`);
+  } catch (err) {
+    openGateModal({
+      title: "仅归档", subtitle: err.message, forceLabel: "仅归档",
+      onForce: () => executeArchiveSpec(sp),
+    });
+    return;
+  }
+  if (state.selectedSlug !== sp.slug) return;
+  const {target} = preview;
+  const policy = document.getElementById("archive-policy");
+  openGateModal({
+    title: sp.archive_job ? "继续归档" : "归档 " + sp.code,
+    subtitle: target.remote + " · " + target.branch,
+    issues: sp.archive_job?.error ? [sp.archive_job.error] : [],
+    forceLabel: sp.archive_job ? "继续并归档" : "发布并归档",
+    forceVariant: "primary",
+    onForce: () => startPublication(sp, target, policy.value),
+  });
+  document.querySelector("#gate-modal .modal-body").classList.remove("hidden");
+  policy.value = sp.archive_job?.policy || preview.policy;
+  policy.disabled = !!sp.archive_job;
+  policy.classList.remove("hidden");
+  const only = document.getElementById("btn-archive-only");
+  only.classList.remove("hidden");
+  only.onclick = () => { closeGateModal(); executeArchiveSpec(sp); };
 }
 
 async function handleStageAction() {
@@ -1642,13 +1703,13 @@ async function handleStageAction() {
     }
     await executeSaveSpec(sp);
   } else if (action === "implement") {
-    await startClaudeSession({ markInProgress: true });
+    await startAgentSession({ markInProgress: true });
   } else if (action === "archive") {
     await archiveSelectedSpecWithGate();
   }
 }
 
-async function dispatchPhaseToClaude(phaseId) {
+async function dispatchPhaseToAgent(phaseId) {
   if (!state.selectedSpec) return;
   try {
     const dims = estimateTerminalDims();
@@ -1666,7 +1727,7 @@ async function dispatchPhaseToClaude(phaseId) {
     renderTerminalTabs();
     applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
     attachTerminal(res.session.session_id);
-    showBanner(`已派发 ${phaseId} 给 Claude 执行`, "info");
+    showBanner(`已派发 ${phaseId} 给当前 Agent 执行`, "info");
     await loadSpecs({ syncSelected: true });
   } catch (err) {
     showBanner(err.message, "error");
@@ -2287,6 +2348,8 @@ function renderTerminalTabs() {
   const chatBtn = document.getElementById("btn-open-chat");
   const verifyBtn = document.getElementById("btn-open-verify");
   const startBtn = document.getElementById("btn-start-session");
+  const freshBtn = document.getElementById("btn-fresh-session");
+  freshBtn.classList.add("hidden");
   const stopBtn = document.getElementById("btn-stop-session");
   if (!tabsEl) return;
 
@@ -2328,7 +2391,7 @@ function renderTerminalTabs() {
   mainTab.dataset.tabKind = "main";
   mainTab.setAttribute("aria-selected", String(activeTab === "main"));
   mainTab.title = mainAlive
-    ? `主开发会话 (${mainHint})${mainSess.cwd ? " · " + mainSess.cwd : ""}`
+    ? `${[mainSess.agent, mainSess.model, mainSess.effort].filter(Boolean).join(" · ")} (${mainHint})${mainSess.cwd ? " · " + mainSess.cwd : ""}`
     : "主开发会话（未启动）";
   mainTab.innerHTML = `
     <span class="status-dot dot-${mainDotStatus}"></span>
@@ -2381,8 +2444,9 @@ function renderTerminalTabs() {
   }
 
   // Right-side main-session lifecycle buttons (only relevant on "开发" tab)
-  const canResume = !!(specStatus === "in_progress" && sp.claude_session_id);
-  startBtn.textContent = canResume ? "恢复会话" : "启动 Claude";
+  const canResume = !!(sp.codex_thread_id || sp.claude_session_id);
+  freshBtn.classList.toggle("hidden", mainAlive || !canResume || activeTab !== "main");
+  startBtn.textContent = canResume ? "恢复会话" : "启动会话";
   if (activeTab === "main") {
     if (mainAlive) {
       startBtn.classList.add("hidden");
@@ -2775,6 +2839,8 @@ function renderReviewerTerminalTabs() {
   const chatBtn = document.getElementById("btn-open-chat");
   const verifyBtn = document.getElementById("btn-open-verify");
   const startBtn = document.getElementById("btn-start-session");
+  const freshBtn = document.getElementById("btn-fresh-session");
+  freshBtn.classList.add("hidden");
   const stopBtn = document.getElementById("btn-stop-session");
   if (!tabsEl) return;
 
@@ -2804,6 +2870,7 @@ function renderReviewerTerminalTabs() {
   `;
   tabsEl.appendChild(tab);
 
+  freshBtn.classList.toggle("hidden", alive);
   startBtn.classList.toggle("hidden", alive);
   stopBtn.classList.toggle("hidden", !alive);
 }
@@ -3050,6 +3117,7 @@ async function toggleIntakeDaemon() {
 }
 
 function openCreateModal() {
+  agentUI.createOptions();
   document.getElementById("create-modal").classList.remove("hidden");
   document.getElementById("create-idea").focus();
 }
@@ -3068,7 +3136,7 @@ async function launchCreateSession() {
   try {
     const res = await api("/api/sessions/create-spec", {
       method: "POST",
-      body: JSON.stringify({ project, idea }),
+      body: JSON.stringify({ project, idea, profile:agentUI.createProfile() }),
     });
     closeCreateModal();
     document.getElementById("create-idea").value = "";
@@ -3300,6 +3368,7 @@ function wireEvents() {
   });
 
   window.addEventListener("keydown", (e) => {
+    if (document.getElementById("agent-settings").open) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       openPalette();
@@ -3363,12 +3432,20 @@ function wireEvents() {
   document.getElementById("btn-toggle-agent").addEventListener("click", toggleAgentPane);
   document.getElementById("btn-toggle-doc").addEventListener("click", toggleDocPane);
 
+  document.getElementById("btn-fresh-session").addEventListener("click", () => {
+    if (state.workspaceMode === "reviewer") {
+      ensureReviewerSession({resume:false}).catch(err => showBanner(err.message, "error"));
+    } else {
+      startAgentSession({markInProgress:false, preserveLayout:true, fresh:true});
+    }
+  });
+
   document.getElementById("btn-start-session").addEventListener("click", () => {
     if (state.workspaceMode === "reviewer") {
       ensureReviewerSession().catch((err) => showBanner(err.message, "error"));
       return;
     }
-    startClaudeSession({ markInProgress: false, preserveLayout: true });
+    startAgentSession({ markInProgress: false, preserveLayout: true });
   });
 
   document.getElementById("btn-stop-session").addEventListener("click", async () => {
@@ -3381,7 +3458,7 @@ function wireEvents() {
         disposeTerminal(rSid);
         state.reviewerProfile.session = null;
         renderReviewerTerminalTabs();
-        applyPaneVisibility({ showAgent: false, showDoc: true });
+        applyPaneVisibility({ showAgent: true, showDoc: true });
       } catch (err) {
         showBanner(err.message, "error");
       }
@@ -3395,6 +3472,7 @@ function wireEvents() {
       await api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
       disposeTerminal(sid);
       if (sp) {
+        if (mainSess?.thread_id) sp.codex_thread_id = mainSess.thread_id;
         sp.session = null;
         if (Array.isArray(sp.sessions)) {
           sp.sessions = sp.sessions.filter((s) => s.session_id !== sid);
@@ -3404,7 +3482,7 @@ function wireEvents() {
         if (remainingSide) {
           switchTerminalTab(remainingSide.session_id);
         } else {
-          applyPaneVisibility({ showAgent: false, showDoc: true });
+          applyPaneVisibility({ showAgent: true, showDoc: true });
         }
       }
       await loadSpecs();

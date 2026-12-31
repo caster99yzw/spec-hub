@@ -35,6 +35,14 @@ class HubPaths:
         return get_builtin_preferences_dir()
 
     @property
+    def agent_env(self) -> dict[str, str]:
+        # A data-dir override alone would redirect preferences to data/preferences.
+        return {
+            "SPECHUB_DATA_DIR": str(self.data_dir),
+            "SPECHUB_PREFERENCES_DIR": str(self.preferences_dir),
+        }
+
+    @property
     def plugins_file(self) -> Path:
         return self.data_dir / "plugins.json"
 

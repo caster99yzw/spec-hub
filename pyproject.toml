@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spec-hub"
-version = "0.7.0"
-description = "CLI-First vertical Spec lifecycle manager, multi-Claude workbench, and lifecycle plugin system"
+version = "0.8.0"
+description = "CLI-First vertical Spec lifecycle manager, Claude Code and Codex workbench, and lifecycle plugin system"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.110",
+    "pydantic>=2.0",
     "uvicorn[standard]>=0.29",
     "pywinpty>=2.0; sys_platform == 'win32'",
     "pywebview>=5.0; sys_platform == 'win32'",
@@ -33,6 +34,7 @@ where = ["."]
 include = ["spec_hub*"]
 
 [tool.setuptools.package-data]
+"spec_hub.archives" = ["*.md"]
 "spec_hub.reviews" = [
     "preferences/*.md",
     "preferences/*/*.md",

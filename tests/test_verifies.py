@@ -311,12 +311,13 @@ class TestVerifies(unittest.TestCase):
                 cwd: str,
                 initial_prompt: str | None = None,
                 *,
+                profile,
                 extra_env: dict[str, str] | None = None,
             ) -> int:
                 launched.append((cwd, initial_prompt, extra_env))
                 return 0
 
-            with patch("spec_hub.cli._launch_claude_cli", fake_launch):
+            with patch("spec_hub.cli._launch_agent_cli", fake_launch):
                 code = cli_main(
                     [
                         "--data-dir",

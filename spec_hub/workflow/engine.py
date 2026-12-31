@@ -28,10 +28,12 @@ from spec_hub.workflow.prompts import (
 )
 from spec_hub.workflow.reducer import WorkflowEffect, WorkflowEvent, WorkflowState
 from spec_hub.workflow.store import WorkflowStore
-from spec_hub.workflow.transcript import inspect_transcript_tail, locate_claude_transcript
+from spec_hub.workflow.transcript import (
+    TranscriptTail, inspect_transcript_tail, locate_claude_transcript, parse_terminal_task_outcome,
+)
 
 if TYPE_CHECKING:
-    from spec_hub.workbench.sessions import ClaudeSession, SessionManager
+    from spec_hub.workbench.sessions import AgentSession, SessionManager
 
 
 class WorkflowEngine:
@@ -71,7 +73,7 @@ class WorkflowEngine:
                 return True
             return False
 
-    def _inject_line(self, session: ClaudeSession, payload_line: str) -> None:
+    def _inject_line(self, session: AgentSession, payload_line: str) -> None:
         self._mark_auto_inject(session.session_id)
         if self.inject_delay <= 0:
             try:
@@ -124,7 +126,7 @@ class WorkflowEngine:
 
     def _execute_effects(
         self,
-        session: ClaudeSession | None,
+        session: AgentSession | None,
         effects: list[WorkflowEffect],
     ) -> None:
         if not effects:
@@ -174,7 +176,7 @@ class WorkflowEngine:
         *,
         kind: str = "spec",
         status: str = "draft",
-        session: ClaudeSession | None = None,
+        session: AgentSession | None = None,
     ) -> tuple[WorkflowState, list[WorkflowEffect]]:
         state, effects = self.workflow.dispatch(
             slug, event, kind=kind, status=status
@@ -192,7 +194,7 @@ class WorkflowEngine:
         extra_transcript_paths: list[str] | None = None,
         command: str | None = None,
     ) -> dict[str, Any] | None:
-        """Create a draft LESSON card ('提炼中') and launch a visible Claude session to distill it.
+        """Create a draft LESSON card ('提炼中') and launch a visible agent session to distill it.
 
         Once the visible session finishes distilling (Stop hook -> `AgentTurnFinished`),
         `WorkflowStore` automatically transitions `exec -> review(1/2)` and injects
@@ -233,6 +235,7 @@ class WorkflowEngine:
             cwd=lesson["project_root_path"],
             mode="create",
             spec_id=lesson["id"],
+            role="lesson",
             spec_slug=slug,
             command=command,
             initial_input=kickstart,
@@ -246,7 +249,7 @@ class WorkflowEngine:
 
     def handle_user_prompt(
         self,
-        session: ClaudeSession,
+        session: AgentSession,
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         """Re-arm an escalated/max_rounds/interrupted workflow when the human sends a new prompt."""
@@ -280,10 +283,10 @@ class WorkflowEngine:
 
     def handle_session_stop(
         self,
-        session: ClaudeSession,
+        session: AgentSession,
         payload: dict[str, Any],
     ) -> dict[str, Any]:
-        """Translate a main-session Claude `Stop` hook into a domain `AgentTurnFinished` event."""
+        """Translate a main-session completion into a domain `AgentTurnFinished` event."""
         if session.is_side_tab or not session.spec_slug or session.mode == "reviewer":
             return {"action": "ignored", "reason": "not_main_spec_session"}
         if session.has_active_subagents:
@@ -307,7 +310,16 @@ class WorkflowEngine:
             )
 
         fallback_msg = str(payload.get("last_assistant_message") or "")
-        tail = inspect_transcript_tail(tpath, fallback_assistant_text=fallback_msg)
+        if getattr(session, "thread_id", None):
+            verdict, next_cmd = parse_terminal_task_outcome(fallback_msg)
+            tail = TranscriptTail(
+                turn_id=payload["turn_id"], last_assistant_text=fallback_msg,
+                verdict=verdict, next_cmd=next_cmd,
+                mutated_in_turn=bool(payload.get("mutated")),
+                user_interrupted=bool(payload.get("interrupted")),
+            )
+        else:
+            tail = inspect_transcript_tail(tpath, fallback_assistant_text=fallback_msg)
 
         kind = str(doc.get("kind") or "spec")
         status = str(doc.get("status") or "draft")

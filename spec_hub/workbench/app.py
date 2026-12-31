@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import json
+import shutil
 import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,6 +18,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from spec_hub import __release_date__, __version__, __version_display__
+from spec_hub.archives.service import ArchiveService
+from spec_hub.agents import codex
+from spec_hub.agents.settings import EFFORTS, Profile, Settings, binding, latest_threads, load_settings, save_settings
 from spec_hub.intake import IntakeDaemon, IntakeRepository
 from spec_hub.plugins import HookBlockedError, HookDispatcher, PluginRegistry
 from spec_hub.reviews import load_preferences
@@ -47,6 +51,7 @@ from spec_hub.workflow import (
     WorkflowStore,
     build_phase_dispatch_line,
     build_spec_draft_kickstart_line,
+    initial_workflow_state,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -201,6 +206,11 @@ class TodoUpdateReq(BaseModel):
     no_hooks: bool = False
 
 
+class PublishReq(BaseModel):
+    target: dict[str, str]
+    policy: str
+
+
 class ArchiveReq(BaseModel):
     no_hooks: bool = False
     exclude_from_search: bool = False
@@ -209,6 +219,7 @@ class ArchiveReq(BaseModel):
 class StartSpecSessionReq(BaseModel):
     phase: str | None = None
     command: str | None = None
+    profile: Profile | None = None
     cols: int = 120
     rows: int = 32
     reuse_existing: bool = True
@@ -220,18 +231,21 @@ class CreateSessionReq(BaseModel):
     title: str = ""
     idea: str = ""
     command: str | None = None
+    profile: Profile | None = None
     cols: int = 120
     rows: int = 32
 
 
 class StartEnhanceSessionReq(BaseModel):
     command: str | None = None
+    profile: Profile | None = None
     cols: int = 120
     rows: int = 32
 
 
 class StartReviewerSessionReq(BaseModel):
     command: str | None = None
+    profile: Profile | None = None
     cols: int = 120
     rows: int = 32
     reuse_existing: bool = True
@@ -254,6 +268,7 @@ class StartVerifySessionsReq(BaseModel):
     verifies: list[VerifyItemReq]
     note: str = ""
     command: str | None = None
+    profile: Profile | None = None
     cols: int = 120
     rows: int = 32
 
@@ -267,6 +282,7 @@ class RestoreVerifySessionsReq(BaseModel):
 class StartChatSessionReq(BaseModel):
     label: str = ""
     command: str | None = None
+    profile: Profile | None = None
     cols: int = 120
     rows: int = 32
 
@@ -328,16 +344,35 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         )
     )
 
+    def after_archive(archived):
+        if archived.get("id") is not None:
+            sessions.mark_spec_verify_sessions_closed(archived["id"])
+            if (
+                archived.get("kind") != "lesson"
+                and not (archived.get("ext_data") or {}).get("exclude_from_search")
+            ):
+                distiller.enqueue_pending_for_spec(archived["id"])
+
+    def after_publish(archived):
+        for item in sessions.list_sessions_for_spec(archived["slug"]):
+            if item["status"] in ("idle", "exited"):
+                sessions.stop_session(item["session_id"])
+        after_archive(archived)
+
+    archives = ArchiveService(service, sessions, after_publish)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         try:
             yield
         finally:
             intake_daemon.stop()
+            archives.close()
             sessions.close_all()
             distiller.stop()
 
     app = FastAPI(title="Spec Hub", version=__version__, lifespan=lifespan)
+    app.state.archives = archives
     app.state.paths = cfg
     app.state.service = service
     app.state.plugins = plugins
@@ -355,17 +390,28 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         sp: dict[str, Any],
         *,
         wf_map: dict[str, dict[str, Any]] | None = None,
+        threads: dict[int, str | None] | None = None,
+        verifies: dict[int, list] | None = None,
+        jobs: dict | None = None,
     ) -> dict[str, Any]:
         sess = sessions.get_session_for_spec(sp["slug"])
         sp["session"] = sess.to_summary() if sess else None
+        spec_id = sp["id"]
+        if sp["status"] == "in_progress":
+            job = (jobs if jobs is not None else archives.jobs(spec_id)).get(spec_id)
+            if job:
+                sp["archive_job"] = {k: v for k, v in job.items() if k not in ("nonce", "owner")}
+        if threads is None:
+            threads = latest_threads(service.store, [spec_id])
+        sp["codex_thread_id"] = threads.get(spec_id)
         sp["sessions"] = sessions.list_sessions_for_spec(sp["slug"])
-        sp["resumable_verify_count"] = (
-            len(sessions.list_resumable_verify_sessions(sp["id"]))
-            if sp.get("status") not in ("archived", "done") and sp.get("id") is not None
-            else 0
-        )
+        sp["resumable_verify_count"] = 0
+        if sp.get("status") not in ("archived", "done"):
+            if verifies is None:
+                verifies = sessions.resumable_verify_by_spec([spec_id])
+            sp["resumable_verify_count"] = len(verifies.get(spec_id, []))
         if wf_map is not None:
-            sp["workflow"] = wf_map.get(sp["slug"]) or workflow.get_state(
+            sp["workflow"] = wf_map.get(sp["slug"]) or initial_workflow_state(
                 sp["slug"], kind=sp.get("kind") or "spec", status=sp.get("status") or "draft"
             ).to_dict()
         else:
@@ -373,6 +419,10 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 sp["slug"], kind=sp.get("kind") or "spec", status=sp.get("status") or "draft"
             ).to_dict()
         return sp
+
+    @app.exception_handler(RuntimeError)
+    async def _runtime_error(_req, exc: RuntimeError):
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(HookBlockedError)
     async def _hook_blocked_handler(_req, exc: HookBlockedError):
@@ -397,6 +447,26 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             str(index_html),
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.get("/api/agents")
+    def agents():
+        return {
+            "settings": load_settings(service.store),
+            "installed": {name: bool(shutil.which(name)) for name in EFFORTS},
+            "efforts": EFFORTS,
+        }
+
+    @app.put("/api/agents")
+    def update_agents(settings: Settings):
+        save_settings(service.store, settings)
+        return settings
+
+    @app.get("/api/agents/codex/models")
+    def codex_models():
+        try:
+            return codex.models()
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(503, str(exc)) from exc
 
     @app.get("/api/health")
     def health():
@@ -518,7 +588,12 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         wf_map = workflow.list_states_map()
-        return [_with_session(r, wf_map=wf_map) for r in rows]
+        threads = latest_threads(service.store, [r["id"] for r in rows])
+        verifies = sessions.resumable_verify_by_spec(
+            [r["id"] for r in rows if r["status"] not in ("archived", "done")]
+        )
+        jobs = archives.jobs()
+        return [_with_session(r, wf_map=wf_map, threads=threads, verifies=verifies, jobs=jobs) for r in rows]
 
     @app.post("/api/specs")
     def new_spec(req: SpecNewReq):
@@ -592,6 +667,21 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             distiller.enqueue_pending_for_spec(updated["id"])
         return _with_session(updated)
 
+    @app.get("/api/specs/{slug}/publication")
+    def preview_publication(slug: str):
+        try:
+            return archives.preview(slug)
+        except (KeyError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/specs/{slug}/publication", status_code=202)
+    def start_publication(slug: str, req: PublishReq, request: Request):
+        try:
+            job = archives.start(slug, req.target, req.policy, _request_hook_base(request))
+            return {"session_id": job.get("session_id"), "state": job["state"]}
+        except (KeyError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
     @app.post("/api/specs/{slug}/archive")
     def archive_spec(slug: str, req: ArchiveReq | None = None):
         try:
@@ -602,13 +692,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
-        if archived.get("id") is not None:
-            sessions.mark_spec_verify_sessions_closed(archived["id"])
-            if (
-                archived.get("kind") != "lesson"
-                and not (archived.get("ext_data") or {}).get("exclude_from_search")
-            ):
-                distiller.enqueue_pending_for_spec(archived["id"])
+        after_archive(archived)
         return _with_session(archived)
 
     @app.delete("/api/specs/{slug}")
@@ -642,7 +726,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
-    # ── Claude Sessions ───────────────────────────────────────────────────
+    # ── Agent Sessions ───────────────────────────────────────────────────
 
     def _request_hook_base(request: Request) -> str | None:
         if sessions.server_base_url:
@@ -713,7 +797,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         if spec.get("kind") == "lesson" and spec.get("status") not in ("draft", "in_progress"):
             raise HTTPException(
                 status_code=400,
-                detail="Saved/archived LESSON assets are read-only and do not allow Claude sessions",
+                detail="Saved/archived LESSON assets are read-only and do not allow agent sessions",
             )
 
         saved_csid = spec.get("claude_session_id")
@@ -726,7 +810,9 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
             if body.resume
             else None
         )
-        should_resume = bool(resumable_csid)
+        role = "lesson" if spec.get("kind") == "lesson" else "main"
+        prior = binding(service.store, slug, spec["project_root_path"], role) if body.resume else None
+        should_resume = bool(resumable_csid or (prior and prior["thread_id"]))
 
         initial_prompt = None
         if body.phase and not should_resume:
@@ -752,8 +838,10 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 spec_id=spec["id"],
                 spec_slug=spec["slug"],
                 command=body.command,
+                profile=body.profile,
                 claude_session_id=resumable_csid,
-                resume=should_resume,
+                role=role,
+                resume=body.resume,
                 initial_input=initial_prompt,
                 cols=body.cols,
                 rows=body.rows,
@@ -804,7 +892,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 spec_id=spec["id"],
                 spec_slug=spec["slug"],
                 claude_session_id=resumable_csid,
-                resume=bool(resumable_csid),
+                resume=True,
                 initial_input=one_line,
                 cols=req.cols,
                 rows=req.rows,
@@ -863,6 +951,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 spec_id=draft_spec["id"],
                 spec_slug=draft_spec["slug"],
                 command=req.command,
+                profile=req.profile,
                 initial_input=kickstart,
                 cols=req.cols,
                 rows=req.rows,
@@ -994,6 +1083,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                     spec_id=spec["id"],
                     spec_slug=spec["slug"],
                     command=req.command,
+                    profile=req.profile,
                     resume=False,
                     reuse_existing=False,
                     initial_input=kickstart,
@@ -1054,7 +1144,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
         if spec.get("kind") == "lesson" and spec.get("status") not in ("draft", "in_progress"):
             raise HTTPException(
                 status_code=400,
-                detail="Saved/archived LESSON assets are read-only and do not allow Claude sessions",
+                detail="Saved/archived LESSON assets are read-only and do not allow agent sessions",
             )
 
         existing_chat_count = sum(
@@ -1079,6 +1169,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 spec_id=spec["id"],
                 spec_slug=spec["slug"],
                 command=req.command,
+                profile=req.profile,
                 resume=False,
                 reuse_existing=False,
                 cols=req.cols,
@@ -1128,9 +1219,11 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 cwd=spec["project_root_path"],
                 mode="chat",
                 label="语义增强",
+                role="enhance",
                 spec_id=spec["id"],
                 spec_slug=spec["slug"],
                 command=body.command,
+                profile=body.profile,
                 resume=False,
                 reuse_existing=False,
                 initial_input=kickstart,
@@ -1263,8 +1356,9 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 spec_id=None,
                 spec_slug=REVIEWER_PROFILE_SLUG,
                 command=body.command,
+                profile=body.profile,
                 claude_session_id=resumable_csid,
-                resume=bool(resumable_csid),
+                resume=body.resume,
                 cols=body.cols,
                 rows=body.rows,
                 reuse_existing=body.reuse_existing,
@@ -1333,6 +1427,10 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
 
     @app.websocket("/ws/terminal/{session_id}")
     async def ws_terminal(websocket: WebSocket, session_id: str, since: int = 0):
+        origin = websocket.headers.get("origin")
+        if origin and origin not in {f"{scheme}://{websocket.headers.get('host')}" for scheme in ("http", "https")}:
+            await websocket.close(code=4403, reason="Unexpected origin")
+            return
         session = sessions.get_session(session_id)
         if not session:
             await websocket.close(code=4404, reason="Session not found")
@@ -1340,7 +1438,6 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
 
         await websocket.accept()
         queue = session.subscribe(asyncio.get_running_loop())
-
         snapshot, latest_seq, truncated = session.snapshot_since(max(0, int(since or 0)))
         if snapshot:
             await websocket.send_text(

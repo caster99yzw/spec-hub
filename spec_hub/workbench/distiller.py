@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from spec_hub.agents.codex import executable as codex_executable
+from spec_hub.agents.settings import load_settings
 from spec_hub.specs import SpecService
 from spec_hub.workbench.prompts import render_distill_lesson_prompt
 from spec_hub.workflow.transcript import locate_claude_transcript
@@ -93,6 +95,15 @@ def clean_claude_transcript(
 
             rec_type = str(obj.get("type") or "").lower()
             msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            if rec_type == "response_item":
+                item = obj.get("payload") or {}
+                if item.get("type") != "message":
+                    continue
+                content = "\n".join(b.get("text", "") for b in item.get("content", [])
+                                    if b.get("type") in ("input_text", "output_text"))
+                if content.startswith(("<environment_context>", "<permissions instructions>", "# AGENTS.md")):
+                    continue
+                msg = {"role": item.get("role"), "content": content}
             role = str(msg.get("role") or rec_type).lower()
             if role not in ("user", "assistant"):
                 continue
@@ -264,6 +275,7 @@ def run_headless_claude_distill(
     cwd: str | None = None,
     timeout: int = 180,
     model: str | None = None,
+    effort: str | None = None,
 ) -> str:
     """Invoke headless `claude -p --no-session-persistence --tools \"\" --model <model>` safely via stdin."""
     claude_bin = shutil.which("claude")
@@ -280,6 +292,8 @@ def run_headless_claude_distill(
     ]
     if eff_model:
         cmd.extend(["--model", eff_model])
+    if effort:
+        cmd.extend(["--effort", effort])
     run_kwargs: dict[str, Any] = {
         "input": prompt,
         "capture_output": True,
@@ -316,7 +330,7 @@ class LessonDistiller:
         visible_distill_launcher: Callable[..., dict[str, Any] | None] | None = None,
     ) -> None:
         self.service = service
-        self._llm_runner = llm_runner or (lambda prompt, cwd: run_headless_claude_distill(prompt, cwd=cwd))
+        self._llm_runner = llm_runner or self._run_headless
         self.min_user_turns = min_user_turns
         self.on_lesson_created = on_lesson_created
         self.visible_distill_launcher = visible_distill_launcher
@@ -328,6 +342,25 @@ class LessonDistiller:
         self._worker: threading.Thread | None = None
         if auto_start:
             self.start()
+
+    def _run_headless(self, prompt: str, cwd: str | None) -> str:
+        profile = load_settings(self.service.store).resolve("lesson")
+        if profile.agent == "claude":
+            return run_headless_claude_distill(
+                prompt, cwd=cwd, model=profile.model, effort=profile.effort,
+            )
+        binary = shutil.which("codex")
+        if not binary:
+            raise FileNotFoundError("codex CLI not found in PATH")
+        proc = subprocess.run(
+            [codex_executable(binary), "exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check",
+             *profile.cli_args(), "-"],
+            input=prompt, cwd=cwd, capture_output=True, encoding="utf-8", errors="replace",
+            timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode:
+            raise RuntimeError(f"codex exec failed: {proc.stderr[-300:]}")
+        return proc.stdout
 
     def start(self) -> None:
         with self._lock:

@@ -8,7 +8,7 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from spec_hub.projects import ProjectRegistry, import_existing_specs
 from spec_hub.specs.document import (
@@ -750,8 +750,17 @@ class SpecService:
         *,
         no_hooks: bool = False,
         exclude_from_search: bool = False,
+        publish: Callable[[], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         rec = self.sync_spec(slug)
+        if not publish:
+            with self.store.connect() as conn:
+                active = conn.execute(
+                    "SELECT 1 FROM archive_jobs WHERE spec_id=? AND state IN ('reviewing','publishing')",
+                    (rec["id"],),
+                ).fetchone()
+            if active:
+                raise RuntimeError("归档任务正在运行")
         project = self.projects.require(rec["project"])
         old_status = rec["status"]
         src_path = Path(rec["file_path"])
@@ -788,6 +797,10 @@ class SpecService:
                     src_path = cand
                     break
 
+        # Run blocking hooks and check the document before making any remote changes.
+        if publish and not src_path.is_file():
+            raise FileNotFoundError(str(src_path))
+        release = publish() if publish else None
         if src_path.exists() and src_path.resolve() != dest_path.resolve():
             shutil.move(str(src_path), str(dest_path))
 
@@ -811,6 +824,8 @@ class SpecService:
 
         latest = self.specs.get(rec["slug"]) or rec
         ext_data = dict(latest.get("ext_data") or {})
+        if release:
+            ext_data["release"] = release
         if from_draft:
             ext_data["archived_from"] = "draft"
             ext_data["exclude_from_search"] = True

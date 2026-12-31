@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from spec_hub import __release_date__, __version__, __version_display__
+from spec_hub.agents.codex import executable as codex_executable
+from spec_hub.agents.settings import Profile, load_settings
 from spec_hub.intake import IntakeRepository, VALID_ORDER_STATUSES, pull_intake_plugins
 from spec_hub.plugins import HookBlockedError, HookDispatcher, PluginRegistry
 from spec_hub.reviews import load_preferences
@@ -56,16 +58,23 @@ def _print_error(
     return code
 
 
-def _launch_claude_cli(
+def _launch_agent_cli(
     cwd: str,
     initial_prompt: str | None = None,
     *,
+    profile: Profile,
     extra_env: dict[str, str] | None = None,
 ) -> int:
-    claude_bin = shutil.which("claude")
-    if not claude_bin:
-        raise FileNotFoundError("claude CLI not found in PATH")
-    cmd = [claude_bin] + ([initial_prompt] if initial_prompt else [])
+    binary = shutil.which(profile.agent)
+    if not binary:
+        raise FileNotFoundError(f"{profile.agent} CLI not found in PATH")
+    if profile.agent == "codex":
+        binary = codex_executable(binary)
+    cmd = [binary, *profile.cli_args()]
+    if initial_prompt:
+        if profile.agent == "codex":
+            cmd.append("--")
+        cmd.append(initial_prompt)
     env = {**os.environ, **extra_env} if extra_env else None
     return subprocess.run(cmd, cwd=cwd, env=env).returncode
 
@@ -271,7 +280,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_odoc.add_argument("--json", action="store_true", dest="as_json")
 
     # ── claude / create-session / ui ──────────────────────────────────────
-    p_claude = sub.add_parser("claude", help="Launch Claude CLI for a spec in its project cwd")
+    p_claude = sub.add_parser("agent", aliases=["claude", "codex"], help="Launch configured agent or explicit CLI in project cwd")
+    p_claude.add_argument("--model")
+    p_claude.add_argument("--effort")
     p_claude.add_argument("slug")
     p_claude.add_argument("--phase", default=None)
     p_claude.add_argument("--print-prompt", action="store_true")
@@ -718,7 +729,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Opened document: {res['opened']}")
             return 0
 
-        elif cmd == "claude":
+        elif cmd in ("agent", "claude", "codex"):
+            settings = load_settings(service.store)
+            profile = settings.resolve("main")
+            if cmd != "agent" and profile.agent != cmd:
+                profile = settings.presets.get(cmd, Profile(agent=cmd))
+            profile = Profile(agent=profile.agent, model=args.model or profile.model,
+                              effort=args.effort or (None if args.model else profile.effort))
             spec = service.show_spec(args.slug, include_content=False)
             prompt = render_implement_phase_prompt(spec=spec, phase_id=args.phase)
             if args.print_prompt or as_json:
@@ -726,11 +743,14 @@ def main(argv: list[str] | None = None) -> int:
                     "slug": spec["slug"],
                     "cwd": spec["project_root_path"],
                     "phase": args.phase,
+                    "profile": profile.model_dump(),
                     "prompt": prompt,
                 }
                 _print_json(payload) if as_json else print(prompt)
                 return 0
-            return _launch_claude_cli(spec["project_root_path"], prompt)
+            return _launch_agent_cli(
+                spec["project_root_path"], prompt, profile=profile, extra_env=paths.agent_env,
+            )
 
         elif cmd == "create-session":
             proj = service.projects.require(args.project)
@@ -748,7 +768,10 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 _print_json(payload) if as_json else print(prompt)
                 return 0
-            return _launch_claude_cli(proj["root_path"], prompt)
+            return _launch_agent_cli(
+                proj["root_path"], prompt, profile=load_settings(service.store).resolve("main"),
+                extra_env=paths.agent_env,
+            )
 
         elif cmd == "ui":
             import webbrowser
@@ -845,10 +868,11 @@ def main(argv: list[str] | None = None) -> int:
                     }
                     _print_json(payload) if as_json else print(prompt)
                     return 0
-                return _launch_claude_cli(
+                return _launch_agent_cli(
                     verify_proj["root_path"],
                     prompt,
-                    extra_env={VERIFY_OUTPUT_DIR_ENV: str(output_dir)},
+                    profile=load_settings(service.store).resolve("verify"),
+                    extra_env={**paths.agent_env, VERIFY_OUTPUT_DIR_ENV: str(output_dir)},
                 )
 
         elif cmd == "plugin":

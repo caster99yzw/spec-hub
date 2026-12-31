@@ -6,7 +6,7 @@
   <title>Spec Hub</title>
   <link rel="icon" type="image/x-icon" href="/static/spechub.ico" />
   <link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
-  <link rel="stylesheet" href="/static/style.css?v=33" />
+  <link rel="stylesheet" href="/static/style.css?v=36" />
 </head>
 <body>
   <div id="app" class="shell">
@@ -100,6 +100,9 @@
               </div>
             </div>
           </div>
+          <button id="btn-agent-settings" class="icon-btn" title="Agent 设置 · 模型与推理强度" aria-label="Agent 设置">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 4h3m4 0h7M1 12h7m4 0h3"/><circle cx="6" cy="4" r="2"/><circle cx="10" cy="12" r="2"/></svg>
+          </button>
           <button id="btn-reviewer-profile" class="icon-btn" title="Reviewer 人设与 Skill 迭代工作区">
             <svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="5.2" r="2.6" stroke="currentColor" stroke-width="1.3"/><path d="M3 13.2c.6-2.5 2.5-3.8 5-3.8s4.4 1.3 5 3.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
           </button>
@@ -180,7 +183,8 @@
               <div class="pane-tools">
                 <button id="btn-open-chat" type="button" class="btn btn-ghost btn-sm" title="为当前 Spec 新开一个独立对话/修复会话页签">+ 会话</button>
                 <button id="btn-open-verify" type="button" class="btn btn-ghost btn-sm" title="为当前 Spec 开启独立 Verify 验证页签">+ 验证</button>
-                <button id="btn-start-session" class="btn btn-primary btn-sm hidden">启动 Claude</button>
+                <button id="btn-fresh-session" class="btn btn-ghost btn-sm hidden" title="使用最新 Agent 设置另开主会话，保留原会话记录">新主会话</button>
+                <button id="btn-start-session" class="btn btn-primary btn-sm hidden">启动会话</button>
                 <button id="btn-stop-session" class="btn btn-danger btn-sm hidden">结束会话</button>
               </div>
             </div>
@@ -258,8 +262,7 @@
     <div class="modal-card">
       <header class="modal-header">
         <div>
-          <h3>创建 Spec</h3>
-          <p class="modal-sub">在目标项目目录启动创建专用 Claude，起手通过 <code>spechub catalog</code> 自主召回历史 SPEC 与 LESSON</p>
+          <h3>新建草稿</h3>
         </div>
         <button id="btn-close-modal" class="icon-btn" title="关闭 (Esc)">
           <svg viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
@@ -271,18 +274,21 @@
           <select id="create-project" class="field"></select>
         </div>
         <div class="form-row">
-          <label for="create-idea">初步想法 / 需求描述</label>
+          <div id="create-agent"></div>
+        </div>
+        <div class="form-row">
+          <label for="create-idea">需求</label>
           <textarea
             id="create-idea"
             class="field"
             rows="4"
-            placeholder="例如：为全文检索增加增量语义索引与跨项目知识召回..."
+            placeholder="想做什么？"
           ></textarea>
         </div>
       </div>
       <footer class="modal-footer">
         <button id="btn-cancel-create" class="btn btn-ghost">取消</button>
-        <button id="btn-launch-create" class="btn btn-primary">启动创建专用 Claude</button>
+        <button id="btn-launch-create" class="btn btn-primary">创建</button>
       </footer>
     </div>
   </div>
@@ -340,6 +346,10 @@
         </button>
       </header>
       <div class="modal-body">
+        <select id="archive-policy" class="field hidden" aria-label="归档策略">
+          <option value="release">提交、构建、打标签并推送</option>
+          <option value="push">提交并推送</option>
+        </select>
         <ul id="gate-issues-list" class="gate-issues-list"></ul>
         <div id="gate-input-wrap" class="form-row hidden">
           <input id="gate-input" type="text" class="field" autocomplete="off" />
@@ -347,6 +357,7 @@
       </div>
       <footer class="modal-footer">
         <button id="btn-cancel-gate" type="button" class="btn btn-ghost">取消</button>
+        <button id="btn-archive-only" type="button" class="btn btn-ghost hidden">仅归档</button>
         <button id="btn-force-gate" type="button" class="btn btn-danger">强制执行</button>
       </footer>
     </div>
@@ -367,6 +378,27 @@
   <script src="/static/vendor/marked/marked.min.js"></script>
   <script src="/static/vendor/xterm/xterm.js"></script>
   <script src="/static/vendor/xterm/addon-fit.js"></script>
-  <script src="/static/app.js?v=46"></script>
+  <dialog id="agent-settings" aria-labelledby="agent-title">
+    <form id="agent-form">
+      <header class="modal-header">
+        <h3 id="agent-title">Agent 设置</h3>
+        <button type="button" class="icon-btn" onclick="this.closest('dialog').close()" aria-label="关闭">✕</button>
+      </header>
+      <section class="modal-body">
+        <div class="agent-row agent-caption"><span>会话</span><span>Agent</span><span>模型</span><span>Effort</span></div>
+        <div id="agent-default"></div>
+        <details><summary>按会话类型覆盖默认设置</summary>
+          <div id="agent-overrides"></div>
+        </details>
+        <div class="agent-caption" id="agent-status" role="status"></div>
+      </section>
+      <footer class="modal-footer">
+        <button type="button" id="agent-refresh" class="btn btn-ghost">刷新模型</button>
+        <button type="submit" class="btn btn-primary">保存设置</button>
+      </footer>
+    </form>
+  </dialog>
+  <script src="/static/agents.js?v=4"></script>
+  <script src="/static/app.js?v=49"></script>
 </body>
 </html>

@@ -64,6 +64,30 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_spec_id ON sessions(spec_id);
 
+CREATE TABLE IF NOT EXISTS archive_jobs (
+    spec_id INTEGER PRIMARY KEY REFERENCES specs(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    state TEXT NOT NULL,
+    data TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS archive_active_project ON archive_jobs(project_id)
+    WHERE state IN ('reviewing', 'publishing');
+
+CREATE TABLE IF NOT EXISTS agent_settings (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    settings TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_bindings (
+    session_id TEXT PRIMARY KEY,
+    slug TEXT,
+    cwd TEXT NOT NULL,
+    role TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    thread_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agent_bindings ON agent_bindings(slug, cwd, role);
+
 CREATE TABLE IF NOT EXISTS spec_claude_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     spec_id INTEGER NOT NULL REFERENCES specs(id) ON DELETE CASCADE,
