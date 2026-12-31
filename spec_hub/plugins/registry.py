@@ -7,6 +7,9 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +19,10 @@ from spec_hub.plugins.manifest import (
     validate_command_entry,
 )
 from spec_hub.storage import HubPaths, resolve_paths, utc_now_iso
+
+
+class PluginRollbackError(RuntimeError):
+    """The registered plugin could not be restored to its original directory."""
 
 
 def _run_git(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -34,15 +41,88 @@ def _is_git_url(source: str) -> bool:
     )
 
 
-def _rmtree_force(path: Path) -> None:
-    def _on_exc(func, p, _exc):
+def _retry_locked(operation, *args) -> None:
+    # Retry only temporary Windows locks. Never fall back to copying a checkout.
+    for delay in (0.05, 0.1, 0.2, 0.4, None):
         try:
-            os.chmod(p, stat.S_IWRITE)
-            func(p)
-        except OSError:
-            pass
+            operation(*args)
+            return
+        except PermissionError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
 
-    shutil.rmtree(path, onexc=_on_exc)
+
+def _rmtree_force(path: Path) -> None:
+    def retry(func, filename, error):
+        if func not in (os.unlink, os.remove, os.rmdir) or not isinstance(error[1], PermissionError):
+            raise error[1]
+        _retry_locked(os.chmod, filename, stat.S_IWRITE)
+        _retry_locked(func, filename)
+
+    shutil.rmtree(path, onerror=retry)
+
+
+def _validated_manifest(directory: Path) -> dict[str, Any]:
+    manifest = load_manifest(directory)
+    for hook in manifest["hooks"]:
+        validate_command_entry(expand_command(hook["command"], directory), directory)
+    return manifest
+
+
+@contextmanager
+def _git_plugin(root: Path, source: str, ref: str | None, installed: list[dict[str, Any]]):
+    work = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
+    checkout, previous = work / "checkout", work / "previous"
+    committed = False
+    backup_pending = False
+    try:
+        # Local clones must not share read-only objects with the source repository.
+        cmd = ["git", "clone", "--no-hardlinks", "--depth", "1"]
+        if ref:
+            cmd.extend(["--branch", ref])
+        proc = _run_git([*cmd, "--", source, str(checkout)])
+        if proc.returncode:
+            raise RuntimeError(f"git clone failed ({proc.returncode}): {proc.stderr.strip()}")
+        manifest = _validated_manifest(checkout)
+        name = manifest["name"]
+        dest = root / name
+        if (name in (".", "..") or Path(name).name != name or name.casefold().startswith(".staging-")
+                or dest.resolve() != dest or name.endswith(".") or ":" in name):
+            raise ValueError("Invalid Git plugin directory name")
+        if dest.exists():
+            if not any(item["name"] == name and item["source_type"] == "git"
+                       and Path(item["path"]) == dest for item in installed):
+                raise FileExistsError(f"Unmanaged plugin directory: {name}")
+            _retry_locked(dest.rename, previous)
+            backup_pending = True
+        try:
+            _retry_locked(checkout.rename, dest)
+            try:
+                yield dest, manifest
+                committed = True
+            except BaseException:
+                _retry_locked(dest.rename, checkout)
+                raise
+        finally:
+            if not committed and backup_pending:
+                try:
+                    _retry_locked(previous.rename, dest)
+                except OSError as exc:
+                    raise PluginRollbackError(
+                        f"插件更新失败且未能回滚，请核对注册表和插件目录。"
+                        f"旧副本位于数据目录下的 plugins/{work.name}/previous"
+                    ) from exc
+                backup_pending = False
+    finally:
+        # Keep the backup for recovery if the rollback itself was blocked.
+        if committed or not backup_pending:
+            try:
+                _retry_locked(_rmtree_force, work)
+            except OSError as exc:
+                if committed:
+                    raise RuntimeError(f"插件已安装，但暂存目录清理失败：{work.name}") from exc
+                raise
 
 
 class PluginRegistry:
@@ -71,11 +151,16 @@ class PluginRegistry:
 
     def _write(self, registry: dict[str, Any]) -> None:
         self.plugins_file.parent.mkdir(parents=True, exist_ok=True)
-        self.plugins_file.write_text(
-            json.dumps(registry, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        self._cached_mtime_ns = self.plugins_file.stat().st_mtime_ns
+        with tempfile.NamedTemporaryFile(dir=self.plugins_file.parent, delete=False) as tmp:
+            pending = Path(tmp.name)
+        try:
+            pending.write_text(json.dumps(registry, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            mtime_ns = pending.stat().st_mtime_ns
+            _retry_locked(pending.replace, self.plugins_file)
+        except BaseException:
+            pending.unlink(missing_ok=True)
+            raise
+        self._cached_mtime_ns = mtime_ns
         self._cached = registry
 
     def install(
@@ -85,51 +170,24 @@ class PluginRegistry:
         ref: str | None = None,
         projects: list[str] | None = None,
     ) -> dict[str, Any]:
-        is_git = _is_git_url(source)
-        if is_git:
-            staging = self.paths.plugins_dir / f".staging-{os.getpid()}"
-            if staging.exists():
-                _rmtree_force(staging)
-            cmd = ["git", "clone", "--depth", "1"]
-            if ref:
-                cmd.extend(["--branch", ref])
-            cmd.extend([source, str(staging)])
-            proc = _run_git(cmd)
-            if proc.returncode != 0:
-                if staging.exists():
-                    _rmtree_force(staging)
-                raise RuntimeError(
-                    f"git clone failed ({proc.returncode}): {proc.stderr.strip()}"
-                )
-            try:
-                manifest = load_manifest(staging)
-            except Exception:
-                if staging.exists():
-                    _rmtree_force(staging)
-                raise
-            dest = self.paths.plugins_dir / manifest["name"]
-            if dest.exists():
-                _rmtree_force(dest)
-            shutil.move(str(staging), str(dest))
-            plugin_dir = dest.resolve()
-            source_type = "git"
-        else:
-            plugin_dir = Path(source).expanduser().resolve()
-            if not plugin_dir.is_dir():
-                raise FileNotFoundError(f"Plugin directory not found: {plugin_dir}")
-            manifest = load_manifest(plugin_dir)
-            source_type = "local"
+        if _is_git_url(source):
+            with _git_plugin(self.paths.plugins_dir, source, ref, self.read()["plugins"]) as (directory, manifest):
+                return self._register(directory, manifest, "git", source, ref, projects)
 
-        for h in manifest["hooks"]:
-            validate_command_entry(expand_command(h["command"], plugin_dir), plugin_dir)
+        directory = Path(source).expanduser().resolve()
+        if not directory.is_dir():
+            raise FileNotFoundError(f"Plugin directory not found: {directory}")
+        return self._register(directory, _validated_manifest(directory), "local", str(directory), ref, projects)
 
+    def _register(self, plugin_dir: Path, manifest: dict[str, Any], source_type: str,
+                  source: str, ref: str | None, projects: list[str] | None) -> dict[str, Any]:
         missing_env = [e for e in manifest["required_env"] if not os.environ.get(e)]
         entry = {
             "name": manifest["name"],
             "version": manifest["version"],
             "description": manifest["description"],
             "source_type": source_type,
-            "source": source if is_git else str(plugin_dir),
+            "source": source,
             "ref": ref,
             "path": str(plugin_dir),
             "enabled": True,
@@ -137,7 +195,7 @@ class PluginRegistry:
             "installed_at": utc_now_iso(),
         }
 
-        reg = self.read()
+        reg = self.read().copy()
         reg["plugins"] = [p for p in reg["plugins"] if p.get("name") != entry["name"]]
         reg["plugins"].append(entry)
         self._write(reg)

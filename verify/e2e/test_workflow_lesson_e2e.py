@@ -18,6 +18,8 @@ from pathlib import Path
 
 import httpx
 
+from workbench_checks import workbench_page
+
 from spec_hub.specs import SpecService
 from spec_hub.storage import resolve_paths
 
@@ -179,3 +181,138 @@ def test_lesson_workflow_e2e_two_round_polish_promote_and_discard_empty(live_wor
         assert del_res.status_code == 200
         assert not empty_file.exists()
         assert client.get(f"/api/specs/{slug_empty}").status_code == 404
+
+
+def test_lesson_groups_and_promotion_ui(live_workbench, browser):
+
+
+    svc = SpecService(resolve_paths(live_workbench.data_dir))
+    saved_lesson = svc.create_lesson(
+        project_name="alpha-app",
+        title="E2E 已沉淀教训",
+        status="saved",
+        source_spec_slug=live_workbench.spec_slug,
+        redlines="- 禁止在单测中直连生产数据目录",
+        pitfalls="- 曾导致真实数据被污染",
+        touched_paths=["spec_hub/storage/paths.py"],
+    )
+    draft_lesson = svc.create_lesson(
+        project_name="alpha-app",
+        title="E2E 提炼中教训",
+        status="draft",
+        source_spec_slug=live_workbench.spec_slug,
+        redlines="- 提炼中的临时草稿",
+        pitfalls="- 过程可见",
+    )
+    with workbench_page(live_workbench, browser) as page:
+        # "提炼中" is expanded by default -> draft_lesson card is immediately visible; no legacy .distill-badge
+        page.locator(".group-header.group-lesson_distilling").wait_for(state="visible", timeout=5_000)
+        page.locator(".group-header.group-lesson").wait_for(state="visible", timeout=5_000)
+        assert page.locator(".distill-badge").count() == 0
+        draft_card = page.locator(f'.spec-card[data-slug="{draft_lesson["slug"]}"]')
+        draft_card.wait_for(state="visible", timeout=5_000)
+        # "教训" is collapsed by default -> saved_lesson card is hidden until user expands the group
+        saved_card = page.locator(f'.spec-card[data-slug="{saved_lesson["slug"]}"]')
+        assert saved_card.count() == 0
+        page.click(".group-header.group-lesson")
+        saved_card.wait_for(state="visible", timeout=5_000)
+
+        # Open distilling lesson card -> shows unified 5-pill bar (kind:lesson | status:draft | wf:L1 | task:exec),
+        # launches visible terminal, Stop triggers 1/2 Lesson review, PASS promotes to "教训"
+        draft_card.click()
+        page.wait_for_function(
+            "() => (document.getElementById('doc-rendered')?.innerText || '').includes('提炼中的临时草稿')",
+            timeout=5_000,
+        )
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="exec"]',
+            timeout=6_000,
+        )
+        assert page.locator('#phases-stepper .wf-pill[data-field="kind"]').inner_text() == "kind:lesson"
+        assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:draft"
+        assert page.locator("#btn-toggle-agent").is_visible()
+        page.locator('#terminal-tabs .term-tab[data-tab-kind="main"]').wait_for(
+            state="visible", timeout=10_000
+        )
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            aw = client.get("/api/active-work").json()
+            assert aw["has_active"] is True
+            assert any(x["slug"] == draft_lesson["slug"] for x in aw["distilling"])
+            les_sid = client.get(f"/api/specs/{draft_lesson['slug']}").json()["session"]["session_id"]
+            client.post(
+                f"/api/sessions/{les_sid}/hook",
+                json={
+                    "hook_event_name": "Stop",
+                    "session_id": "e2e-les-1",
+                    "last_assistant_message": "教训提炼完成。",
+                },
+            )
+            les_wf = client.get(f"/api/specs/{draft_lesson['slug']}/workflow").json()
+            assert (les_wf["wf"], les_wf["task"], les_wf["review_round"], les_wf["max_rounds"]) == ("L1", "review", 1, 2)
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="review"]',
+            timeout=6_000,
+        )
+        assert page.locator('#phases-stepper .wf-pill[data-field="task"]').inner_text() == "task:review 1/2"
+        page.wait_for_function(
+            """(sid) => {
+                const entry = typeof state !== 'undefined' && state.termPool && state.termPool[sid];
+                if (!entry) return false;
+                const buf = entry.term.buffer.active;
+                let text = '';
+                for (let i = 0; i < buf.length; i++) {
+                    const line = buf.getLine(i);
+                    // Preserve spaces at soft wraps, but keep separate commands on separate lines.
+                    const wrapped = buf.getLine(i + 1)?.isWrapped;
+                    if (line) text += line.translateToString(!wrapped) + (wrapped ? '' : '\\n');
+                }
+                return text.includes('spechub review prompt lesson');
+            }""",
+            arg=les_sid,
+            timeout=8_000,
+        )
+        # PASS auto-promotes draft lesson from "提炼中" to "教训" and updates pills to status:saved / task:passed
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            client.post(
+                f"/api/sessions/{les_sid}/hook",
+                json={
+                    "hook_event_name": "Stop",
+                    "session_id": "e2e-les-2",
+                    "last_assistant_message": "已达标。\n[TASK:passed]",
+                },
+            )
+            assert client.get(f"/api/specs/{draft_lesson['slug']}").json()["status"] == "saved"
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="passed"]',
+            timeout=6_000,
+        )
+        assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:saved"
+
+
+def test_offline_distill_outcomes(probe_workbench):
+    from chain_checks import hook, offline_distill
+    from workbench_checks import cli
+
+    hub = probe_workbench
+    with httpx.Client(base_url=hub.base_url) as client:
+        sid = client.post(f"/api/specs/{hub.spec_slug}/session", json={}).raise_for_status().json()["session_id"]
+        for name in ("short", "empty", "fail", "valid"):
+            path = hub.output_dir / (name + ".jsonl")
+            path.write_text("".join(json.dumps({
+                "type": "user", "message": {"role": "user", "content": "case-" + name}
+            }) + "\n" for _ in range(1 if name == "short" else 4)), encoding="utf-8")
+            hook(hub, client, sid, "SessionStart", session_id=name, transcript_path=str(path)).raise_for_status()
+        def run(name):
+            result, = offline_distill(hub, hub.spec_slug, "--session", name)
+            assert result["claude_session_id"] == name
+            return result
+        assert run("short")["reason"] == "too_short"
+        assert run("empty")["reason"] == "NO_LESSON"
+        failed = run("fail")
+        assert failed["status"] == "failed" and failed["error"]
+        assert not cli(hub, "lesson", "list")
+        result = run("valid")
+        assert result["status"] == "done" and run("valid")["idempotent"]
+        row, = cli(hub, "lesson", "list")
+        assert row["source_session_id"] == "valid" and row["code"] == result["lesson_code"]
+        assert "retain evidence" in Path(result["file_path"]).read_text(encoding="utf-8")

@@ -192,6 +192,7 @@ def render_review_coding_prompt(
     spec: dict[str, Any],
     preferences: list[Preference],
     phase_id: str | None = None,
+    review_scope: str = "当前仅预览。手动审查请指定 --phase、--round 和同组共用的 --series，先建立或读取基线。",
 ) -> str:
     rendered = _render_review_common("review_coding.md", doc=spec, preferences=preferences)
     if phase_id:
@@ -207,7 +208,7 @@ def render_review_coding_prompt(
             phase_context = f"**{pid}**"
     else:
         phase_context = "当前进行中的阶段（请核对 Spec 最新未完成 Phase 与当前 `git diff`）"
-    return rendered.replace("{{PHASE_CONTEXT}}", phase_context)
+    return rendered.replace("{{PHASE_CONTEXT}}", phase_context).replace("{{REVIEW_SCOPE}}", review_scope)
 
 
 def render_review_lesson_prompt(

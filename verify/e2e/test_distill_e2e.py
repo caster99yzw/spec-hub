@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -27,11 +28,28 @@ def _write_real_style_transcript(path: Path, turns: list[tuple[str, str]]) -> No
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-@pytest.mark.skipif(shutil.which("claude") is None, reason="claude CLI not found in PATH")
-def test_real_headless_claude_distills_lesson_and_indexes_into_catalog(tmp_path: Path) -> None:
-    hub_data = tmp_path / "hub-data"
-    proj_dir = tmp_path / "demo-proj"
-    proj_dir.mkdir()
+@pytest.fixture(scope="session")
+def authorized_claude_profile():
+    """Resolve the one permitted override before the per-test environment is cleared."""
+    config = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if os.environ.get("SPECHUB_E2E_ALLOW_CLAUDE") != "1" or not config:
+        pytest.skip("Requires explicit opt-in and an authorized isolated Claude profile")
+    profile = Path(config).expanduser().resolve()
+    home = Path.home().resolve()
+    if not profile.is_dir() or profile in (home, (home / ".claude").resolve()):
+        pytest.fail("CLAUDE_CONFIG_DIR must point to a dedicated test profile")
+    if not shutil.which("claude"):
+        pytest.skip("claude CLI not found in PATH")
+    return profile
+
+
+@pytest.mark.usefixtures("isolated_distill_env")
+def test_real_headless_claude_distills_lesson_and_indexes_into_catalog(
+    authorized_claude_profile, native_project, workbench_output_dir, monkeypatch,
+) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(authorized_claude_profile))
+    hub_data = workbench_output_dir / "data"
+    proj_dir = native_project
 
     svc = SpecService(resolve_paths(hub_data))
     svc.add_project("demo", proj_dir)
@@ -48,7 +66,7 @@ def test_real_headless_claude_distills_lesson_and_indexes_into_catalog(tmp_path:
         no_hooks=True,
     )
 
-    transcript = tmp_path / "real-distill-session.jsonl"
+    transcript = workbench_output_dir / "real-distill-session.jsonl"
     _write_real_style_transcript(
         transcript,
         [

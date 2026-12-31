@@ -398,6 +398,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev_prompt.add_argument("slug", help="Spec/Lesson slug or code (e.g. SPEC-047 or LESSON-002)")
     p_rev_prompt.add_argument("--phase", default=None, help="Optional phase id (e.g. P1) for coding review")
     p_rev_prompt.add_argument("--json", action="store_true", dest="as_json")
+    p_record = p_rev_sub.add_parser("record", help="Save coding review findings and verification evidence")
+    p_record.add_argument("slug")
+    p_record.add_argument("--phase", required=True)
+    p_record.add_argument("--issues", required=True)
+    p_record.add_argument("--evidence", required=True)
+    p_record.add_argument("--json", action="store_true", dest="as_json")
+    for review_parser in (p_rev_prompt, p_record):
+        review_parser.add_argument("--round", type=int, required=review_parser is p_record, help="Coding review round (1-based)")
+        review_parser.add_argument("--series", help="Unique manual coding review series ID outside an active workflow")
 
     # ── intake ───────────────────────────────────────────────────────────────
     p_intake = sub.add_parser("intake", help="Inspect and pull from local intake source plugins")
@@ -884,7 +893,10 @@ def main(argv: list[str] | None = None) -> int:
                     if args.projects
                     else None
                 )
-                res = reg.install(args.source, ref=args.ref, projects=projects)
+                try:
+                    res = reg.install(args.source, ref=args.ref, projects=projects)
+                except PermissionError as exc:
+                    raise RuntimeError("插件目录或注册表被占用或无写入权限") from exc
                 if as_json:
                     _print_json(res)
                 else:
@@ -977,8 +989,24 @@ def main(argv: list[str] | None = None) -> int:
 
         elif cmd == "review":
             rc = args.review_cmd
+            if rc == "record":
+                from spec_hub.reviews.incremental import coding_round
+
+                doc = service.show_spec(args.slug, include_content=False)
+                result = coding_round(
+                    service.store, doc, args.phase, args.round, args.series,
+                    report={"issues": args.issues, "evidence": args.evidence},
+                )
+                if as_json:
+                    _print_json(result)
+                else:
+                    print(f"已记录 {result['phase']} 第 {result['round']} 轮审查")
+                return 0
             if rc == "prompt":
                 domain = args.domain
+                scope = None
+                if domain != "coding" and (args.round is not None or args.series):
+                    raise ValueError("--round 和 --series 仅用于 coding 审查")
                 if domain == "lesson":
                     doc = service.show_lesson(args.slug, include_content=False)
                     prefs = load_preferences(
@@ -1002,10 +1030,16 @@ def main(argv: list[str] | None = None) -> int:
                         project=doc["project"],
                         scope="coding",
                     )
+                    from spec_hub.reviews.incremental import coding_round, describe_scope
+
+                    scope = coding_round(service.store, doc, args.phase, args.round, args.series)
+                    if scope:
+                        args.phase = scope["phase"]
                     prompt = render_review_coding_prompt(
                         spec=doc,
                         preferences=prefs,
                         phase_id=args.phase,
+                        **({"review_scope": describe_scope(doc["slug"], scope)} if scope else {}),
                     )
 
                 if as_json:
@@ -1016,6 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
                             "code": doc.get("code") or "",
                             "project": doc["project"],
                             "phase": args.phase,
+                            **({"scope": scope} if scope else {}),
                             "preferences": [p.to_dict() for p in prefs],
                             "prompt": prompt,
                         }

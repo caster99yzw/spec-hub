@@ -406,6 +406,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 self.assertEqual(r_done.json()["status"], "idle")
                 self.assertEqual(len(injected), 1)
 
+    @patch.dict("os.environ", SPECHUB_PREFERENCES_DIR="")
     def test_lesson_two_round_review_and_reviewer_profile_isolation(self) -> None:
         from spec_hub.storage.paths import get_repo_root
 

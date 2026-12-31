@@ -275,6 +275,10 @@ class TestWorkflowReducerAndStore(unittest.TestCase):
         self.assertEqual(st2.gate_reason, "")
         self.assertEqual(eff2[0].effect_type, "inject_review")
         self.assertIn(safe_cmd, eff2[0].payload["kickstart"])
+        instruction = eff2[0].payload["kickstart"]
+        self.assertLess(instruction.index("--phase P1 --round 2"), instruction.index(safe_cmd))
+        self.assertIn("仅增量复审", instruction)
+        self.assertIn("默认禁止全量回归", instruction)
 
         # L2 forbidden next_cmd (e.g. git commit / editing preferences) is blocked by gate -> escalated with visible reason
         bad_cmd = "修改 spec_hub/reviews/preferences/pref-code-health.md 并执行 git commit -m fix"

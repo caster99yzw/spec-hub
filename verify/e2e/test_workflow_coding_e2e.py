@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import httpx
+from workbench_checks import cli
 
 
 def _write_transcript(path: Path, records: list[dict]) -> Path:
@@ -109,11 +110,42 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
         )
         _wait_workflow(client, slug, expected_wf="P1", expected_task="review", expected_round=1)
 
+        prompt = ("review", "prompt", "coding", slug, "--phase", "P1")
+        first = cli(live_workbench, *prompt, "--round", 1)
+        assert first["scope"]["snapshot_available"]
+        assert first["scope"]["round"] == 1
+        cli(live_workbench, *prompt, "--round", 2, error=True)
+        (live_workbench.alpha_root / "README.md").write_text("first fix", encoding="utf-8")
+        (live_workbench.beta_root / "新增.md").write_text("nested", encoding="utf-8")
+        assert cli(live_workbench, *prompt)["scope"]["round"] == 1
+        assert cli(live_workbench, "review", "record", slug, "--phase", "P1", "--round", 1,
+                   "--issues", "核对文档", "--evidence", "检查 README.md 通过")["ok"]
+        _write_transcript(tp, [
+            {"type": "user", "uuid": "cu-fix", "message": {"role": "user", "content": "Review 1/3"}},
+            {"type": "assistant", "uuid": "ca-fix", "message": {
+                "role": "assistant", "content": "[TASK:review]\n[NEXT_CMD] 复核修订"}},
+        ])
+        client.post(f"/api/sessions/{sid}/hook", json={
+            "hook_event_name": "Stop", "session_id": "csid-coding-e2e", "transcript_path": str(tp),
+        })
+        _wait_workflow(client, slug, expected_wf="P1", expected_task="review", expected_round=2)
+        # A real agent emits UserPromptSubmit for the extra auto-injected round.
+        client.post(f"/api/sessions/{sid}/hook", json={
+            "hook_event_name": "UserPromptSubmit", "session_id": "csid-coding-e2e",
+        }).raise_for_status()
+        second = cli(live_workbench, *prompt)
+        assert second["scope"]["changed"] == [".xbd/repos/beta-lib/新增.md", "README.md"]
+        assert second["scope"]["matches_report"]
+        assert "核对文档" in second["prompt"] and "检查 README.md 通过" in second["prompt"]
+        assert "仅增量复审" in second["prompt"]
+        (live_workbench.beta_root / "README.md").write_text("second fix", encoding="utf-8")
+        assert not cli(live_workbench, *prompt)["scope"]["matches_report"]
+
         # 3. Review emits forbidden L2 [NEXT_CMD] (`git commit`) -> blocked into P1/escalated
         _write_transcript(
             tp,
             [
-                {"type": "user", "uuid": "cu-2", "message": {"role": "user", "content": "Review 1/3"}},
+                {"type": "user", "uuid": "cu-2", "message": {"role": "user", "content": "Review 2/3"}},
                 {
                     "type": "assistant",
                     "uuid": "ca-2",

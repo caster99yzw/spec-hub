@@ -8,6 +8,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from spec_hub.cli import main as cli_main
 from spec_hub.reviews import (
@@ -53,6 +54,30 @@ def _write_pref(
 
 
 class TestPreferencesAndReviewCli(unittest.TestCase):
+    def test_manual_review_baselines_are_isolated_and_missing_is_not_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "data"
+            service = SpecService(resolve_paths(data))
+            service.add_project("demo", Path(td))
+            service.new_spec("manual", project_name="demo", title="Manual", no_hooks=True)
+
+            def read_scope(series, number):
+                code, out, err = _run_cli(
+                    data, "review", "prompt", "coding", "manual", "--phase", "P1",
+                    "--series", series, "--round", str(number), "--json",
+                )
+                self.assertEqual(code, 0, err)
+                return json.loads(out)["scope"]
+
+            with patch("spec_hub.reviews.incremental.snapshot", return_value={"a": "original"}) as scan:
+                read_scope("a", 1)
+                self.assertIsNone(read_scope("b", 2)["changed"])
+                self.assertEqual(read_scope("a", 2)["changed"], [])
+                scan.return_value = {"b": "new"}
+                self.assertEqual(read_scope("a", 3)["changed"], ["a", "b"])
+                scan.return_value = None
+                self.assertIsNone(read_scope("a", 3)["changed"])
+
     def test_builtin_preferences_are_valid_and_cover_all_scopes(self) -> None:
         builtin_dir = get_builtin_preferences_dir()
         self.assertTrue(builtin_dir.is_dir())
@@ -171,6 +196,7 @@ class TestPreferencesAndReviewCli(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_preferences(prefs_dir, scope="unknown")
 
+    @patch.dict("os.environ", SPECHUB_PREFERENCES_DIR="")
     def test_cli_pref_list_and_review_prompt_for_all_three_domains(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

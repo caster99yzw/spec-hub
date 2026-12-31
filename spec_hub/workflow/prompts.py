@@ -38,6 +38,14 @@ def build_review_kickstart_line(
         "或 [TASK:escalated]（需人工确认）。\r"
     )
     sanitized_cmd = re.sub(r"[\r\n]+", " ", (next_cmd or "")).strip()
+    if domain == "coding" and phase_flag:
+        scope = "完整审查本阶段" if round_number == 1 else "仅增量复审上轮问题、实际变化和受影响路径"
+        followup = f" 上轮待办（服从本轮范围）为 {sanitized_cmd}。" if sanitized_cmd else ""
+        return (
+            f"请执行 Coding Review（第 {round_number}/{eff_max} 轮），"
+            f"先运行 `{cli_cmd} --round {round_number}`，{scope}。"
+            f"测试前说明选项和原因，默认禁止全量回归。按 L1 要求修订并记录证据。{followup}{protocol_tail}"
+        )
     if sanitized_cmd:
         return (
             f"请按上轮 {domain_label} Review 下一步指令继续执行（第 {round_number}/{eff_max} 轮）："

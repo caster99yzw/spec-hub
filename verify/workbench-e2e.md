@@ -1,31 +1,83 @@
-# Spec Hub Workbench 全链路 E2E 验证
+# Spec Hub 工作台、Agent 设置、终端与验证页签
 
-## 适用场景与前置条件
-- 适用于每次改动 Spec Hub 后端会话模型、REST API 或 Workbench 前端（多页签终端、`+ 验证` 弹窗、侧栏聚合状态灯）后的端到端回归验收。
-- 前置环境：Python 3.11+、`pytest`、`httpx`、`playwright`（支持默认 Chromium 或本机已安装的 Edge / Chrome）。
-- 所有临时数据、服务日志与截图均严格写入 `$SPECHUB_VERIFY_OUTPUT_DIR`（未设置时自动落盘到 `outputs/verify/<timestamp>-workbench-e2e/`），绝不读写仓库真实 `data/` 目录。
+适用于工作台资源、交互、隔离夹具或会话协议变化。需要 ConPTY、PowerShell Add-Type 和目录联接。
 
-## 执行步骤与命令
-1. **核验快测隔离性**（确认日常 `pytest` 仅运行 `tests/`，不触发 `verify/e2e/`）：
-   ```bash
-   pytest -q
-   ```
-2. **运行真实浏览器 + 真实 ConPTY 全链路 E2E**：
-   ```bash
-   pytest verify/e2e/ -v
-   ```
-3. **核查产物与截图**：
-   - 检查 `$SPECHUB_VERIFY_OUTPUT_DIR/server.log`（或本次 `outputs/verify/.../server.log`）中是否存在未捕获异常（Traceback / 500 错误）。
-   - 使用 Read 抽查 `$SPECHUB_VERIFY_OUTPUT_DIR/screenshots/` 下的关键截图（`01-verify-modal.png`、`02-multi-tabs.png`、`03-waiting-badge.png`、`04-after-close.png`），确认多页签栏、`+ 验证` 弹窗与状态灯排版清晰无错位。
+从仓根使用 Windows、Python 3.11+、dev 依赖和 Git。页面用例另需 Playwright Chromium、Edge 或 Chrome。按 [覆盖索引](e2e/coverage.md) 创建独立输出目录。每行可单选，参数化节点默认覆盖所有参数，可按收集清单追加 `[参数]`。同文件全部相关时用文件路径去掉双冒号及其后节点名，多选合并路径且去重。
 
-## 判定要点
-- `pytest -q` 全绿且不包含 `verify/e2e/` 用例。
-- `pytest verify/e2e/ -v` 全绿：
-  - 真实浏览器零 `console.error`、零 `pageerror`；
-  - `+ 验证` 弹窗多选项目与 verify、并行启动多个 Tab、零清屏切换、后台 Verify Tab `waiting` 状态灯同步聚合到侧栏卡片、点 `×` 销毁并回切 `开发` Tab 均通过；
-  - 真实 ConPTY 多会话 Hook 状态机、`/clear` 不误判退出、Verify 会话不覆盖主 `claude_session_id`、`terminal.log` 落盘、`Stop` Hook 缺失 `report.md` 限次拦截与停服零残留进程均通过。
-- 截图视觉排版正常，无遮挡、溢出或异常报错提示。
+## workbench
 
-## 产物与结论报告要求
-- 如通过 `spechub verify` 或 Workbench `+ 验证` 启动，请将完整结论报告写入 `$SPECHUB_VERIFY_OUTPUT_DIR/report.md`（否则写入本次 `outputs/verify/.../report.md`），并在终端输出精炼结论（总体 Pass/Fail、测试结果计数、截图核查要点与产物路径）。
-- 禁止自动执行 `git commit` 或 `git push`。
+```powershell
+# B13–B15 并行验证、状态灯和关闭
+python -m pytest verify/e2e/test_workbench_e2e.py::test_multi_tab_verify_and_zero_js_errors -v -ra
+# B01 版本、首页和本地资源
+python -m pytest verify/e2e/test_workbench_e2e.py::test_versions_home_and_local_assets -v -ra
+# B09 聊天与增强不改主绑定
+python -m pytest verify/e2e/test_workbench_e2e.py::test_chat_and_enhance_leave_main_untouched -v -ra
+```
+
+## agent_settings
+
+```powershell
+# B07 设置回显与受控目录
+python -m pytest verify/e2e/test_agent_settings_e2e.py::test_settings_browser_and_catalog -v -ra
+# B07 默认值、覆盖层及命令预览
+python -m pytest verify/e2e/test_agent_settings_e2e.py::test_defaults_overrides_and_previews -v -ra
+```
+
+## session
+
+```powershell
+# B08 多终端、Hook、清屏与 Verify 隔离
+python -m pytest verify/e2e/test_session_e2e.py::test_real_conpty_multi_session_hooks_clear_and_verify_isolation -v -ra
+# B08 无效连接关闭码
+python -m pytest verify/e2e/test_session_e2e.py::test_websocket_close_codes -v -ra
+# B08 WebSocket 重放与隔离
+python -m pytest verify/e2e/test_session_e2e.py::test_websocket_replay_and_isolation -v -ra
+# B08 主会话恢复与新建
+python -m pytest verify/e2e/test_session_e2e.py::test_resume_and_fresh_main -v -ra
+# B08 拒绝其他目录和聊天绑定
+python -m pytest verify/e2e/test_session_e2e.py::test_resume_rejects_other_directory_and_chat -v -ra
+```
+
+## verify
+
+```powershell
+# B13 仓库发现、去重与脏文件推荐
+python -m pytest verify/e2e/test_verify_e2e.py::test_discovery_and_dirty_recommendations -v -ra
+# B14 预览不启动、有效启动一次
+python -m pytest verify/e2e/test_verify_e2e.py::test_cli_preview_and_launch -v -ra
+# B15 旧库升级与一次恢复
+python -m pytest verify/e2e/test_verify_e2e.py::test_upgrade_and_restore_once -v -ra
+# B15 完成或归档后不恢复
+python -m pytest verify/e2e/test_verify_e2e.py::test_finished_spec_skips_restore -v -ra
+```
+
+## isolation
+
+```powershell
+# B01 端口冲突不杀占用者
+python -m pytest verify/e2e/test_isolation_e2e.py::test_distill_child_environment -v -ra
+# B08 提炼子进程凭据隔离
+python -m pytest verify/e2e/test_isolation_e2e.py::test_interrupt_and_restore -v -ra
+# B01 中断、释放端口与恢复
+python -m pytest verify/e2e/test_isolation_e2e.py::test_occupied_port -v -ra
+```
+
+按节点保留命令、退出码、日志及相关截图或文件，汇总到本次根 report.md。核对 [分支预期](e2e/coverage.md#页面操作分支与预期)。检查夹具关闭浏览器、服务、监听端口和子进程，仅清理本次临时资源。失败、漏跑、所需环境或证据缺失立即停止提交和发布。
+
+## 隔离条件自检
+
+从仓根运行 `python -m pytest verify/e2e/test_isolation_e2e.py -v -ra --durations=0`。可分别指定 `::test_interrupt_and_restore` 或 `::test_occupied_port`。需要本机回环连接、Git 和 ConPTY。仅允许夹具在新建的合成工作仓初始化 Git。原节点、专项依赖和 B01–B24 选跑映射见 [覆盖索引](e2e/coverage.md)。
+
+- 查看 `isolation-*/` 下的 paths.json、preferences.json、processes.jsonl、restored.json 和各实例 server.log。A 被强制中断后，端口和子进程应清空，B 可交互且偏好摘要未变。重启 A 复用原数据，只恢复一次。
+- 查看 collision 子目录的绑定失败日志和监听 PID，核对占用者仍可服务。常规 teardown 同样记录进程树并关闭本次服务的 Windows Job Object。
+- 强制中断 pytest 的核验另开输出目录。由独立观察进程启动上述 `::test_interrupt_and_restore`，在 B 的 paths.json 出现后核对其服务及 cmd.exe 均存活。记录启动的 pytest PID、进程树和监听 PID，只中断该 pytest 进程。观察进程保存退出码、服务日志尾部与退出后进程和端口快照，确认全部释放。此项与服务中断后的恢复测试分别判定。
+- Windows 下可单跑 `python -m pytest verify/e2e/test_isolation_e2e.py::test_distill_child_environment -v -ra`。确认提炼环境不读当前用户注册表，子进程使用隔离主目录、偏好和配置。此项仅启动 Python 探针，无需真实 Claude 或联网账号。
+- 共享夹具只在新建工作仓暂存合成文件，再修改 README。开发期禁止推送 `master`。发布 E2E 仅向用例自己的本地裸仓推送测试分支和标签，范围见 [覆盖索引](e2e/coverage.md)。
+
+## 核验细节
+
+- workbench 核对版本、静态资源、Chat 和增强隔离。只查多页签时追加节点名 `::test_multi_tab_verify_and_zero_js_errors` 到文件名。对照 01–04 截图、主会话 ID 和两个独立 terminal.log，输入标记只能出现在第一个 Verify 页签。
+- agent_settings 核对设置页、配置优先级、七类角色及 CLI 预览。Archive 只验证配置解析，未发起发布。Reviewer 须从本用例的 reviewer-repo 启动，核对工作目录与临时用户的信任记录均未指向开发仓。
+- session 核对跨项目输入、续接、截断、Hook 与主绑定。主会话恢复和新建分别在终端核对探针收到的 `--resume` 和 `--session-id`。其他项目的转录和同目录 Chat 都不能用来恢复主绑定。握手前服务拒绝连接时，网络层返回 HTTP 403，另在 ASGI 层核对 4403 和 4404。
+- verify 核对仓库去重和推荐集合、命令行预览与受控启动、旧库升级与恢复。检查 launches.txt，预览和无效引用均不得启动探针，有效实启只记录一次。对照各实例 cli.jsonl、server.log、processes.jsonl 和合成库中的会话标记，核对恢复前后页签顺序和输出目录，并在每个 terminal.log 中查验对应的 `Binding --resume` 记录。已有报告时 Stop 放行只代表文件存在。

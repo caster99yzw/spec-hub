@@ -105,6 +105,16 @@ CREATE TABLE IF NOT EXISTS spec_claude_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_spec_claude_sessions_spec_id ON spec_claude_sessions(spec_id);
 
+CREATE TABLE IF NOT EXISTS coding_review_rounds (
+    slug TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    cycle TEXT NOT NULL,
+    round_no INTEGER NOT NULL,
+    baseline TEXT NOT NULL,
+    report TEXT,
+    PRIMARY KEY (slug, phase, cycle, round_no)
+);
+
 CREATE TABLE IF NOT EXISTS workflow_states (
     slug TEXT PRIMARY KEY,
     kind TEXT NOT NULL DEFAULT 'spec',

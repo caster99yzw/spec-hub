@@ -1,24 +1,84 @@
 """Browser → WebSocket → Codex transport test using an isolated native CLI and a loopback model provider."""
 import json
+from pathlib import Path
 import shutil
-import socket
+import subprocess
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import httpx
 import pytest
-import uvicorn
 
 from spec_hub.agents import codex
 from spec_hub.storage import resolve_paths
 from spec_hub.workbench import create_app
 from tests.fakes import FakeRpc
+from chain_checks import wait_for
+from workbench_checks import agent_page, serve_app
+
+
+def _record(directory, **fields):
+    with (directory / "native.jsonl").open("a", encoding="utf-8") as file:
+        print(json.dumps(fields, ensure_ascii=False), file=file)
+
+
+def _completed_turns(directory, session):
+    path = Path(session.transcript_path).resolve()
+    assert path.is_relative_to((directory / "home/sessions").resolve())
+    with path.open(encoding="utf-8") as stream:
+        meta = json.loads(next(stream))["payload"]
+        assert meta["id"] == session.thread_id
+        turns = []
+        for line in stream:
+            if not line.endswith("\n"):
+                break
+            row = json.loads(line)
+            if row["type"] == "event_msg" and row["payload"]["type"] == "task_complete":
+                turns.append(row["payload"]["turn_id"])
+    assert len(set(turns)) == len(turns)
+    return turns
+
+
+def test_missing_agent_diagnostics(native_project, workbench_output_dir, monkeypatch):
+    monkeypatch.setenv("PATH", str(native_project))
+    monkeypatch.delenv("SPECHUB_PTY_CMD", raising=False)
+    app = create_app(resolve_paths(workbench_output_dir / "data"))
+    with serve_app(app) as port, httpx.Client(base_url=f"http://127.0.0.1:{port}") as client:
+        client.post("/api/projects", json={"name": "demo", "root_path": str(native_project)}).raise_for_status()
+        assert not any(client.get("/api/agents").json()["installed"].values())
+        response = client.get("/api/agents/codex/models")
+        assert response.status_code == 503 and "Codex" in response.json()["detail"]
+        for agent in ("claude", "codex"):
+            result = client.post("/api/sessions/create-spec", json={
+                "project": "demo", "idea": "offline", "profile": {"agent": agent},
+            })
+            _record(workbench_output_dir, agent=agent, status=result.status_code, detail=result.json()["detail"])
+            assert result.status_code == 400 and agent in result.json()["detail"]
+        assert not app.state.sessions.list_sessions()
+
+
+def test_native_model_refresh(workbench_output_dir, local_provider):
+    app = create_app(resolve_paths(workbench_output_dir / "data"))
+    with serve_app(app) as port, httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as client:
+        for attempt in (1, 2):
+            response = client.get("/api/agents/codex/models")
+            _record(workbench_output_dir, source="app-server model/list",
+                    attempt=attempt, status=response.status_code, result=response.json())
+            models = response.raise_for_status().json()
+            assert models and all(row["model"] and row["name"] for row in models)
+            assert len({row["model"] for row in models}) == len(models)
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers['content-length']))
         self.server.requests.append(body)
+        if self.server.reject_model:
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"code":"model_not_found","message":"ModelUnavailable"}}')
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -45,12 +105,29 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def local_provider(workbench_output_dir, monkeypatch):
+def local_provider(native_project, workbench_output_dir, monkeypatch):
     if not shutil.which("codex"):
         pytest.skip("Requires Codex CLI")
+    monkeypatch.chdir(native_project)
     s = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     s.requests = []
-    threading.Thread(target=s.serve_forever, daemon=True).start()
+    s.reject_model = False
+    worker = threading.Thread(target=s.serve_forever, daemon=True)
+    worker.start()
+    try:
+        _configure_provider(workbench_output_dir, monkeypatch, s.server_port)
+        binary = codex.executable(shutil.which("codex"))
+        version = subprocess.check_output([binary, "--version"], text=True, timeout=10).strip()
+        _record(workbench_output_dir, version=version)
+        yield s
+    finally:
+        s.shutdown()
+        s.server_close()
+        worker.join(timeout=5)
+        assert not worker.is_alive(), "Codex provider failed to stop"
+
+
+def _configure_provider(workbench_output_dir, monkeypatch, port):
     home = workbench_output_dir / "home"
     home.mkdir(exist_ok=True)
     monkeypatch.setenv("CODEX_HOME", str(home))
@@ -64,132 +141,123 @@ def local_provider(workbench_output_dir, monkeypatch):
     sandbox = "unelevated"
     [model_providers.localtest]
     name="localtest"
-    base_url="http://127.0.0.1:{s.server_port}/v1"
+    base_url="http://127.0.0.1:{port}/v1"
     wire_api="responses"
     """)
 
-    try:
-        yield s
-    finally:
-        s.shutdown()
-        s.server_close()
+
+def test_unavailable_model(native_project, workbench_output_dir, monkeypatch, local_provider):
+    monkeypatch.delenv("SPECHUB_PTY_CMD", raising=False)
+    local_provider.reject_model = True
+    app = create_app(resolve_paths(workbench_output_dir / "data"))
+    with serve_app(app) as port, httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=20) as client:
+        client.post("/api/projects", json={"name": "demo", "root_path": str(native_project)}).raise_for_status()
+        client.post("/api/sessions/create-spec", json={
+            "project": "demo", "idea": "offline", "profile": {"agent": "codex", "model": "gpt-5.2"},
+        }).raise_for_status()
+        session, = app.state.sessions.list_sessions()
+        live = app.state.sessions.get_session(session["session_id"])
+        wait_for(lambda: local_provider.requests)
+        model = json.loads(local_provider.requests[0])["model"]
+        _record(workbench_output_dir, source="loopback HTTP 400", model=model, error="model_not_found")
+        assert model == "gpt-5.2"
+        wait_for(lambda: "ModelUnavailable" in live.snapshot_since(0)[0])
+        wait_for(lambda: live.prompt_submit_count == 1 and live.status == "idle")
+        turns = _completed_turns(workbench_output_dir, live)
+        _record(workbench_output_dir, diagnostic="ModelUnavailable", completed=turns)
+        assert len(turns) == 1
 
 
-def test_agent_settings_and_codex_terminal(tmp_path, browser, workbench_output_dir, monkeypatch, local_provider):
+def test_agent_settings_and_codex_terminal(native_project, browser, workbench_output_dir, monkeypatch, local_provider):
     monkeypatch.delenv("SPECHUB_PTY_CMD", raising=False)
     monkeypatch.setattr(codex, "Rpc", FakeRpc)
     app = create_app(resolve_paths(workbench_output_dir / "agents-data"))
-    root = tmp_path / "agents-repo"
-    root.mkdir(exist_ok=True)
-    app.state.service.add_project("demo", str(root))
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
-        worker = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
-        worker.start()
-        page = browser.new_page(viewport={"width": 1350, "height": 850})
-        page.set_default_timeout(7000)
-        errors = []
-        page.on("pageerror", lambda exc: errors.append(str(exc)))
-        try:
-            for _ in range(100):
-                if server.started:
-                    break
-                time.sleep(0.05)
-            page.goto(f"http://127.0.0.1:{port}")
-            page.click("#btn-agent-settings")
-            page.get_by_label("全局默认 Agent", exact=True).select_option("codex")
-            model = page.get_by_label("全局默认 模型", exact=True)
-            effort = page.get_by_label("全局默认 Effort", exact=True)
-            expected = ["test"] + [f"test-{i}" for i in range(2, 10)]
-
-            def check_catalog(picker):
-                options = picker.locator("optgroup option")
-                options.nth(8).wait_for(state="attached")
-                assert options.evaluate_all("opts => opts.map(o => o.value)") == expected
-
-            check_catalog(model)
-            model.select_option("test")
-            effort.select_option("ultra")
-            check_catalog(model)
-            model.select_option("test-9")
-            assert effort.input_value() == ""
-            effort.select_option("low")
-            check_catalog(model)
-            model.select_option("test")
-            effort.select_option("ultra")
-            page.click("#agent-settings summary")
-            override = page.get_by_label("Verify 验证 模型", exact=True)
-            override.select_option("test-4")
-            check_catalog(override)
-            page.screenshot(path=str(workbench_output_dir / "agents.png"))
-            page.click("#agent-form button[type=submit]")
-            page.wait_for_selector("#agent-settings", state="hidden")
-            page.click("#btn-agent-settings")
-            check_catalog(model)
-            assert model.input_value() == "test"
-            assert override.input_value() == "test-4"
-            check_catalog(override)
-            model.select_option("@custom")
-            page.get_by_label("全局默认 自定义模型", exact=True).fill("custom-test")
-            check_catalog(model)
-            page.keyboard.press("Escape")
-            page.click("#btn-create-spec")
-            temporary = page.get_by_label("本次会话 模型", exact=True)
-            check_catalog(temporary)
-            assert temporary.input_value() == "test"
-            temporary.select_option("test-8")
-            check_catalog(temporary)
-            temporary.select_option("@custom")
-            page.get_by_label("本次会话 自定义模型", exact=True).fill("gpt-5.2")
-            page.get_by_label("本次会话 Effort", exact=True).select_option("high")
-            page.select_option("#create-project", "demo")
-            page.fill("#create-idea", "示例需求")
-            page.click("#btn-launch-create")
-            page.wait_for_selector(".xterm-screen")
-            session = app.state.sessions.list_sessions()[0]
-            live = app.state.sessions.get_session(session["session_id"])
-            for _ in range(100):
-                if live.prompt_submit_count >= 2 and live.status == "idle":
-                    break
-                page.wait_for_timeout(100)
-            assert live.thread_id, str(live.snapshot_since(0))[-1100:]
-            assert live.profile.effort == "high"
-            assert local_provider.requests
-            assert not page.locator("#codex-panel").count()
-            if live.prompt_submit_count != 2:
-                page.screenshot(path=str(workbench_output_dir / "review-stalled.png"))
-            assert live.prompt_submit_count == 2, str(live.snapshot_since(0))[-900:]
-            assert b"spechub review prompt" in b"".join(local_provider.requests)
-            page.wait_for_timeout(300)
-            page.locator(".xterm-screen").last.click()
-            page.keyboard.type("native ping")
-            page.wait_for_timeout(400)
-            page.keyboard.press("Enter")
-            page.wait_for_timeout(600)
-            for _ in range(40):
-                if any(b"native ping" in body for body in local_provider.requests):
-                    break
-                page.wait_for_timeout(100)
-            assert any(b"native ping" in body for body in local_provider.requests), str(live.snapshot_since(0))[-600:]
-            page.screenshot(path=str(workbench_output_dir / "terminal.png"))
-            app.state.sessions.stop_session(live.session_id)
-            resumed = app.state.sessions.start_session(
-                spec_id=live.spec_id, spec_slug=live.spec_slug, project_id=live.project_id,
-                project_name=live.project_name, cwd=live.cwd, mode=live.mode,
-                resume=True, initial_input="resume ping",
-            )
-            for _ in range(100):
-                if resumed.prompt_submit_count and resumed.status == "idle":
-                    break
-                page.wait_for_timeout(100)
-            assert resumed.thread_id == live.thread_id
-            assert resumed.prompt_submit_count == 1, str(resumed.snapshot_since(0))[-600:]
-            assert b"resume ping" in b"".join(local_provider.requests)
-            assert not errors
-        finally:
-            page.close()
-            time.sleep(0.3)
-            server.should_exit = True
-            worker.join(timeout=5)
+    app.state.service.add_project("demo", str(native_project))
+    with agent_page(app, browser) as page:
+        page.click("#btn-create-spec")
+        page.get_by_label("本次会话 Agent", exact=True).select_option("codex")
+        page.get_by_label("本次会话 模型", exact=True).select_option("@custom")
+        page.get_by_label("本次会话 自定义模型", exact=True).fill("gpt-5.2")
+        page.get_by_label("本次会话 Effort", exact=True).select_option("high")
+        page.select_option("#create-project", "demo")
+        page.fill("#create-idea", "示例需求")
+        page.click("#btn-launch-create")
+        page.wait_for_selector(".xterm-screen")
+        session = app.state.sessions.list_sessions()[0]
+        live = app.state.sessions.get_session(session["session_id"])
+        for _ in range(100):
+            if live.prompt_submit_count >= 2 and live.status == "idle":
+                break
+            page.wait_for_timeout(100)
+        assert live.thread_id, (live.status, live.prompt_submit_count)
+        assert live.profile.effort == "high"
+        assert local_provider.requests
+        assert not page.locator("#codex-panel").count()
+        if live.prompt_submit_count != 2:
+            page.screenshot(path=str(workbench_output_dir / "review-stalled.png"))
+        assert live.prompt_submit_count == 2
+        assert any(f"spechub review prompt spec {live.spec_slug}".encode() in body
+                   for body in local_provider.requests)
+        assert live.status == "idle"
+        page.locator(".xterm-screen").last.click()
+        # Codex groups rapid key bursts as a paste, including the following Enter.
+        page.keyboard.type("native ping", delay=80)
+        page.wait_for_function("""sid => {
+            const buf = state.termPool[sid]?.term.buffer.active;
+            return buf && Array.from({length: buf.length}, (_, i) =>
+                buf.getLine(i).translateToString(true)).join("").includes("native ping");
+        }""", arg=live.session_id)
+        page.keyboard.press("Enter")
+        for _ in range(40):
+            if any(b"native ping" in body for body in local_provider.requests):
+                break
+            page.wait_for_timeout(100)
+        assert any(b"native ping" in body for body in local_provider.requests)
+        wait_for(lambda: live.prompt_submit_count == 3 and live.status == "idle")
+        before_resume = _completed_turns(workbench_output_dir, live)
+        assert len(before_resume) == 3
+        _record(workbench_output_dir, thread=live.thread_id, before_resume=before_resume)
+        page.screenshot(path=str(workbench_output_dir / "terminal.png"))
+        app.state.sessions.stop_session(live.session_id)
+        resumed = app.state.sessions.start_session(
+            spec_id=live.spec_id, spec_slug=live.spec_slug, project_id=live.project_id,
+            project_name=live.project_name, cwd=live.cwd, mode=live.mode,
+            resume=True, initial_input="resume ping",
+        )
+        for _ in range(100):
+            if resumed.prompt_submit_count and resumed.status == "idle":
+                break
+            page.wait_for_timeout(100)
+        assert resumed.thread_id == live.thread_id
+        assert resumed.prompt_submit_count == 1
+        assert b"resume ping" in b"".join(local_provider.requests)
+        assert resumed.status == "idle" and resumed.transcript_path == live.transcript_path
+        turns = _completed_turns(workbench_output_dir, resumed)
+        assert len(turns) == 4 and turns[:3] == before_resume
+        assert any(b"native ping" in body and b"resume ping" in body for body in local_provider.requests)
+        url = f"/api/specs/{live.spec_slug}"
+        with httpx.Client(base_url=page.url) as client:
+            workflow = client.get(url + "/workflow?include_events=true").raise_for_status().json()
+            finished = [event["payload"]["turn_id"] for event in workflow["events"]
+                        if event["event_type"] == "AgentTurnFinished"]
+            _record(workbench_output_dir, source="native Codex CLI + loopback SSE", thread=live.thread_id,
+                    resumed=resumed.thread_id, completed=turns, workflow_turns=finished,
+                    review_round=workflow["review_round"])
+            assert finished == turns[:2] and workflow["review_round"] == 1
+            assert workflow["task"] == "passed" and workflow["status"] == "draft"
+            client.put("/api/agents", json={"default": {"agent": "codex", "model": "gpt-5.2"}}).raise_for_status()
+            client.post(url + "/status", json={"status": "done"}).raise_for_status()
+            assert app.state.distiller.wait_idle(15)
+            links = app.state.service.specs.list_spec_claude_sessions(live.spec_id)
+            link, = [r for r in links if r["claude_session_id"] == "codex-" + live.thread_id]
+            _record(workbench_output_dir, source_id=link["claude_session_id"], status=link["distill_status"],
+                    lesson_id=link.get("lesson_id"), error=link.get("distill_error"))
+            assert link["distill_status"] == "done"
+            lesson, = app.state.service.list_lessons(project="demo")
+            assert lesson["source_spec_id"] == live.spec_id and lesson["source_session_id"] == link["claude_session_id"]
+            assert lesson["id"] == link["lesson_id"] and Path(lesson["file_path"]).is_file()
+            review = f"spechub review prompt lesson {lesson['slug']}".encode()
+            wait_for(lambda: any(review in body for body in local_provider.requests), timeout=30)
+            lesson_url = "/api/specs/" + lesson["slug"]
+            wait_for(lambda: client.get(lesson_url).raise_for_status().json()["status"] == "saved")
+            _record(workbench_output_dir, lesson_id=lesson["id"], status="saved")

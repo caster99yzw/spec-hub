@@ -16,6 +16,8 @@ from pathlib import Path
 
 import httpx
 
+from workbench_checks import workbench_page
+
 
 def _write_transcript(path: Path, records: list[dict]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -221,3 +223,99 @@ def test_spec_workflow_e2e_no_premature_review_escalation_rearm_and_pass(live_wo
         assert wf_saved["task"] == "pending"
         assert wf_saved["gate_reason"] == ""
         assert wf_saved["last_verdict"] == ""
+
+
+def test_draft_review_budget_ui(live_workbench, browser):
+
+    with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+        draft_spec = client.post(
+            "/api/specs",
+            json={"slug": "e2e-draft-state", "project": "alpha-app", "title": "草稿状态机验证", "no_hooks": True},
+        ).json()
+    with workbench_page(live_workbench, browser) as page:
+        draft_spec_card = page.locator('.spec-card[data-slug="e2e-draft-state"]')
+        draft_spec_card.wait_for(state="visible", timeout=5_000)
+        draft_spec_card.click()
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="S1"][data-task="exec"]',
+            timeout=6_000,
+        )
+        page.locator('#terminal-tabs .term-tab[data-tab-kind="main"]').wait_for(
+            state="visible", timeout=10_000
+        )
+        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+
+            d_sid = client.get("/api/specs/e2e-draft-state").json()["session"]["session_id"]
+            d_tp = live_workbench.output_dir / "e2e-draft-state.jsonl"
+            # Turn 0: clarifying turn without file mutation stays in S1/exec
+            client.post(
+                f"/api/sessions/{d_sid}/hook",
+                json={"hook_event_name": "Stop", "session_id": "e2e-d0", "last_assistant_message": "先确认边界。"},
+            )
+            assert client.get("/api/specs/e2e-draft-state/workflow").json()["task"] == "exec"
+
+            # Turn 1: draft file written (mutated=True) -> review 1/2
+            d_tp.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "e2e-d1",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "tool_use", "name": "Write", "input": {"file_path": "e2e-draft-state.md"}},
+                                {"type": "text", "text": "草稿初版。"},
+                            ],
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            client.post(
+                f"/api/sessions/{d_sid}/hook",
+                json={"hook_event_name": "Stop", "session_id": "e2e-d1", "transcript_path": str(d_tp)},
+            )
+            # Turn 2 -> review 2/2
+            d_tp.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "e2e-d2",
+                        "message": {"role": "assistant", "content": "继续修订。"},
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            client.post(
+                f"/api/sessions/{d_sid}/hook",
+                json={"hook_event_name": "Stop", "session_id": "e2e-d2", "transcript_path": str(d_tp)},
+            )
+            d_wf2 = client.get("/api/specs/e2e-draft-state/workflow").json()
+            assert (d_wf2["wf"], d_wf2["task"], d_wf2["review_round"], d_wf2["max_rounds"]) == ("S1", "review", 2, 2)
+            # Turn 3 -> hits max_rounds (2)
+            d_tp.write_text(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "e2e-d3",
+                        "message": {"role": "assistant", "content": "仍有分歧。"},
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            client.post(
+                f"/api/sessions/{d_sid}/hook",
+                json={"hook_event_name": "Stop", "session_id": "e2e-d3", "transcript_path": str(d_tp)},
+            )
+            d_wf3 = client.get("/api/specs/e2e-draft-state/workflow").json()
+            assert (d_wf3["wf"], d_wf3["task"]) == ("S1", "max_rounds")
+        page.wait_for_selector(
+            '#phases-stepper .wf-status-pills[data-wf="S1"][data-task="max_rounds"]',
+            timeout=6_000,
+        )

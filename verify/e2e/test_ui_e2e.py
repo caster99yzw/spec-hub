@@ -1,207 +1,22 @@
-"""Real-browser (Playwright) E2E tests for Spec Hub Workbench multi-tab Verify UI."""
-
-from __future__ import annotations
+"""Browser main path through phase dispatch, review, escalation and replay."""
+import json
 
 import httpx
 
+from workbench_checks import workbench_page
 
-def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, browser) -> None:
-    context = browser.new_context(viewport={"width": 1440, "height": 900})
-    page = context.new_page()
 
-    console_errors: list[str] = []
-    page_errors: list[str] = []
-    page.on(
-        "console",
-        lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
-    )
-    page.on("pageerror", lambda err: page_errors.append(str(err)))
-
-    try:
-        page.goto(live_workbench.base_url, wait_until="networkidle")
-
-        # 1. Sidebar renders seeded spec card & FTS5 search works
-        card = page.locator(f'.spec-card[data-slug="{live_workbench.spec_slug}"]')
-        card.wait_for(state="visible", timeout=10_000)
-
-        page.fill("#search-input", "多页签")
-        page.wait_for_timeout(350)
-        assert card.is_visible()
-        page.fill("#search-input", "")
-        page.wait_for_timeout(350)
-
-        # 2. Select spec, inspect doc & TODO writeback, toggle viewports
-        card.click()
+def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, browser):
+    with workbench_page(live_workbench, browser) as page:
+        page.locator(f'.spec-card[data-slug="{live_workbench.spec_slug}"]').click()
         page.locator("#spec-workspace").wait_for(state="visible", timeout=5_000)
         assert "端到端多页签验证演示" in page.locator("#doc-rendered").inner_text()
-
-        # Check TODO writeback via API
-        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
-            todo_res = client.post(
-                f"/api/specs/{live_workbench.spec_slug}/todos/P1/1",
-                json={"checked": True, "no_hooks": True},
-            )
-            assert todo_res.status_code == 200
-
-        # Toggle Doc Raw & back to Rendered; verify manual Review button has been physically removed
-        assert page.locator("#btn-review-spec").count() == 0
-        page.click("#btn-doc-raw")
-        assert not page.locator("#doc-raw").is_hidden()
-        page.click("#btn-doc-rendered")
-        assert not page.locator("#doc-rendered").is_hidden()
-
-        # Create Modal no longer contains legacy FTS5 related-specs list
-        page.click("#btn-create-spec")
-        page.locator("#create-modal").wait_for(state="visible", timeout=5_000)
-        assert page.locator("#related-list").count() == 0
-        page.click("#btn-cancel-create")
-        page.locator("#create-modal").wait_for(state="hidden", timeout=5_000)
-
         # Open Agent pane -> starts real ConPTY main session in fixed "开发" tab
         page.click("#btn-toggle-agent")
         main_tab = page.locator('#terminal-tabs .term-tab[data-tab-kind="main"]')
         main_tab.wait_for(state="visible", timeout=10_000)
         page.wait_for_selector(".xterm-slot.slot-active .xterm-screen", timeout=10_000)
-
-        # 3. Open `+ 验证` modal -> shows ONLY current project + recursive subprojects (no unrelated-proj),
-        #    and auto-checks dirty repos detected via git diff!
-        page.click("#btn-open-verify")
-        page.locator("#verify-modal").wait_for(state="visible", timeout=5_000)
-
-        alpha_chip = page.locator('#verify-projects-list label[data-project="alpha-app"]')
-        beta_chip = page.locator('#verify-projects-list label[data-project="beta-lib"]')
-        unrelated_chip = page.locator('#verify-projects-list label[data-project="unrelated-proj"]')
-        alpha_chip.wait_for(state="visible", timeout=5_000)
-        beta_chip.wait_for(state="visible", timeout=5_000)
-        assert unrelated_chip.count() == 0
-        assert alpha_chip.get_attribute("data-dirty") == "1"
-        assert beta_chip.get_attribute("data-dirty") == "1"
-        assert alpha_chip.locator("input").is_checked()
-        assert beta_chip.locator("input").is_checked()
-
-        case_alpha = page.locator('label[data-verify-key="alpha-app:ui-smoke"] input')
-        case_beta = page.locator('label[data-verify-key="beta-lib:perf-check"] input')
-        case_alpha.wait_for(state="visible", timeout=5_000)
-        case_beta.wait_for(state="visible", timeout=5_000)
-        case_alpha.check()
-        case_beta.check()
-        page.fill("#verify-note", "Playwright E2E 并行验证")
-
-        page.screenshot(path=str(live_workbench.screenshots_dir / "01-verify-modal.png"))
-
-        # 4. Launch 2 parallel Verify tabs
-        page.click("#btn-launch-verify")
-        page.locator("#verify-modal").wait_for(state="hidden", timeout=10_000)
-
-        verify_tabs = page.locator('#terminal-tabs .term-tab[data-tab-kind="verify"]')
-        assert verify_tabs.count() == 2
-        v1_sid = verify_tabs.nth(0).get_attribute("data-session-id")
-        v2_sid = verify_tabs.nth(1).get_attribute("data-session-id")
-        assert v1_sid and v2_sid
-        # Auto-switched to first new Verify tab
-        assert "active" in (verify_tabs.nth(0).get_attribute("class") or "")
-
-        page.screenshot(path=str(live_workbench.screenshots_dir / "02-multi-tabs.png"))
-
-        # 5. Zero-clear switching: type a marker in Verify Tab #1, switch away & back
-        v1_slot = page.locator(f'.xterm-slot[data-session-id="{v1_sid}"]')
-        v1_slot.wait_for(state="visible", timeout=5_000)
-        # Wait for the test shell to consume the Verify kickstart and return to
-        # the prompt. Its delayed Enter must not split the marker mid-keystroke.
-        page.wait_for_function(
-            """sid => {
-                const buf = state.termPool[sid]?.term.buffer.active;
-                if (!buf) return false;
-                const lines = Array.from({length: buf.length},
-                    (_, i) => buf.getLine(i)?.translateToString(true) || "");
-                const text = lines.join("").trimEnd();
-                return text.includes("report.md") && /[>$#]$/.test(text);
-            }""",
-            arg=v1_sid,
-            timeout=10_000,
-        )
-        page.keyboard.type("echo ZERO_CLEAR_MARKER_E2E")
-        page.keyboard.press("Enter")
-        page.wait_for_function(
-            """(sid) => {
-                const entry = typeof state !== 'undefined' && state.termPool && state.termPool[sid];
-                if (!entry) return false;
-                const buf = entry.term.buffer.active;
-                let text = '';
-                for (let i = 0; i < buf.length; i++) {
-                    const line = buf.getLine(i);
-                    if (line) text += line.translateToString(true) + '\\n';
-                }
-                return text.includes('ZERO_CLEAR_MARKER_E2E');
-            }""",
-            arg=v1_sid,
-            timeout=10_000,
-        )
-
-        # Switch to main "开发" tab, then Verify Tab #2, then back to Verify Tab #1
-        main_tab.click()
-        assert "active" in (main_tab.get_attribute("class") or "")
-        verify_tabs.nth(1).click()
-        assert "active" in (verify_tabs.nth(1).get_attribute("class") or "")
-        verify_tabs.nth(0).click()
-        assert "active" in (verify_tabs.nth(0).get_attribute("class") or "")
-
-        # Verify xterm buffer still holds our marker without clearing
-        still_present = page.evaluate(
-            """(sid) => {
-                const slot = document.querySelector(`.xterm-slot[data-session-id="${sid}"]`);
-                const entry = typeof state !== 'undefined' && state.termPool && state.termPool[sid];
-                if (!slot || !slot.classList.contains('slot-active') || !entry) return false;
-                const buf = entry.term.buffer.active;
-                let text = '';
-                for (let i = 0; i < buf.length; i++) {
-                    const line = buf.getLine(i);
-                    if (line) text += line.translateToString(true) + '\\n';
-                }
-                return text.includes('ZERO_CLEAR_MARKER_E2E');
-            }""",
-            v1_sid,
-        )
-        assert still_present is True
-
-        # 6. Background Verify Tab #2 enters `waiting` via Hook -> both Tab dot and Sidebar Card dot turn amber (`dot-waiting`)
-        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
-            hook_resp = client.post(
-                f"/api/sessions/{v2_sid}/hook",
-                json={"hook_event_name": "PermissionRequest", "tool_name": "Bash"},
-            )
-            assert hook_resp.status_code == 200
-
-        page.wait_for_selector(
-            f'#terminal-tabs .term-tab[data-session-id="{v2_sid}"] .status-dot.dot-waiting',
-            timeout=5_000,
-        )
-        page.wait_for_selector(
-            f'.spec-card[data-slug="{live_workbench.spec_slug}"] .status-dot.dot-waiting',
-            timeout=5_000,
-        )
-        page.screenshot(path=str(live_workbench.screenshots_dir / "03-waiting-badge.png"))
-
-        # 7. Close Verify Tab #1 via × -> disappears, switches back to main "开发" tab, main unaffected
-        page.click(f'#terminal-tabs .term-tab[data-session-id="{v1_sid}"] .term-tab-close')
-        page.wait_for_selector(
-            f'#terminal-tabs .term-tab[data-session-id="{v1_sid}"]',
-            state="detached",
-            timeout=5_000,
-        )
-        assert "active" in (main_tab.get_attribute("class") or "")
-        assert verify_tabs.count() == 1
-
-        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
-            spec_now = client.get(f"/api/specs/{live_workbench.spec_slug}").json()
-            sids_now = [s["session_id"] for s in spec_now["sessions"]]
-            assert v1_sid not in sids_now
-            assert v2_sid in sids_now
-            assert spec_now["session"] is not None
-
-        page.screenshot(path=str(live_workbench.screenshots_dir / "04-after-close.png"))
-
-        # 8. Dispatch P1 -> WorkflowStore transitions P1 to executing -> Stop hook auto-injects
+        # Dispatch P1 -> WorkflowStore transitions P1 to executing -> Stop hook auto-injects
         #    short CLI kickstart into real ConPTY -> [REVIEW:PASS] converges via WebSocket and marks P1 passed
         with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
             disp_res = client.post(
@@ -213,7 +28,7 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
 
             p1_tp = live_workbench.output_dir / "p1-exec.jsonl"
             p1_tp.write_text(
-                __import__("json").dumps(
+                json.dumps(
                     {
                         "type": "assistant",
                         "uuid": "e2e-p1-1",
@@ -263,7 +78,7 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
         with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
             p1_pass_tp = live_workbench.output_dir / "p1-pass.jsonl"
             p1_pass_tp.write_text(
-                __import__("json").dumps(
+                json.dumps(
                     {
                         "type": "assistant",
                         "uuid": "e2e-p1-pass",
@@ -312,7 +127,7 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
 
             p2_tp = live_workbench.output_dir / "p2-exec.jsonl"
             p2_tp.write_text(
-                __import__("json").dumps(
+                json.dumps(
                     {
                         "type": "assistant",
                         "uuid": "e2e-p2-1",
@@ -350,7 +165,7 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
         with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
             p2_esc_tp = live_workbench.output_dir / "p2-esc.jsonl"
             p2_esc_tp.write_text(
-                __import__("json").dumps(
+                json.dumps(
                     {
                         "type": "assistant",
                         "uuid": "e2e-p2-esc",
@@ -395,386 +210,110 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
             timeout=6_000,
         )
 
-        # 8c. Spec draft 2-round budget E2E: kind:spec | status:draft | wf:S1 | task:exec -> review 1/2 -> review 2/2 -> max_rounds
-        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
-            draft_spec = client.post(
-                "/api/specs",
-                json={"slug": "e2e-draft-state", "project": "alpha-app", "title": "草稿状态机验证", "no_hooks": True},
-            ).json()
-        page.reload(wait_until="networkidle")
-        draft_spec_card = page.locator('.spec-card[data-slug="e2e-draft-state"]')
-        draft_spec_card.wait_for(state="visible", timeout=5_000)
-        draft_spec_card.click()
-        page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="S1"][data-task="exec"]',
-            timeout=6_000,
-        )
-        page.locator('#terminal-tabs .term-tab[data-tab-kind="main"]').wait_for(
-            state="visible", timeout=10_000
-        )
-        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
-            import json as _json
 
-            d_sid = client.get("/api/specs/e2e-draft-state").json()["session"]["session_id"]
-            d_tp = live_workbench.output_dir / "e2e-draft-state.jsonl"
-            # Turn 0: clarifying turn without file mutation stays in S1/exec
-            client.post(
-                f"/api/sessions/{d_sid}/hook",
-                json={"hook_event_name": "Stop", "session_id": "e2e-d0", "last_assistant_message": "先确认边界。"},
-            )
-            assert client.get("/api/specs/e2e-draft-state/workflow").json()["task"] == "exec"
+def test_draft_to_catalog(probe_workbench, browser):
+    from pathlib import Path
+    from chain_checks import hook, inputs, log, offline_distill, turn, wait_for, workflow
+    from workbench_checks import cli
 
-            # Turn 1: draft file written (mutated=True) -> review 1/2
-            d_tp.write_text(
-                _json.dumps(
-                    {
-                        "type": "assistant",
-                        "uuid": "e2e-d1",
-                        "message": {
-                            "role": "assistant",
-                            "content": [
-                                {"type": "tool_use", "name": "Write", "input": {"file_path": "e2e-draft-state.md"}},
-                                {"type": "text", "text": "草稿初版。"},
-                            ],
-                        },
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            client.post(
-                f"/api/sessions/{d_sid}/hook",
-                json={"hook_event_name": "Stop", "session_id": "e2e-d1", "transcript_path": str(d_tp)},
-            )
-            # Turn 2 -> review 2/2
-            d_tp.write_text(
-                _json.dumps(
-                    {
-                        "type": "assistant",
-                        "uuid": "e2e-d2",
-                        "message": {"role": "assistant", "content": "继续修订。"},
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            client.post(
-                f"/api/sessions/{d_sid}/hook",
-                json={"hook_event_name": "Stop", "session_id": "e2e-d2", "transcript_path": str(d_tp)},
-            )
-            d_wf2 = client.get("/api/specs/e2e-draft-state/workflow").json()
-            assert (d_wf2["wf"], d_wf2["task"], d_wf2["review_round"], d_wf2["max_rounds"]) == ("S1", "review", 2, 2)
-            # Turn 3 -> hits max_rounds (2)
-            d_tp.write_text(
-                _json.dumps(
-                    {
-                        "type": "assistant",
-                        "uuid": "e2e-d3",
-                        "message": {"role": "assistant", "content": "仍有分歧。"},
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            client.post(
-                f"/api/sessions/{d_sid}/hook",
-                json={"hook_event_name": "Stop", "session_id": "e2e-d3", "transcript_path": str(d_tp)},
-            )
-            d_wf3 = client.get("/api/specs/e2e-draft-state/workflow").json()
-            assert (d_wf3["wf"], d_wf3["task"]) == ("S1", "max_rounds")
-        page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="S1"][data-task="max_rounds"]',
-            timeout=6_000,
-        )
+    hub = probe_workbench
+    title = "跨域交付样例"
+    cli(hub, "new", "outside", "--project", "unrelated-proj", "--title", title)
+    with httpx.Client(base_url=hub.base_url, timeout=15) as client, workbench_page(hub, browser) as page:
+        page.click("#btn-create-spec")
+        page.select_option("#create-project", "alpha-app")
+        page.fill("#create-idea", title)
+        with page.expect_response("**/api/sessions/create-spec") as response:
+            page.click("#btn-launch-create")
+        created = response.value.json()
+        doc = created["spec"]
+        sid = created["session"]["session_id"]
+        slug = doc["slug"]
+        url = "/api/specs/" + slug
+        path = Path(doc["file_path"])
+        log(hub, slug=slug, sid=sid, spec_file=str(path), source=doc["id"])
+        hook(hub, client, sid, "SessionStart").raise_for_status()
+        wait_for(lambda: inputs(hub, sid))
+        with path.open("a", encoding="utf-8") as file:
+            file.write("\n### P2：复核\n- [ ] 核验产物\n")
+        assert [p["id"] for p in client.get(url + "/phases").json()["phases"]] == ["P1", "P2"]
 
-        # 9. Sidebar splits LESSON into "提炼中" (draft, expanded by default) and "教训" (saved, collapsed by default),
-        #    with zero legacy `.distill-badge` on the header; distilling card opens visible terminal & auto-promotes on PASS
-        from spec_hub.specs import SpecService
-        from spec_hub.storage import resolve_paths
+        def review(domain, phase, session):
+            turn(hub, client, session, phase + "-edit", "更新", True).raise_for_status()
+            target = slug if domain != "lesson" else lesson["slug"]
+            state = workflow(hub, client, target)
+            assert (state["task"], state["review_round"]) == ("review", 1)
+            key = "review prompt " + domain
+            wait_for(lambda: any(key in line and (domain != "coding" or "--phase " + phase in line)
+                                 for line in inputs(hub, session)))
+            turn(hub, client, session, phase + "-pass", "[TASK:passed]").raise_for_status()
+            passed = workflow(hub, client, target)
+            turn(hub, client, session, phase + "-pass", "[TASK:passed]").raise_for_status()
+            assert workflow(hub, client, target) == passed
+            return passed
 
-        svc = SpecService(resolve_paths(live_workbench.data_dir))
-        saved_lesson = svc.create_lesson(
-            project_name="alpha-app",
-            title="E2E 已沉淀教训",
-            status="saved",
-            source_spec_slug=live_workbench.spec_slug,
-            redlines="- 禁止在单测中直连生产数据目录",
-            pitfalls="- 曾导致真实数据被污染",
-            touched_paths=["spec_hub/storage/paths.py"],
-        )
-        draft_lesson = svc.create_lesson(
-            project_name="alpha-app",
-            title="E2E 提炼中教训",
-            status="draft",
-            source_spec_slug=live_workbench.spec_slug,
-            redlines="- 提炼中的临时草稿",
-            pitfalls="- 过程可见",
-        )
-        page.reload(wait_until="networkidle")
-        # "提炼中" is expanded by default -> draft_lesson card is immediately visible; no legacy .distill-badge
-        page.locator(".group-header.group-lesson_distilling").wait_for(state="visible", timeout=5_000)
-        page.locator(".group-header.group-lesson").wait_for(state="visible", timeout=5_000)
-        assert page.locator(".distill-badge").count() == 0
-        draft_card = page.locator(f'.spec-card[data-slug="{draft_lesson["slug"]}"]')
-        draft_card.wait_for(state="visible", timeout=5_000)
-        # "教训" is collapsed by default -> saved_lesson card is hidden until user expands the group
-        saved_card = page.locator(f'.spec-card[data-slug="{saved_lesson["slug"]}"]')
-        assert saved_card.count() == 0
-        page.click(".group-header.group-lesson")
-        saved_card.wait_for(state="visible", timeout=5_000)
-
-        # Open distilling lesson card -> shows unified 5-pill bar (kind:lesson | status:draft | wf:L1 | task:exec),
-        # launches visible terminal, Stop triggers 1/2 Lesson review, PASS promotes to "教训"
-        draft_card.click()
-        page.wait_for_function(
-            "() => (document.getElementById('doc-rendered')?.innerText || '').includes('提炼中的临时草稿')",
-            timeout=5_000,
-        )
-        page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="exec"]',
-            timeout=6_000,
-        )
-        assert page.locator('#phases-stepper .wf-pill[data-field="kind"]').inner_text() == "kind:lesson"
-        assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:draft"
-        assert page.locator("#btn-toggle-agent").is_visible()
-        page.locator('#terminal-tabs .term-tab[data-tab-kind="main"]').wait_for(
-            state="visible", timeout=10_000
-        )
-        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
-            aw = client.get("/api/active-work").json()
-            assert aw["has_active"] is True
-            assert any(x["slug"] == draft_lesson["slug"] for x in aw["distilling"])
-            les_sid = client.get(f"/api/specs/{draft_lesson['slug']}").json()["session"]["session_id"]
-            client.post(
-                f"/api/sessions/{les_sid}/hook",
-                json={
-                    "hook_event_name": "Stop",
-                    "session_id": "e2e-les-1",
-                    "last_assistant_message": "教训提炼完成。",
-                },
-            )
-            les_wf = client.get(f"/api/specs/{draft_lesson['slug']}/workflow").json()
-            assert (les_wf["wf"], les_wf["task"], les_wf["review_round"], les_wf["max_rounds"]) == ("L1", "review", 1, 2)
-        page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="review"]',
-            timeout=6_000,
-        )
-        assert page.locator('#phases-stepper .wf-pill[data-field="task"]').inner_text() == "task:review 1/2"
-        page.wait_for_function(
-            """(sid) => {
-                const entry = typeof state !== 'undefined' && state.termPool && state.termPool[sid];
-                if (!entry) return false;
-                const buf = entry.term.buffer.active;
-                let text = '';
-                for (let i = 0; i < buf.length; i++) {
-                    const line = buf.getLine(i);
-                    if (line) text += line.translateToString(true) + '\\n';
-                }
-                return text.includes('spechub review prompt lesson');
-            }""",
-            arg=les_sid,
-            timeout=8_000,
-        )
-        # PASS auto-promotes draft lesson from "提炼中" to "教训" and updates pills to status:saved / task:passed
-        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
-            client.post(
-                f"/api/sessions/{les_sid}/hook",
-                json={
-                    "hook_event_name": "Stop",
-                    "session_id": "e2e-les-2",
-                    "last_assistant_message": "已达标。\n[TASK:passed]",
-                },
-            )
-            assert client.get(f"/api/specs/{draft_lesson['slug']}").json()["status"] == "saved"
-        page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="passed"]',
-            timeout=6_000,
-        )
-        assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:saved"
-
-        # 9b. Bottom-left Reviewer Persona icon opens split workspace (right: assets, left: spec-hub session),
-        #     supports switching assets and live-refreshing when a preference file changes on disk
-        pref_file = live_workbench.data_dir / "preferences" / "pref-e2e-demo.md"
-        pref_file.parent.mkdir(parents=True, exist_ok=True)
-        pref_file.write_text(
-            "---\nid: pref-e2e-demo\ntitle: E2E 偏好演示\nscope: spec, coding, lesson\n---\n\n"
-            "## 规范\n- **初始红线**：E2E_PREF_V1。\n",
-            encoding="utf-8",
-        )
-        page.click("#btn-reviewer-profile")
-        page.locator("#reviewer-asset-select").wait_for(state="visible", timeout=5_000)
-        page.locator('#terminal-tabs .term-tab[data-tab-kind="reviewer"]').wait_for(
-            state="visible", timeout=10_000
-        )
-        assert "Reviewer 人设" in (page.locator("#ws-code").inner_text() or "")
-        assert page.locator("#reviewer-asset-select option").count() >= 2
-        # Select our seeded preference asset & verify rendered preview
-        page.select_option("#reviewer-asset-select", "pref-e2e-demo")
-        page.wait_for_function(
-            "() => (document.getElementById('doc-rendered')?.innerText || '').includes('E2E_PREF_V1')",
-            timeout=5_000,
-        )
-        # Switch to a built-in prompt asset & verify preview updates
-        page.select_option("#reviewer-asset-select", "prompt:review_spec")
-        page.wait_for_function(
-            "() => (document.getElementById('doc-rendered')?.innerText || '').includes('[TASK:passed]')",
-            timeout=5_000,
-        )
-        # Switch back to preference, mutate it on disk, trigger Stop idle sync -> preview live-refreshes
-        page.select_option("#reviewer-asset-select", "pref-e2e-demo")
-        pref_file.write_text(
-            "---\nid: pref-e2e-demo\ntitle: E2E 偏好演示\nscope: spec, coding, lesson\n---\n\n"
-            "## 规范\n- **更新红线**：E2E_PREF_V2_LIVE。\n",
-            encoding="utf-8",
-        )
-        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
-            rev_sid = client.get("/api/reviewer/profile").json()["session"]["session_id"]
-            client.post(f"/api/sessions/{rev_sid}/hook", json={"hook_event_name": "Stop"})
-        page.wait_for_function(
-            "() => (document.getElementById('doc-rendered')?.innerText || '').includes('E2E_PREF_V2_LIVE')",
-            timeout=6_000,
-        )
-        page.screenshot(path=str(live_workbench.screenshots_dir / "05-reviewer-profile.png"))
-        # Clicking a Spec card seamlessly switches back to regular workspace
-        page.locator(f'.spec-card[data-slug="{live_workbench.spec_slug}"]').click()
-        page.locator("#reviewer-asset-select").wait_for(state="hidden", timeout=5_000)
-
-        # 10. Intake Pool tray popover & live Daemon E2E:
-        #     install mock intake_pull plugin (2 same-project Chinese orders),
-        #     test dismiss & jump, then click "启动" to verify live Daemon auto-pulls & claims
-        #     both into draft Specs with visible terminals, and archiving syncs order -> "已完成"
-        import json as _json_intake
-        from spec_hub.intake import IntakeRepository
-        from spec_hub.plugins import PluginRegistry
-
-        plg_dir = live_workbench.output_dir / "mock-intake-e2e"
-        plg_dir.mkdir(parents=True, exist_ok=True)
-        (plg_dir / "pull.py").write_text(
-            "import json\n"
-            "print(json.dumps({\n"
-            "  'ok': True, 'cursor': 'e2e-c1',\n"
-            "  'items': [\n"
-            "    {'external_id': 'E2E-1', 'project': 'alpha-app', 'title': 'E2E 接单池待办', 'priority': 5},\n"
-            "    {'external_id': 'E2E-2', 'project': 'alpha-app', 'title': 'E2E 同项目并行草稿A', 'priority': 4},\n"
-            "    {'external_id': 'E2E-3', 'project': 'alpha-app', 'title': 'E2E 同项目并行草稿B', 'priority': 3}\n"
-            "  ]\n"
-            "}, ensure_ascii=False))\n",
-            encoding="utf-8",
-        )
-        (plg_dir / "plugin.json").write_text(
-            _json_intake.dumps(
-                {
-                    "name": "mock-intake-e2e",
-                    "version": "1.0.0",
-                    "description": "E2E mock intake source",
-                    "hooks": [
-                        {
-                            "event": "intake_pull",
-                            "command": ["{python}", "{plugin_dir}/pull.py"],
-                            "timeout_seconds": 10,
-                            "on_error": "warn",
-                        }
-                    ],
-                    "required_env": [],
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        PluginRegistry(resolve_paths(live_workbench.data_dir)).install(str(plg_dir))
-
-        # Seed one claimed order bound to live_workbench.spec_slug to verify click-to-jump
-        intake_repo = IntakeRepository(svc.store)
-        intake_repo.ingest_items(
-            "mock-intake-e2e",
-            [{"external_id": "E2E-CLAIMED", "project": "alpha-app", "title": "E2E 已接单跳转"}],
-            registered_projects={"alpha-app"},
-        )
-        intake_repo.claim_next_queued(spec_slug=live_workbench.spec_slug)
-
-        # Pull via API first to verify queued UI rendering & dismiss before enabling Daemon
-        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
-            pull_resp = client.post("/api/intake/pull", json={})
-            assert pull_resp.status_code == 200
-
-        page.click("#btn-intake-pool")
-        page.locator("#intake-popover").wait_for(state="visible", timeout=5_000)
-        assert page.locator("#spec-workspace").is_visible()
-        assert page.locator("#btn-intake-pull").count() == 0
-        pending_row = page.locator('#intake-order-list .intake-row[data-status="queued"]').first
-        pending_row.wait_for(state="visible", timeout=6_000)
-        assert "E2E 接单池待办" in pending_row.inner_text()
-        assert "待接单" in pending_row.inner_text()
-        page.screenshot(path=str(live_workbench.screenshots_dir / "06-intake-pool.png"))
-
-        # Dismiss E2E-1 inside popover
-        pending_row.locator(".intake-dismiss-btn").click()
-        page.wait_for_function(
-            "() => !document.getElementById('intake-order-list').innerText.includes('E2E 接单池待办')",
-            timeout=5_000,
-        )
-
-        # Click "启动" -> live Daemon immediately wakes up and claims BOTH same-project queued orders (E2E-2 & E2E-3)
-        page.click("#btn-intake-toggle-daemon")
-        page.wait_for_function(
-            "() => (document.getElementById('btn-intake-toggle-daemon')?.innerText || '').trim() === '停止'",
-            timeout=5_000,
-        )
-        with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
-            import time as _time
-
-            claimed_both = False
-            deadline = _time.monotonic() + 12.0
-            e2e2_slug = ""
-            while _time.monotonic() < deadline:
-                orders_now = client.get("/api/intake/orders").json()["orders"]
-                by_ext = {o["external_id"]: o for o in orders_now}
-                if (
-                    by_ext.get("E2E-2", {}).get("status") == "claimed"
-                    and by_ext.get("E2E-3", {}).get("status") == "claimed"
-                    and by_ext["E2E-2"].get("spec_slug")
-                    and by_ext["E2E-3"].get("spec_slug")
-                ):
-                    claimed_both = True
-                    e2e2_slug = by_ext["E2E-2"]["spec_slug"]
-                    break
-                _time.sleep(0.25)
-            assert claimed_both, "Live Daemon did not auto-claim both same-project queued orders"
-
-            # Verify claimed Spec is draft with live visible ConPTY session & intact Chinese title
-            sp2 = client.get(f"/api/specs/{e2e2_slug}").json()
-            assert sp2["status"] == "draft"
-            assert sp2["title"] == "E2E 同项目并行草稿A"
-            assert sp2["session"] is not None
-
-            # Archiving the claimed Spec one-way syncs the intake order to `done` ("已完成")
-            arch = client.post(f"/api/specs/{e2e2_slug}/archive", json={"no_hooks": True})
-            assert arch.status_code == 200
-
-        # Refresh popover & verify E2E-2 shows "已完成", stop Daemon, then click claimed row to jump
-        page.click("#btn-intake-toggle-daemon")
-        page.wait_for_function(
-            "() => (document.getElementById('btn-intake-toggle-daemon')?.innerText || '').trim() === '启动'",
-            timeout=5_000,
-        )
-        done_row = page.locator(f'#intake-order-list .intake-row[data-spec-slug="{e2e2_slug}"]')
-        done_row.wait_for(state="visible", timeout=5_000)
-        assert "已完成" in done_row.inner_text()
-
-        claimed_row = page.locator(
-            f'#intake-order-list .intake-row[data-spec-slug="{live_workbench.spec_slug}"]'
-        )
-        claimed_row.wait_for(state="visible", timeout=5_000)
-        assert "已接单" in claimed_row.inner_text()
-        claimed_row.click()
-        page.locator("#intake-popover").wait_for(state="hidden", timeout=5_000)
-        assert page.locator("#spec-workspace").is_visible()
-
-        assert console_errors == [], f"Unexpected browser console errors: {console_errors}"
-        assert page_errors == [], f"Unexpected uncaught page errors: {page_errors}"
-    finally:
-        context.close()
+        assert review("spec", "S1", sid)["status"] == "draft"
+        page.locator('#btn-stage-action[data-action="save"]').click()
+        page.locator('#btn-force-gate:visible, #btn-stage-action[data-action="implement"]').first.wait_for()
+        if page.locator("#btn-force-gate").is_visible():
+            page.click("#btn-force-gate")
+        page.locator('#btn-stage-action[data-action="implement"]').click()
+        page.wait_for_function("() => state.selectedSpec.status === 'in_progress'")
+        dispatch = client.post(url + "/dispatch-phase", json={"phase": "P1"}).raise_for_status().json()
+        assert dispatch["session"]["session_id"] == sid
+        for phase in ("P1", "P2"):
+            client.post(url + "/todos/" + phase + "/1", json={"checked": True}).raise_for_status()
+            state = review("coding", phase, sid)
+            assert (state["wf"], state["task"]) == ("P2", "exec" if phase == "P1" else "passed")
+        assert state["status"] == "in_progress"
+        (hub.data_dir / "verify-chain").touch()
+        verify = client.post(url + "/verify-sessions", json={
+            "verifies": [{"project": "alpha-app", "name": "ui-smoke"}],
+        }).raise_for_status().json()["sessions"][0]
+        report = Path(verify["output_dir"]) / "report.md"
+        hook(hub, client, verify["session_id"], "SessionStart").raise_for_status()
+        wait_for(lambda: report.is_file() and report.stat().st_size)
+        stop = hook(hub, client, verify["session_id"]).raise_for_status().json()
+        assert stop["status"] == "idle" and "hook_output" not in stop
+        assert report.read_text(encoding="utf-8").startswith("# Pass\n" + verify["session_id"] + "\n# Alpha UI")
+        log(hub, report=str(report), verify=verify["session_id"])
+        for name in ("one", "two"):
+            transcript = hub.output_dir / (name + ".jsonl")
+            transcript.write_text("".join(json.dumps({
+                "type": "user", "message": {"role": "user", "content": name + str(i)}
+            }) + "\n" for i in range(4)), encoding="utf-8")
+            hook(hub, client, sid, "SessionStart", session_id=name, transcript_path=str(transcript)).raise_for_status()
+        archived = client.post(url + "/archive", json={}).raise_for_status().json()
+        assert archived["status"] == "archived" and Path(archived["file_path"]).is_file()
+        assert not archived["ext_data"].get("release")
+        drafts = wait_for(lambda: client.get("/api/active-work").json()["distilling"])
+        assert len(drafts) == 1
+        lesson = client.get("/api/specs/" + drafts[0]["slug"]).json()
+        lid = wait_for(lambda: client.get("/api/specs/" + lesson["slug"]).json().get("session"))["session_id"]
+        hook(hub, client, lid, "SessionStart").raise_for_status()
+        wait_for(lambda: inputs(hub, lid))
+        assert all(name in "".join(inputs(hub, lid)) for name in ("one.jsonl", "two.jsonl"))
+        wait_for(lambda: client.get("/api/distiller/status").raise_for_status().json()["active_count"] == 0)
+        lesson_file = Path(lesson["file_path"])
+        lesson_file.write_text(lesson_file.read_text(encoding="utf-8").replace("提炼中…", "复核来源与产物"), encoding="utf-8")
+        assert review("lesson", "L1", lid)["task"] == "passed"
+        assert sum("review prompt " in s for s in inputs(hub, sid)) == 3
+        assert sum("review prompt lesson" in s for s in inputs(hub, lid)) == 1
+        catalog = cli(hub, "catalog", "--project", "alpha-app", "--kind", "lesson")
+        assert len(catalog) == 1 and catalog[0]["source_spec_id"] == doc["id"]
+        assert catalog[0]["source_session_id"] in {"one", "two"}
+        assert cli(hub, "catalog", "--project", "unrelated-proj", "--kind", "lesson") == []
+        assert cli(hub, "show", "outside")["status"] == "draft"
+        saved = cli(hub, "lesson", "show", lesson["code"])
+        assert saved == cli(hub, "lesson", "show", lesson["slug"])
+        assert saved["status"] == "saved" and "复核来源与产物" in saved["content"]
+        assert [row["slug"] for row in cli(hub, "lesson", "list")] == [lesson["slug"]]
+        log(hub, lesson=lesson["slug"], source=catalog[0], archive=archived["file_path"])
+        assert client.delete(url).status_code == 400
+        client.delete("/api/specs/" + lesson["slug"]).raise_for_status()
+        assert not lesson_file.exists() and not cli(hub, "catalog", "--kind", "lesson")
+        replay = offline_distill(hub, slug)
+        assert all(r["status"] == "skipped" for r in replay), replay
+        assert sorted(r["claude_session_id"] for r in replay
+                      if r["claude_session_id"] in {"one", "two"} and r.get("idempotent")) == ["one", "two"]
+        assert not cli(hub, "lesson", "list")

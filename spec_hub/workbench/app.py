@@ -23,6 +23,7 @@ from spec_hub.agents import codex
 from spec_hub.agents.settings import EFFORTS, Profile, Settings, binding, latest_threads, load_settings, save_settings
 from spec_hub.intake import IntakeDaemon, IntakeRepository
 from spec_hub.plugins import HookBlockedError, HookDispatcher, PluginRegistry
+from spec_hub.plugins.registry import PluginRollbackError
 from spec_hub.reviews import load_preferences
 from spec_hub.specs import SpecService
 from spec_hub.storage import HubPaths, resolve_paths
@@ -690,7 +691,7 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
                 no_hooks=req.no_hooks if req else False,
                 exclude_from_search=req.exclude_from_search if req else False,
             )
-        except KeyError as exc:
+        except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         after_archive(archived)
         return _with_session(archived)
@@ -1504,7 +1505,11 @@ def create_app(paths: HubPaths | None = None) -> FastAPI:
     def install_plugin(req: PluginInstallReq):
         try:
             return plugins.install(req.source, ref=req.ref, projects=req.projects)
-        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        except PluginRollbackError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail="插件目录或注册表被占用或无写入权限") from exc
+        except (FileNotFoundError, FileExistsError, ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.delete("/api/plugins/{name}")

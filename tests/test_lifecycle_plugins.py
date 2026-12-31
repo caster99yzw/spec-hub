@@ -40,6 +40,177 @@ def _create_plugin(
 
 
 class TestLifecyclePlugins(unittest.TestCase):
+    def test_missing_archive_source_never_marks_done_or_publishes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            service = SpecService(resolve_paths(root / "data"))
+            service.add_project("demo", root)
+            spec = service.new_spec("missing", project_name="demo")
+            Path(spec["file_path"]).rename(root / "withheld.md")
+            before = service.specs.get("missing")
+            for publish in (None, lambda: self.fail("unexpected publication")):
+                with self.assertRaises(FileNotFoundError):
+                    service.archive_spec("missing", publish=publish)
+                self.assertEqual(service.specs.get("missing"), before)
+
+    def test_git_upgrade_preserves_previous_plugin_on_failure(self) -> None:
+        from tests.fakes import FakeGit
+
+        with tempfile.TemporaryDirectory() as td, patch(
+            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+        ):
+            root = Path(td)
+            paths = resolve_paths(root / "data")
+            registry = PluginRegistry(paths)
+            source = _create_plugin(
+                root / "remote.git", name="demo", script_body="old",
+                hooks=[{"event": "after_save", "command": ["{python}", "{plugin_dir}/hook.py"]}],
+            )
+            old = registry.install(str(source), ref="stable")["plugin"]
+            installed = Path(old["path"]) / "hook.py"
+            (source / "hook.py").unlink()
+            with self.assertRaises(FileNotFoundError):
+                registry.install(str(source), ref="invalid")
+            self.assertEqual(installed.read_text(encoding="utf-8"), "old")
+            (source / "hook.py").write_text("new", encoding="utf-8")
+            with patch.object(Path, "replace", side_effect=PermissionError("locked registry")):
+                with self.assertRaises(PermissionError):
+                    registry.install(str(source), ref="new")
+            self.assertEqual(installed.read_text(encoding="utf-8"), "old")
+            self.assertEqual(registry.read()["plugins"], [old])
+            self.assertEqual(PluginRegistry(paths).read()["plugins"], [old])
+            self.assertEqual(list(paths.plugins_dir.iterdir()), [installed.parent])
+
+    def test_blocked_rollback_identifies_the_preserved_backup(self) -> None:
+        from tests.fakes import FakeGit
+
+        rename = Path.rename
+
+        def lock_backup(path, target):
+            if path.name == "previous":
+                raise PermissionError("backup locked")
+            return rename(path, target)
+
+        with tempfile.TemporaryDirectory() as td, patch(
+            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+        ):
+            root = Path(td)
+            paths = resolve_paths(root / "data")
+            registry = PluginRegistry(paths)
+            source = _create_plugin(root / "demo.git", name="demo", hooks=[], script_body="old")
+            registry.install(str(source), ref="stable")
+            original = paths.plugins_file.read_bytes()
+            (source / "hook.py").write_text("new", encoding="utf-8")
+            with patch.object(Path, "rename", lock_backup), patch.object(
+                Path, "replace", side_effect=PermissionError("registry locked")
+            ), self.assertRaisesRegex(RuntimeError, "未能回滚") as error:
+                registry.install(str(source), ref="next")
+            work, = paths.plugins_dir.glob(".staging-*")
+            self.assertIn(f"plugins/{work.name}/previous", str(error.exception))
+            self.assertNotIn(str(root), str(error.exception))
+            self.assertEqual((work / "previous/hook.py").read_text(encoding="utf-8"), "old")
+            self.assertEqual(paths.plugins_file.read_bytes(), original)
+
+    def test_cleanup_failure_keeps_the_installed_version(self) -> None:
+        from tests.fakes import FakeGit
+
+        with tempfile.TemporaryDirectory() as td, patch(
+            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+        ):
+            root = Path(td)
+            paths = resolve_paths(root / "data")
+            registry = PluginRegistry(paths)
+            source = _create_plugin(root / "demo.git", name="demo", hooks=[], script_body="old")
+            registry.install(str(source), ref="stable")
+            (source / "hook.py").write_text("new", encoding="utf-8")
+            with patch("spec_hub.plugins.registry._rmtree_force", side_effect=PermissionError), \
+                    self.assertRaisesRegex(RuntimeError, "已安装.*清理失败") as error:
+                registry.install(str(source), ref="next")
+            work, = paths.plugins_dir.glob(".staging-*")
+            self.assertIn(work.name, str(error.exception))
+            self.assertEqual(PluginRegistry(paths).read()["plugins"][0]["ref"], "next")
+            self.assertEqual((paths.plugins_dir / "demo/hook.py").read_text(encoding="utf-8"), "new")
+
+    def test_git_install_never_replaces_unmanaged_files(self) -> None:
+        from tests.fakes import FakeGit
+
+        with tempfile.TemporaryDirectory() as td, patch(
+            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+        ):
+            root = Path(td)
+            paths = resolve_paths(root / "data")
+            directory = paths.plugins_dir / "demo"
+            directory.mkdir()
+            marker = directory / "keep"
+            marker.write_text("original", encoding="utf-8")
+            for name in ("demo", "../demo", ".staging-test"):
+                with self.subTest(name=name):
+                    source = _create_plugin(root / "remote.git", name=name, hooks=[], script_body="ok")
+                    with self.assertRaises((FileExistsError, ValueError)):
+                        PluginRegistry(paths).install(str(source))
+                    self.assertEqual(marker.read_text(encoding="utf-8"), "original")
+                    self.assertEqual(list(paths.plugins_dir.iterdir()), [directory])
+
+    def test_git_install_retries_registry_and_cleanup_locks(self) -> None:
+        from spec_hub.plugins.registry import _rmtree_force
+        from tests.fakes import FakeGit
+
+        with tempfile.TemporaryDirectory() as td, patch(
+            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+        ):
+            root = Path(td)
+            paths = resolve_paths(root / "data")
+            registry = PluginRegistry(paths)
+            source = _create_plugin(root / "remote.git", name="demo", hooks=[], script_body="old")
+            registry.install(str(source), ref="stable")
+            (source / "hook.py").write_text("new", encoding="utf-8")
+            replace = Path.replace
+            locked = PermissionError("sharing violation")
+            locked.winerror = 32
+
+            def replace_after_lock(path, dest):
+                if swap.call_count == 1:
+                    raise locked
+                return replace(path, dest)
+
+            def cleanup_after_lock(path):
+                if cleanup.call_count == 1:
+                    raise locked
+                return _rmtree_force(path)
+
+            with patch.object(Path, "replace", autospec=True, side_effect=replace_after_lock) as swap, patch(
+                "spec_hub.plugins.registry._rmtree_force", side_effect=cleanup_after_lock,
+            ) as cleanup:
+                registry.install(str(source), ref="new")
+            self.assertEqual(swap.call_count, 2)
+            self.assertEqual(cleanup.call_count, 2)
+            self.assertEqual(PluginRegistry(paths).read()["plugins"][0]["ref"], "new")
+            self.assertEqual(list(paths.plugins_dir.iterdir()), [paths.plugins_dir / "demo"])
+
+    def test_git_clone_retries_transient_windows_rename_lock(self) -> None:
+        from tests.fakes import FakeGit
+
+        rename = Path.rename
+        calls = []
+
+        def locked_once(path, target):
+            calls.append(path)
+            if len(calls) == 1:
+                error = PermissionError("locked checkout")
+                error.winerror = 5
+                raise error
+            return rename(path, target)
+
+        with tempfile.TemporaryDirectory() as td, patch(
+            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+        ), patch.object(Path, "rename", locked_once):
+            root = Path(td)
+            paths = resolve_paths(root / "data")
+            source = _create_plugin(root / "remote.git", name="demo", hooks=[], script_body="ok")
+            PluginRegistry(paths).install(str(source))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(list(paths.plugins_dir.iterdir()), [paths.plugins_dir / "demo"])
+
     def test_local_plugin_project_scope_ext_links_and_clean_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)

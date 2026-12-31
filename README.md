@@ -2,7 +2,7 @@
 
 CLI-First 垂直 Spec 生命周期管理、支持 Claude Code 和 OpenAI Codex 的多会话桌面工作台与声明式生命周期插件系统。
 
-> 仓库版本 **v0.8.0** · 对应工具版本 **v0.8.0** · 版本日期 **2026-12-31**
+> 仓库版本 **v0.9.0** · 对应工具版本 **v0.9.0** · 版本日期 **2026-12-31**
 
 ## 查看仓库与工具版本
 
@@ -15,7 +15,7 @@ CLI-First 垂直 Spec 生命周期管理、支持 Claude Code 和 OpenAI Codex �
 在仓库根目录运行 `spechub version --json` 可供脚本比较两个版本。以下是版本一致时的输出。
 
 ```json
-{"tool_version": "0.8.0", "release_date": "2026-12-31", "repo_version": "0.8.0"}
+{"tool_version": "0.9.0", "release_date": "2026-12-31", "repo_version": "0.9.0"}
 ```
 
 命令只检查当前目录的 `pyproject.toml`。目录中没有该文件或项目名不是 `spec-hub` 时，仓库版本显示为 `N/A`，JSON 中为 `null`。版本不同仍返回成功，脚本应自行比较两个字段。要定位具体源码提交，另用 `git rev-parse --short HEAD`。
@@ -120,7 +120,10 @@ spec-hub/
   - `spechub verify run <slug> --verify <project>:<name> [--changed-projects P1,P2] [--note "..."] [--print-prompt] [--json]`
 - **工程偏好与三域 Review（Spec / Coding / Lesson）**
   - `spechub pref list [--project <name>] [--scope spec|coding|lesson|all] [--json]`
-  - `spechub review prompt <spec|coding|lesson> <slug> [--phase <P1>] [--json]`
+  - `spechub review prompt <spec|coding|lesson> <slug> [--phase <P1>] [--round N] [--series ID] [--json]`
+  - Coding Review 首轮覆盖本阶段，后续仅复核遗留问题、上轮开始以来的变化及受影响路径。测试前说明复用证据、定向检查与理由。仅用户要求、影响扩大无法定向覆盖或基线失效无法局部重建时可全量回归，执行前说明原因。
+  - 工作流自动提供阶段与轮次。手动审查用 `spechub review prompt coding <slug> --phase P1 --round 1 --series demo-01`，同组递增轮次，新一组换 ID。非工作流下省略轮次和组名仅预览。每轮首次读取固定 SQLite 基线，同轮重读不覆盖。Git 忽略文件与外部环境需单独核对。
+  - 回复前运行 `spechub review record <slug> --phase P1 --round 1 --issues "修订路径及遗留问题" --evidence "检查命令、结果及证据路径"`，手动审查附同一 `--series ID`。记录不含凭据。缺失基线或证据时先定向重建。
   - 偏好源码真源位于 `spec_hub/reviews/preferences/pref-*.md`（支持 `spec_hub/reviews/preferences/<project>/*.md` 项目级 overlay）；工作台由单一持久化 `WorkflowStore`（纯函数 Reducer + SQLite 事件流）驱动三域阶段内可见终端自动 Review（默认轮次上限：Spec 2 轮 / Coding 每 Phase 3 轮 / Lesson 2 轮，回复末行输出 `[TASK:passed]` / `[TASK:review]` / `[TASK:escalated]` 驱动状态流转，本轮修改过文件时必须复审，若已达轮次上限则停在 `max_rounds` 等待人工介入，不能自行通过或推进 Phase），跨阶段与修改 Skill/Preference 一律留给 L2 人工确认，左下角「Reviewer 人设」入口专门以 `spec-hub` 为 `cwd` 迭代人设与内置 Prompt/Skill。
 - **生命周期插件**
   - `spechub plugin install <local_dir_or_git_url> [--ref R] [--projects P1,P2]`
@@ -135,6 +138,8 @@ spec-hub/
   - 工作台左下角「接单池」托盘式上弹菜单托管 Daemon 启停、待接单忽略与已接单跳转原生 Spec（不遮挡/切走主工作区）；启动 Daemon 后自动周期拉单并直接取件创建 `draft` Spec、拉起可见终端进入既有起草与 Spec Review 管线（不跨大阶段自动进入编码、不阻塞同项目起草），原生归档/完成 Spec 时单向同步订单为 `done`（严禁自动 `git commit / push / archive`）。
 
 ## 工作台归档与发布
+
+归档前检查登记的源文档。文件已被外部工具移至项目的 `.claude/spec/archive/` 时，尝试按文件名或 slug 找回。两处都缺失时，CLI 返回非零退出码，工作台归档接口返回 404，保留原状态且不发起发布。
 
 开发中的 Spec 完成全部阶段 TODO 后，点击 **归档**。核对弹窗中的 origin 地址和当前分支，选择一种策略。点击 **发布并归档** 即授权本次提交和推送。工作台会为同一项目、分支和远端记住上次使用的策略。
 
@@ -151,6 +156,13 @@ spec-hub/
 发布要求项目根目录就是仓库根目录，origin 有唯一且相同的读写地址，远端支持原子推送。每次任务只接受起始提交或其直接后继的一个新提交，工作区须干净。远端已有分支须位于起始提交或目标提交。发布不强推、不上传 PyPI 或 GitHub Release 附件。测试与构建由 Agent 按项目规范执行并报告，工作台独立检查 Git 状态和远端引用。确认成功后执行正式归档并排队提炼 Lesson。强制归档、自动接单和 `spechub archive <slug>` 不会发起推送。
 
 ## 生命周期 Plugin / Hook 协议
+
+Git 安装先在独立目录验证清单及 Hook 入口，再替换同名的已登记 Git 插件。名称须为单个目录名，不能使用保留的 `.staging-` 前缀。遇到未登记的同名目录时停止安装，请先核对其来源和内容。
+
+Windows 短暂文件锁会自动重试。插件目录或注册表仍被占用或缺少写权限时，安装接口返回 409，CLI 非零退出。
+
+- 提示“未能回滚”时，注册表可能仍指向暂时不可用的目录。保留提示中数据目录下的 `plugins/.staging-…/previous` 旧副本。解除占用并核对注册表和目标目录后再恢复，避免覆盖已有文件。
+- 提示“已安装，但暂存目录清理失败”时，新版本已生效。核对注册表后再清理提示中的暂存目录。
 
 任意外部目录或 Git 仓库含 `plugin.json` 即为标准插件：
 
@@ -228,7 +240,28 @@ git remote get-url --push origin
 3. 在专用环境 `.venv/release-check` 安装 wheel 并执行 `pip check`。离开仓库根目录验证 `--version`，再回到根目录核对工具版本、仓库版本和日期。该环境仅供验包，脚本会重新安装其中的依赖。
 4. 将 wheel、源码包和校验文件 `SHA256SUMS` 放在 `dist/vX.Y.Z/`。仅分发本次成功验证且列在校验文件中的产物。
 
-`-CheckOnly` 仅验证和打包，不创建标签。日常测试只覆盖 `tests/`。涉及工作台、终端或自动流程时，按 [工作台 E2E 规范](verify/workbench-e2e.md) 准备环境并执行 `python -m pytest verify/e2e/ -v`，再启动验包环境的 `spechub.exe ui` 检查页面和 `/api/health`。
+日常只收集 `tests/`。安装 dev 依赖、Playwright 浏览器，使用 Windows、Git、ConPTY 和独立短路径。按 Spec、实际 diff 和调用方从以下入口选场景，同一次命令合并并去重。每次执行前在 PowerShell 设置 `$env:SPECHUB_VERIFY_OUTPUT_DIR = Join-Path $PWD ("outputs/verify/" + [guid]::NewGuid().ToString("N").Substring(0,8))`。
+
+| 入口 | 适用改动 |
+|---|---|
+| [项目与文档](verify/assets-e2e.md) | 登记、移动、检索、TODO |
+| [工作台](verify/workbench-e2e.md) | 终端、Agent 设置、验证页签与隔离 |
+| [审查](verify/workflow-e2e.md) | 人设、三域、回放、经验回流 |
+| [集成](verify/integration-e2e.md) | 插件与接单 |
+| [归档](verify/archive-e2e.md) | 本地同步、Git 发布与恢复 |
+| [环境专项](verify/environment-e2e.md) | 原生 Agent、联网提炼与桌面 |
+
+接单变更按影响面选下面一行。失败、漏跑、关键证据缺失或所需授权不足时停止提交和发布。选跑结论只覆盖所选范围，单测、相关 lint、构建和验包要求照常执行。
+
+```powershell
+python -m pytest verify/e2e/test_intake_e2e.py -v -ra
+python -m pytest verify/e2e/test_intake_e2e.py verify/e2e/test_plugins_e2e.py -v -ra
+python -m pytest verify/e2e/test_intake_e2e.py verify/e2e/test_plugins_e2e.py verify/e2e/test_archive_local_e2e.py -v -ra
+```
+
+明确要求全量、影响面无法界定或发布验收要求时，按 [全量步骤与覆盖索引](verify/e2e/coverage.md) 核对清单、执行 `python -m pytest verify/e2e/ -v -ra` 并单独记录人工专项。联网 Claude 默认跳过，缺环境或跳过不能判全量通过。
+
+`-CheckOnly` 仅验证和打包，不创建标签。涉及工作台、终端或自动流程的发布验收还须在验包后，从源码目录外运行验包环境的 `.venv/release-check/Scripts/spechub.exe --data-dir <隔离目录> ui --port 18763 --no-browser`（使用绝对路径及空闲端口）。保存首页截图、`/api/health` 原文，与 `version --json` 对照版本、日期与数据路径，关闭后检查监听及子进程释放。
 
 ### 3. 正式发布并自动打标签
 
