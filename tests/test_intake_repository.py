@@ -10,10 +10,11 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from spec_hub.cli import main as cli_main
-from spec_hub.intake import IntakeRepository, pull_intake_plugins
-from spec_hub.plugins import HookDispatcher, PluginRegistry
-from spec_hub.specs import SpecService
-from spec_hub.storage import resolve_paths
+from spec_hub.core.intake import IntakeRepository, pull_intake_plugins
+from spec_hub.core.hooks import HookDispatcher
+from spec_hub.core.plugin import PluginRegistry
+from spec_hub.core.spec import SpecService
+from spec_hub.config import resolve_paths
 
 
 def _create_intake_plugin(root: Path, *, name: str, script_body: str) -> Path:
@@ -149,7 +150,7 @@ class TestIntakeRepository(unittest.TestCase):
             service = SpecService(paths)
             proj_dir = tmp / "proj-alpha"
             proj_dir.mkdir()
-            service.add_project("alpha", proj_dir)
+            service.projects.register("alpha", proj_dir)
 
             script = (
                 "import json, sys\n"

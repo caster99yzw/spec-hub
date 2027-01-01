@@ -74,6 +74,15 @@ def workbench_page(live_workbench, browser):
 
 @contextmanager
 def observe_page(page):
+    # Expose diagnostics only to Playwright, using the same module URLs as the page.
+    page.add_init_script("""document.addEventListener("DOMContentLoaded", async () => {
+        const entry = document.querySelector('script[type="module"][src*="/static/app.js"]');
+        if (!entry) return;
+        const version = new URL(entry.src).search;
+        const {state} = await import("/static/core/state.js" + version);
+        const {disposeTerminal} = await import("/static/features/terminal.js" + version);
+        Object.assign(window, {state, disposeTerminal});
+    })""")
     errors = []
     page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
     page.on("pageerror", lambda exc: errors.append(str(exc)))
@@ -129,14 +138,34 @@ def serve_app(app):
 
 
 def record_transcript(instance, client, tab, sid):
-    from spec_hub.workbench.sessions import _claude_project_slug
+    from spec_hub.runtime.claude_transcript import _claude_project_slug, _transcript_path
 
-    transcript = instance.output_dir / "profile/.claude/projects" / _claude_project_slug(tab["cwd"])
-    # The profile path and encoded cwd both include the full evidence directory.
-    if sys.platform == "win32" and len(str(transcript)) >= 248:
-        transcript = Path("\\\\?\\" + str(transcript))
-    transcript.mkdir(parents=True, exist_ok=True)
-    (transcript / f"{sid}.jsonl").write_text('{"type":"user","message":{"content":"probe"}}\n')
+    project = instance.output_dir / "profile/.claude/projects" / _claude_project_slug(tab["cwd"])
+    transcript = _transcript_path(project / f"{sid}.jsonl")
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text('{"type":"user","message":{"content":"probe"}}\n', encoding="utf-8")
     client.post(f"/api/sessions/{tab['session_id']}/hook", json={
         "hook_event_name": "SessionStart", "session_id": sid,
     }).raise_for_status()
+
+
+def run_configured_hook(hub, client, session, *, python=sys.executable, package=None):
+    sid = session["session_id"]
+    probe = hub.data_dir / (sid + ".probe")
+    deadline = time.monotonic() + 5
+    while not probe.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    args = json.loads(probe.read_text("utf-8-sig"))["args"]
+    settings = Path(args[args.index("--settings") + 1])
+    hook = json.loads(settings.read_text("utf-8"))["hooks"]["PermissionRequest"][0]["hooks"][0]
+    package = package or Path(__file__).resolve().parents[2] / "spec_hub"
+    bridge = package / "runtime/hook_bridge.py"
+    assert hook["command"] == f'"{python}" "{bridge}"'
+    subprocess.run(
+        [str(python), str(bridge)], cwd=hub.alpha_root, check=True, timeout=10,
+        input=b'{"hook_event_name":"PermissionRequest","tool_name":"Read"}',
+        env={**os.environ, "SPECHUB_HOOK_URL": f"{hub.base_url}/api/sessions/{sid}/hook"},
+    )
+    current = client.get(f"/api/specs/{hub.spec_slug}").raise_for_status().json()["session"]
+    assert current["session_id"] == sid and current["status"] == "waiting" and current["active_tool"] == "Read"
+    return settings

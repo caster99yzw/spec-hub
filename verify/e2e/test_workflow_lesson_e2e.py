@@ -17,11 +17,12 @@ import time
 from pathlib import Path
 
 import httpx
+import pytest
 
 from workbench_checks import workbench_page
 
-from spec_hub.specs import SpecService
-from spec_hub.storage import resolve_paths
+from spec_hub.core.spec import SpecService
+from spec_hub.config import resolve_paths
 
 
 def _write_transcript(path: Path, records: list[dict]) -> Path:
@@ -60,7 +61,7 @@ def test_lesson_workflow_e2e_two_round_polish_promote_and_discard_empty(live_wor
 
     with httpx.Client(base_url=live_workbench.base_url, timeout=15.0) as client:
         # Path A: Distill -> Round 1 L1 edit -> Round 2 zero-edit [TASK:passed] -> auto-promote to saved
-        les_ok = svc.create_lesson(
+        les_ok = svc.lessons.create(
             project_name="alpha-app",
             title="E2E 两轮 Review 自动升格教训",
             status="draft",
@@ -95,6 +96,19 @@ def test_lesson_workflow_e2e_two_round_polish_promote_and_discard_empty(live_wor
             json={"hook_event_name": "Stop", "session_id": "csid-les-ok", "transcript_path": str(tp_ok)},
         )
         wf_r1 = _wait_workflow(client, slug_ok, expected_task="review", expected_round=1)
+        from chain_checks import check_document_review, log
+        from workbench_checks import cli
+        removed = live_workbench.alpha_root / "removed-review.txt"
+        removed.write_text("before", encoding="utf-8")
+        first = cli(live_workbench, "review", "prompt", "lesson", slug_ok)
+        assert first["scope"]["round"] == 1 and first["scope"]["full_read"]
+        assert "本轮范围为完整复读" in first["prompt"]
+        log(live_workbench, review=first["scope"])
+        removed.unlink()
+        document = client.get(f"/api/specs/{slug_ok}").json()
+        with Path(document["file_path"]).open("a", encoding="utf-8") as file:
+            file.write("\n复核修订\n")
+        (live_workbench.alpha_root / "outside-review.txt").write_text("extra", encoding="utf-8")
         assert wf_r1["wf"] == "L1"
         assert wf_r1["max_rounds"] == 2
 
@@ -121,6 +135,7 @@ def test_lesson_workflow_e2e_two_round_polish_promote_and_discard_empty(live_wor
             json={"hook_event_name": "Stop", "session_id": "csid-les-ok", "transcript_path": str(tp_ok)},
         )
         _wait_workflow(client, slug_ok, expected_task="review", expected_round=2)
+        check_document_review(live_workbench, "lesson", slug_ok)
 
         # Round 2: zero-edit [TASK:passed] -> auto-promoted to saved & sessions locked out
         _write_transcript(
@@ -144,7 +159,7 @@ def test_lesson_workflow_e2e_two_round_polish_promote_and_discard_empty(live_wor
         assert client.post(f"/api/specs/{slug_ok}/session", json={}).status_code == 400
 
         # Path B: Smooth/empty session -> [TASK:escalated] stops cleanly -> physical DELETE discard
-        les_empty = svc.create_lesson(
+        les_empty = svc.lessons.create(
             project_name="alpha-app",
             title="E2E 顺风局空教训",
             status="draft",
@@ -187,16 +202,16 @@ def test_lesson_groups_and_promotion_ui(live_workbench, browser):
 
 
     svc = SpecService(resolve_paths(live_workbench.data_dir))
-    saved_lesson = svc.create_lesson(
+    saved_lesson = svc.lessons.create(
         project_name="alpha-app",
         title="E2E 已沉淀教训",
         status="saved",
         source_spec_slug=live_workbench.spec_slug,
         redlines="- 禁止在单测中直连生产数据目录",
         pitfalls="- 曾导致真实数据被污染",
-        touched_paths=["spec_hub/storage/paths.py"],
+        touched_paths=["spec_hub/database.py"],
     )
-    draft_lesson = svc.create_lesson(
+    draft_lesson = svc.lessons.create(
         project_name="alpha-app",
         title="E2E 提炼中教训",
         status="draft",
@@ -287,6 +302,37 @@ def test_lesson_groups_and_promotion_ui(live_workbench, browser):
             timeout=6_000,
         )
         assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:saved"
+
+
+@pytest.mark.parametrize("action", ["status", "archive"])
+def test_visible_distill_first_request_after_restart(start_workbench, agent_bin, action):
+    from chain_checks import hook, inputs, wait_for
+    from workbench_checks import cli
+
+    with start_workbench("restart", agent_bin=agent_bin) as hub, httpx.Client(base_url=hub.base_url) as client:
+        url = f"/api/specs/{hub.spec_slug}"
+        sid = client.post(url + "/session", json={}).raise_for_status().json()["session_id"]
+        for name in ("first", "second"):
+            path = hub.output_dir / (name + ".jsonl")
+            path.write_text("".join(json.dumps({
+                "type": "user", "message": {"role": "user", "content": name + str(i)}
+            }) + "\n" for i in range(4)), encoding="utf-8")
+            hook(hub, client, sid, "SessionStart", session_id=name, transcript_path=str(path)).raise_for_status()
+
+    with start_workbench("restart", restart=True, agent_bin=agent_bin) as hub, httpx.Client(
+        base_url=hub.base_url
+    ) as client:
+        body = {"status": "done"} if action == "status" else {}
+        client.post(f"{url}/{action}", json=body).raise_for_status()
+        wait_for(lambda: client.get("/api/distiller/status").raise_for_status().json()["active_count"] == 0)
+        drafts = client.get("/api/active-work").raise_for_status().json()["distilling"]
+        assert len(drafts) == 1
+        lesson = client.get("/api/specs/" + drafts[0]["slug"]).raise_for_status().json()
+        lid = lesson["session"]["session_id"]
+        hook(hub, client, lid, "SessionStart").raise_for_status()
+        text = "".join(wait_for(lambda: inputs(hub, lid)))
+        assert "first.jsonl" in text and "second.jsonl" in text
+        assert [row["slug"] for row in cli(hub, "lesson", "list")] == [lesson["slug"]]
 
 
 def test_offline_distill_outcomes(probe_workbench):

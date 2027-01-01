@@ -7,23 +7,28 @@ import io
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
+from spec_hub.runtime.bindings import AgentBindings
+from spec_hub.core.verify import start_managed
 from spec_hub.cli import main as cli_main
-from spec_hub.projects import ProjectRegistry
-from spec_hub.storage import SQLiteStore, resolve_paths
-from spec_hub.verifies import (
-    VERIFY_OUTPUT_DIR_ENV,
+from spec_hub.core.project import ProjectRegistry
+from spec_hub.core.spec import SpecService
+from spec_hub.config import resolve_paths
+from spec_hub.database import SQLiteStore
+from spec_hub.core.verify import parse_verify_ref
+from spec_hub.core.verify_run import VERIFY_OUTPUT_DIR_ENV, prepare_verify_output_dir
+from spec_hub.core.verify_scan import (
     VerifyScanner,
     discover_workspace_repos,
     extract_verify_title,
     list_project_verifies,
-    parse_verify_ref,
-    prepare_verify_output_dir,
 )
-from spec_hub.workbench.prompts import render_verify_case_prompt
+from spec_hub.core.verify import plan_verifications, render_verify_case_prompt
+from spec_hub.core.verify_recovery import VerifyRecovery
 
 
 def _run_json(data_dir: Path, *args: str) -> tuple[int, dict | list]:
@@ -34,6 +39,138 @@ def _run_json(data_dir: Path, *args: str) -> tuple[int, dict | list]:
 
 
 class TestVerifies(unittest.TestCase):
+    def test_recovery_without_workbench_filters_closed_missing_and_live(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            service = SpecService(resolve_paths(root / "hub"))
+            service.projects.register("app", root)
+            spec = service.new_spec("one", project_name="app", no_hooks=True)
+            bindings = AgentBindings(service.store)
+            runtime = Mock(store=service.store)
+            runtime.live_summaries.return_value = [
+                dict(spec_id=spec["id"], mode="verify", thread_id=None, claude_session_id="live")
+            ]
+            recovery = VerifyRecovery(runtime)
+            for sid in ("z", "closed", "gone", "live", "a"):
+                output = root / sid
+                if sid != "gone":
+                    output.mkdir()
+                bindings.record_start(session_id=sid, spec_id=spec["id"], project_id=spec["project_id"],
+                                      mode="verify", label="smoke", cwd=str(root),
+                                      claude_session_id=sid, output_dir=str(output))
+            recovery.mark_session_closed_by_user("closed")
+            with patch("spec_hub.core.verify_recovery.transcript._claude_session_transcript_exists", return_value=True):
+                items = recovery.list_resumable_verify_sessions(spec["id"])
+                self.assertEqual([item["prior_session_id"] for item in items], ["z", "a"])
+                recovery.mark_spec_verify_sessions_closed(spec["id"])
+                self.assertEqual(recovery.list_resumable_verify_sessions(spec["id"]), [])
+            runtime.start_session.assert_not_called()
+
+    def test_closed_replacement_suppresses_stale_recovery_row(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            service = SpecService(resolve_paths(root / "hub"))
+            service.projects.register("app", root)
+            spec = service.new_spec("one", project_name="app", no_hooks=True)
+            bindings = AgentBindings(service.store)
+            runtime = Mock(store=service.store)
+            runtime.live_summaries.return_value = []
+            recovery = VerifyRecovery(runtime)
+            for sid in ("old", "new"):
+                bindings.record_start(session_id=sid, spec_id=spec["id"], project_id=spec["project_id"],
+                                      mode="verify", label="smoke", cwd=str(root),
+                                      claude_session_id="same", output_dir=str(root))
+            recovery.mark_session_closed_by_user("new")
+            with patch("spec_hub.core.verify_recovery.transcript._claude_session_transcript_exists", return_value=True):
+                self.assertEqual(recovery.list_resumable_verify_sessions(spec["id"]), [])
+
+    def test_legacy_recovery_honors_close_per_native_session(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            service = SpecService(resolve_paths(root / "hub"))
+            service.projects.register("app", root)
+            spec = service.new_spec("one", project_name="app", no_hooks=True)
+            bindings = AgentBindings(service.store)
+            runtime = Mock(store=service.store)
+            runtime.live_summaries.return_value = []
+            recovery = VerifyRecovery(runtime)
+            for sid, native in (("old", "same"), ("other", "independent"), ("new", "same")):
+                bindings.record_start(session_id=sid, spec_id=spec["id"], project_id=spec["project_id"],
+                                      mode="verify", label="smoke", cwd=str(root),
+                                      claude_session_id=native, output_dir=None)
+            recovery.mark_session_closed_by_user("new")
+            with patch("spec_hub.core.verify_recovery.transcript._claude_session_transcript_exists", return_value=True):
+                items = recovery.list_resumable_verify_sessions(spec["id"])
+                self.assertEqual([item["prior_session_id"] for item in items], ["other"])
+
+    def test_plan_rejects_ambiguous_workspace_project(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            for group in ("first", "second"):
+                cases = root / ".xbd/repos" / group / ".xbd/repos/lib/verify"
+                cases.mkdir(parents=True)
+                (cases / "smoke.md").write_text("# " + group, encoding="utf-8")
+            service = SpecService(resolve_paths(root / "hub"))
+            service.projects.register("app", root)
+            spec = service.new_spec("one", project_name="app", no_hooks=True)
+            with self.assertRaisesRegex(ValueError, "lib"):
+                plan_verifications(service.projects, spec, [("lib", "smoke")])
+            with self.assertRaisesRegex(ValueError, "lib"):
+                plan_verifications(service.projects, spec, [("app", "smoke")], ["lib"])
+
+    def test_batch_launch_failure_stops_all_started_tabs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "verify").mkdir()
+            (root / "verify/smoke.md").write_text("# Smoke", encoding="utf-8")
+            service = SpecService(resolve_paths(root / "data"))
+            service.projects.register("app", root)
+            spec = service.new_spec("one", project_name="app", no_hooks=True)
+            plans = plan_verifications(service.projects, spec, [("app", "smoke")] * 3)
+            runtime = Mock()
+            runtime.start_session.side_effect = [
+                Mock(session_id="first"), Mock(session_id="second"), FileNotFoundError("missing agent")
+            ]
+            runtime.stop_session.side_effect = [OSError("stop failed"), True]
+            with self.assertLogs("spec_hub.core.verify", level="ERROR"):
+                with self.assertRaisesRegex(FileNotFoundError, "missing agent"):
+                    start_managed(runtime, plans)
+            self.assertEqual(runtime.stop_session.call_args_list, [call("first"), call("second")])
+
+    def test_parallel_output_reservations_in_same_second(self):
+        with tempfile.TemporaryDirectory() as td:
+            def reserve(_):
+                return prepare_verify_output_dir(td, "smoke", timestamp=datetime(2027, 1, 1))
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                paths = list(pool.map(reserve, range(16)))
+            self.assertEqual(len(set(paths)), 16)
+            self.assertTrue(all(path.is_dir() for path in paths))
+            self.assertIn("20270101-000000-smoke-16", {path.name for path in paths})
+
+    def test_plan_workspace_child_without_git_agent_or_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            child = root / ".xbd/repos/lib"
+            for repo in (root, child):
+                (repo / "verify").mkdir(parents=True)
+                (repo / "verify/smoke.md").write_text("# " + repo.name, encoding="utf-8")
+            spec = dict(project="app", project_id=1, project_root_path=str(root), slug="one",
+                        title="Feature", status="in_progress", file_path=str(root / "one.md"))
+            projects = ProjectRegistry(SQLiteStore(resolve_paths(root / "data")))
+            with patch("subprocess.Popen", side_effect=AssertionError("unexpected process")):
+                plans = plan_verifications(projects, spec, [("app", "smoke"), ("lib", "smoke.md")],
+                                           ["lib,app", "lib"], "check")
+                previews = [plan.preview() for plan in plans]
+                with self.assertRaises(FileNotFoundError):
+                    plan_verifications(projects, spec, [("app", "smoke"), ("lib", "missing")])
+            self.assertEqual([p["cwd"] for p in previews], [str(root), str(child)])
+            self.assertEqual([p["name"] for p in previews[1]["changed_projects"]], ["lib", "app"])
+            for repo, preview in zip((root, child), previews, strict=True):
+                self.assertEqual(preview["verify"]["title"], repo.name)
+                self.assertIn(preview["report_path"], preview["prompt"])
+                self.assertFalse((repo / "outputs").exists())
+
     def test_list_project_verifies_parses_titles_filters_entries_and_handles_missing_dir(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
@@ -317,7 +454,7 @@ class TestVerifies(unittest.TestCase):
                 launched.append((cwd, initial_prompt, extra_env))
                 return 0
 
-            with patch("spec_hub.cli._launch_agent_cli", fake_launch):
+            with patch("spec_hub.cli.verifies._launch_agent_cli", fake_launch):
                 code = cli_main(
                     [
                         "--data-dir",
@@ -368,7 +505,7 @@ class TestVerifies(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
             fake_git = FakeGit()
-            with patch("spec_hub.verifies.scanner._run_git", fake_git.run_scanner_git):
+            with patch("spec_hub.core.verify_scan._run_git", fake_git.run_scanner_git):
                 root = tmp_path / "main-app"
                 xbd_sub = root / ".xbd" / "repos" / "sub-engine"
                 nested_submod = xbd_sub / "thirdparty" / "leaf-mod"

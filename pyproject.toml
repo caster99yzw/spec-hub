@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spec-hub"
-version = "0.9.0"
+version = "0.10.0"
 description = "CLI-First vertical Spec lifecycle manager, Claude Code and Codex workbench, and lifecycle plugin system"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -30,23 +30,28 @@ dev = [
 spechub = "spec_hub.cli:main"
 
 [project.gui-scripts]
-spechub-desktop = "spec_hub.workbench.desktop:launch_desktop"
+spechub-desktop = "spec_hub.runtime.desktop:launch_desktop"
+
+[tool.setuptools]
+include-package-data = false
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["spec_hub*"]
+include = ["spec_hub", "spec_hub.*", "spec_hub_web"]
+namespaces = false
 
 [tool.setuptools.package-data]
-"spec_hub.archives" = ["*.md"]
-"spec_hub.reviews" = [
-    "preferences/*.md",
-    "preferences/*/*.md",
+"spec_hub" = [
+    "assets/archive.md",
+    "assets/prompts/*.md",
+    "assets/preferences/*.md",
+    "assets/preferences/*/*.md",
 ]
-"spec_hub.workbench" = [
-    "prompts/*.md",
-    "static/*",
-    "static/vendor/xterm/*",
-    "static/vendor/marked/*",
+"spec_hub_web" = [
+    "*.html", "*.js", "*.css", "*.ico",
+    "core/*.js", "features/*.js",
+    "vendor/xterm/*",
+    "vendor/marked/*",
 ]
 
 [tool.pytest.ini_options]

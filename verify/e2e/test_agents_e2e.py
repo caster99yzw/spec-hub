@@ -9,9 +9,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
-from spec_hub.agents import codex
-from spec_hub.storage import resolve_paths
-from spec_hub.workbench import create_app
+from spec_hub.runtime import codex_models as codex
+from spec_hub.runtime.codex import executable
+from spec_hub.config import resolve_paths
+from spec_hub.app import create_app
 from tests.fakes import FakeRpc
 from chain_checks import wait_for
 from workbench_checks import agent_page, serve_app
@@ -116,7 +117,7 @@ def local_provider(native_project, workbench_output_dir, monkeypatch):
     worker.start()
     try:
         _configure_provider(workbench_output_dir, monkeypatch, s.server_port)
-        binary = codex.executable(shutil.which("codex"))
+        binary = executable(shutil.which("codex"))
         version = subprocess.check_output([binary, "--version"], text=True, timeout=10).strip()
         _record(workbench_output_dir, version=version)
         yield s
@@ -161,7 +162,7 @@ def test_unavailable_model(native_project, workbench_output_dir, monkeypatch, lo
         model = json.loads(local_provider.requests[0])["model"]
         _record(workbench_output_dir, source="loopback HTTP 400", model=model, error="model_not_found")
         assert model == "gpt-5.2"
-        wait_for(lambda: "ModelUnavailable" in live.snapshot_since(0)[0])
+        wait_for(lambda: "ModelUnavailable" in live.terminal.stream.snapshot_since(0)[0])
         wait_for(lambda: live.prompt_submit_count == 1 and live.status == "idle")
         turns = _completed_turns(workbench_output_dir, live)
         _record(workbench_output_dir, diagnostic="ModelUnavailable", completed=turns)
@@ -172,7 +173,7 @@ def test_agent_settings_and_codex_terminal(native_project, browser, workbench_ou
     monkeypatch.delenv("SPECHUB_PTY_CMD", raising=False)
     monkeypatch.setattr(codex, "Rpc", FakeRpc)
     app = create_app(resolve_paths(workbench_output_dir / "agents-data"))
-    app.state.service.add_project("demo", str(native_project))
+    app.state.service.projects.register("demo", str(native_project))
     with agent_page(app, browser) as page:
         page.click("#btn-create-spec")
         page.get_by_label("本次会话 Agent", exact=True).select_option("codex")
@@ -253,7 +254,7 @@ def test_agent_settings_and_codex_terminal(native_project, browser, workbench_ou
             _record(workbench_output_dir, source_id=link["claude_session_id"], status=link["distill_status"],
                     lesson_id=link.get("lesson_id"), error=link.get("distill_error"))
             assert link["distill_status"] == "done"
-            lesson, = app.state.service.list_lessons(project="demo")
+            lesson, = app.state.service.lessons.list_all(project="demo")
             assert lesson["source_spec_id"] == live.spec_id and lesson["source_session_id"] == link["claude_session_id"]
             assert lesson["id"] == link["lesson_id"] and Path(lesson["file_path"]).is_file()
             review = f"spechub review prompt lesson {lesson['slug']}".encode()

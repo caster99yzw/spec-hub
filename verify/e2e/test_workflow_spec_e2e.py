@@ -170,6 +170,19 @@ def test_spec_workflow_e2e_no_premature_review_escalation_rearm_and_pass(live_wo
             json={"hook_event_name": "Stop", "session_id": "csid-spec-e2e", "transcript_path": str(tp)},
         )
         _wait_workflow(client, slug, expected_task="review", expected_round=1)
+        from chain_checks import check_document_review, log
+        from workbench_checks import cli
+        removed = live_workbench.alpha_root / "removed-review.txt"
+        removed.write_text("before", encoding="utf-8")
+        first = cli(live_workbench, "review", "prompt", "spec", slug)
+        assert first["scope"]["round"] == 1 and first["scope"]["full_read"]
+        assert "本轮范围为完整复读" in first["prompt"]
+        log(live_workbench, review=first["scope"])
+        removed.unlink()
+        document = client.get(f"/api/specs/{slug}").json()
+        with Path(document["file_path"]).open("a", encoding="utf-8") as file:
+            file.write("\n复核修订\n")
+        (live_workbench.alpha_root / "outside-review.txt").write_text("extra", encoding="utf-8")
 
         # Round 1 edits doc and tries to self-pass -> gate rejects self-pass and advances to round 2/2
         _write_transcript(
@@ -194,6 +207,7 @@ def test_spec_workflow_e2e_no_premature_review_escalation_rearm_and_pass(live_wo
             json={"hook_event_name": "Stop", "session_id": "csid-spec-e2e", "transcript_path": str(tp)},
         )
         wf_r2 = _wait_workflow(client, slug, expected_task="review", expected_round=2)
+        check_document_review(live_workbench, "spec", slug)
         assert "驳回自判" in wf_r2["gate_reason"]
 
         # Round 2 zero-edit [TASK:passed] -> S1/passed
@@ -204,7 +218,7 @@ def test_spec_workflow_e2e_no_premature_review_escalation_rearm_and_pass(live_wo
                 {
                     "type": "assistant",
                     "uuid": "sa-6",
-                    "message": {"role": "assistant", "content": "通读确认零缺陷。\n[TASK:passed]"},
+                    "message": {"role": "assistant", "content": "复核确认零缺陷。\n[TASK:passed]"},
                 },
             ],
         )

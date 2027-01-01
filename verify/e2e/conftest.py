@@ -11,8 +11,6 @@ import sys
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
-from functools import partial
 from pathlib import Path
 from typing import Iterator
 
@@ -62,8 +60,8 @@ def output_root() -> Path:
     if env_dir:
         out = Path(env_dir).expanduser().resolve()
     else:
-        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-        out = (REPO_ROOT / "outputs" / "verify" / f"{ts}-workbench-e2e").resolve()
+        # A transcript path embeds the absolute project path a second time on Windows.
+        out = (REPO_ROOT / "outputs" / "verify" / uuid.uuid4().hex[:8]).resolve()
     if out.is_relative_to((REPO_ROOT / "data").resolve()):
         raise ValueError("Verify output cannot be inside the live data directory")
     out.mkdir(parents=True, exist_ok=True)
@@ -185,7 +183,7 @@ def _seed_data(base_url, alpha_root, unrelated_root):
 
 @contextmanager
 def workbench(
-    workbench_output_dir: Path, *, restart=False, port=None, agent_bin=None, app_root=REPO_ROOT,
+    workbench_output_dir: Path, *, restart=False, port=None, agent_bin=None, app_root=REPO_ROOT, launcher=None,
 ) -> Iterator[LiveWorkbench]:
     data_dir = workbench_output_dir / "data"
     screenshots_dir = workbench_output_dir / "screenshots"
@@ -218,7 +216,7 @@ def workbench(
         env.pop("SPECHUB_PTY_CMD")
         env["PATH"] = str(agent_bin) + os.pathsep + env["PATH"]
         assert Path(shutil.which("claude", path=env["PATH"])).resolve() == agent_bin / "claude.exe"
-    with serve(app_root, workbench_output_dir, port, env) as pid:
+    with serve(app_root, workbench_output_dir, port, env, launcher=launcher) as pid:
         if not restart:
             _seed_data(base_url, alpha_root, unrelated_root)
         yield LiveWorkbench(
@@ -255,19 +253,6 @@ def agent_bin(workbench_output_dir):
 
 
 @pytest.fixture
-def isolated_distill_env(monkeypatch, workbench_output_dir, isolate_environment):
-    """Prevent headless Claude from reloading Windows user credentials from HKCU."""
-    from spec_hub.workbench import distiller
-
-    build_env = partial(
-        distiller._build_headless_claude_env,
-        base_env=os.environ,
-        home_dir=workbench_output_dir / "profile",
-    )
-    monkeypatch.setattr(distiller, "_build_headless_claude_env", build_env)
-
-
-@pytest.fixture
 def native_project(tmp_path):
     """Native trust applies to the enclosing Git root, including for nested paths."""
     project = tmp_path.resolve() / "native-project"
@@ -293,7 +278,8 @@ def reviewer_workbench(workbench_output_dir, agent_bin):
     # Reviewer derives its cwd from the imported package, independently of --data-dir.
     root = workbench_output_dir / "reviewer-repo"
     _init_git_repo(root, {"README.md": "# Isolated Reviewer workspace\n"})
-    shutil.copytree(REPO_ROOT / "spec_hub", root / "spec_hub", ignore=shutil.ignore_patterns("__pycache__"))
+    for folder in ("spec_hub", "spec_hub_web"):
+        shutil.copytree(REPO_ROOT / folder, root / folder, ignore=shutil.ignore_patterns("__pycache__"))
     with workbench(workbench_output_dir, agent_bin=agent_bin, app_root=root) as hub:
         profile = httpx.get(hub.base_url + "/api/reviewer/profile").raise_for_status().json()
         assert Path(profile["repo_root"]).resolve() == root

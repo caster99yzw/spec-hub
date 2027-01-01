@@ -213,7 +213,7 @@ class TestSpecLifecycle(unittest.TestCase):
             assert code == 0 and same["project"] == "proj-b"
 
     def test_parse_phase_headings_with_annotations_and_space_separators(self) -> None:
-        from spec_hub.specs.document import parse_spec_text
+        from spec_hub.core.document import parse_spec_text
 
         md = (
             "# Multi-Phase Spec\n\n"

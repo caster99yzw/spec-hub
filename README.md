@@ -2,7 +2,7 @@
 
 CLI-First 垂直 Spec 生命周期管理、支持 Claude Code 和 OpenAI Codex 的多会话桌面工作台与声明式生命周期插件系统。
 
-> 仓库版本 **v0.9.0** · 对应工具版本 **v0.9.0** · 版本日期 **2026-12-31**
+> 仓库版本 **v0.10.0** · 对应工具版本 **v0.10.0** · 版本日期 **2027-01-01**
 
 ## 查看仓库与工具版本
 
@@ -15,7 +15,7 @@ CLI-First 垂直 Spec 生命周期管理、支持 Claude Code 和 OpenAI Codex �
 在仓库根目录运行 `spechub version --json` 可供脚本比较两个版本。以下是版本一致时的输出。
 
 ```json
-{"tool_version": "0.9.0", "release_date": "2026-12-31", "repo_version": "0.9.0"}
+{"tool_version": "0.10.0", "release_date": "2027-01-01", "repo_version": "0.10.0"}
 ```
 
 命令只检查当前目录的 `pyproject.toml`。目录中没有该文件或项目名不是 `spec-hub` 时，仓库版本显示为 `N/A`，JSON 中为 `null`。版本不同仍返回成功，脚本应自行比较两个字段。要定位具体源码提交，另用 `git rev-parse --short HEAD`。
@@ -61,7 +61,8 @@ spechub install-shortcut  # 可选，生成桌面快捷方式
 
 - **恢复或切换**。工作台恢复时使用该工作目录和会话类型最近保存的绑定。Claude 用原会话 UUID，Codex 用线程 ID。要换 Agent，先结束主会话，再点 **新主会话**。旧记录保留，新的 Agent 不会获得旧会话的原生上下文。Chat 和语义增强页签每次新建。
 - **终端操作**。直接在 Claude Code 或 Codex 终端输入，使用原生快捷键、斜杠命令和审批界面。首次使用请按 CLI 提示登录并确认项目权限。Codex 可用 `/model` 切换当前会话模型。工作台只在读取模型列表时调用 `codex app-server`。
-- **自动 Review**。Claude 通过 Hooks、Codex 通过本地会话日志（`CODEX_HOME/sessions`，默认 `~/.codex/sessions`）识别回合结束。请保持同一线程，使用工作台新建或恢复会话。禁用日志或在终端内切换线程会影响自动 Review 和恢复。
+- **阶段派发**。保存只定稿。“开始执行”和阶段栏使用同一个派发操作，优先使用空闲主会话。已有派发记录时请先核对终端输入，再决定是否重新执行。审查、升级、轮次耗尽和中断期间请在原会话处理，重连不会补发。
+- **自动 Review**。Claude 通过 Hooks、Codex 通过本地会话日志（`CODEX_HOME/sessions`，默认 `~/.codex/sessions`）识别回合结束。工作台会忽略转录路径指向 `.claude/projects` 下其他项目的 Claude Hook。请保持同一线程，使用工作台新建或恢复会话。禁用日志或在终端内切换线程会影响自动 Review 和恢复。
 - **数据与兼容性**。设置和绑定保存在当前数据目录的 SQLite 中，Codex 提炼直接读取 CLI 的本地会话记录，不改动 CLI 全局配置。未保存设置时，有 Claude 历史或已安装 Claude 的环境优先使用 Claude，仅检测到 Codex 的新环境默认用 Codex。已有 Claude 会话可继续恢复。缺少原 CLI 时需重新安装或显式新建会话。
 - **接口**。`GET /api/agents` 返回 CLI 检测结果和设置，`PUT /api/agents` 接收完整的 `settings` 对象，`GET /api/agents/codex/models` 读取本机模型目录。设置只保存 Agent、模型和 Effort，不保存登录凭据。
 
@@ -69,26 +70,32 @@ spechub install-shortcut  # 可选，生成桌面快捷方式
 
 ```text
 spec-hub/
+├── spec_hub_web/  # 浏览器入口、样式与图标
+│   ├── core/      # HTTP、WebSocket、共享选择状态与页面工具
+│   ├── features/  # 工作区、终端、刷新调度与业务模块
+│   └── vendor/    # 离线 xterm.js 和 marked
 ├── spec_hub/
-│   ├── agents/       # 会话配置、Codex 会话跟踪与模型发现
-│   ├── archives/     # 归档任务、发布规范、标签和远端校验
-│   ├── projects/     # 项目工作区注册、删除与存量 .claude/spec/ 导入
-│   ├── specs/        # Spec Markdown 文档解析/规范化写回、FTS5 检索仓储与生命周期服务
-│   ├── workflow/     # 单一状态源 WorkflowStore（纯函数 Reducer + SQLite 事件流回放 + 三域轮次预算）
-│   ├── reviews/      # 工程偏好源码真源（spec_hub/reviews/preferences/）、项目 overlay 与作用域过滤
-│   ├── verifies/     # 仓库级常驻 verify/*.md 扫描、递归子仓 Git Diff 检测与产物目录管理
-│   ├── workbench/    # 127.0.0.1 双栏工作台、pywebview 桌面壳、多页签 ConPTY 会话、L1 自动 Review 闭环与离线静态资源
-│   ├── plugins/      # 声明式 plugin.json 清单、插件安装/卸载/作用域与生命周期 Hook 调度
-│   ├── intake/       # 极简 SQLite 接单池与工作台托管自动接单 Daemon（Pull-Only 插件解耦）
-│   ├── storage/      # data/ 目录解析与 SQLite + FTS5 trigram 迁移管理
-│   └── cli.py        # 全局 CLI `spechub`（全命令支持 `--json`）
+│   ├── app.py        # 创建工作台，装配服务、API、静态资源和进程生命周期
+│   ├── config.py     # 数据路径、环境覆盖和内置资产位置
+│   ├── database.py   # SQLite 连接、迁移与 FTS5 索引
+│   ├── cli/          # spechub 和 python -m spec_hub.cli 共用命令入口
+│   ├── api/          # HTTP 请求、响应及终端 WebSocket
+│   ├── core/         # 项目、文档、工作流、审查、验证、提炼、接单、插件与归档
+│   ├── runtime/      # 会话、PTY、Claude、Codex、Git 和桌面窗口
+│   └── assets/       # prompts/、preferences/ 与 archive.md
 ├── scripts/          # Windows editable 安装、发布检查和构建
 ├── tests/            # 单元测试（快速、逻辑正确，使用进程内 FakeGit / FakePtyProcess）
 ├── verify/           # Spec Hub 自身常驻 E2E 验证规范与 Playwright + ConPTY 脚本（日常 pytest 不执行）
 └── data/             # 运行期数据（.gitignore 排除，不污染核心源码）
 ```
 
-## CLI-First 确定性原语（所有命令支持 `--json`）
+命令行和 HTTP 路由共用 core 中的业务操作。工作流决策只读取状态与事件，由 workflow_actions 执行会话操作。runtime 不导入业务模块，插件提供的会话环境由 app.py 注入。桌面入口按需创建工作台，普通 CLI 命令不会加载 Web 服务或启动后台线程。
+
+工作台工厂为 `spec_hub.app.create_app`。修改桌面入口后须在对应 Python 环境重新安装并重启工作台。子会话继承 `SPECHUB_DATA_DIR` 和 `SPECHUB_PREFERENCES_DIR`，使用内置偏好时应指向当前安装的 `spec_hub/assets/preferences`。若父会话传入的包内目录及其一级项目目录均无偏好 Markdown 文件，子进程使用当前内置偏好。包外自定义目录可通过 `spechub pref list --json` 检查加载结果。
+
+## CLI-First 确定性原语
+
+`spechub` 和 `python -m spec_hub.cli` 共用参数、输出和退出码。普通命令无需加载工作台。除 `ui` 和 `desktop` 外，以下子命令支持 `--json`。
 
 - **版本查询** — `spechub version [--json]`，简短输出用 `spechub --version`
 - **项目管理**
@@ -100,6 +107,11 @@ spec-hub/
   - `spechub search <query> [--project P] [--status S] [--limit N] [--json]`
   - `spechub list [--project P] [--status S] [--json]`
   - `spechub show <slug> [--json]`
+  - `spechub catalog [--kind all|spec|lesson] [--project P] [--query Q] [--path PATH] [--compact]`
+- **会话与 Lesson**
+  - `spechub sessions <slug>`
+  - `spechub lesson list [--project P] [--status S]` / `spechub lesson show <ref> [--no-content]`
+  - `spechub lesson distill <slug> [--session ID] [--force]` 执行后台提炼，`--json` 仅改变输出格式
 - **阶段与 TODO**
   - `spechub phases <slug> [--json]`
   - `spechub todo check|uncheck <slug> <phase> <index>`
@@ -118,13 +130,16 @@ spec-hub/
 - **仓库级常驻验证（Verify）**
   - `spechub verify list [--project P1,P2] [--json]`
   - `spechub verify run <slug> --verify <project>:<name> [--changed-projects P1,P2] [--note "..."] [--print-prompt] [--json]`
+  - CLI 和工作台按当前 Spec 所属工作区解析案例和变更项目，支持未单独登记的 `.xbd/repos/*` 和 `.gitmodules` 子仓，工作区外按登记名称查找。若所选名称在工作区内对应多个仓库，整批请求会在启动前被拒绝。未指定变更项目时默认使用 Spec 所属项目。
+  - `--print-prompt` 或 `--json` 只预览，不分配目录或启动 Agent。实启时在目标仓的 `outputs/verify/` 下独占本次目录，通过 `SPECHUB_VERIFY_OUTPUT_DIR` 传给 Agent，报告写入 `report.md`。CLI 直接执行不登记页签。工作台托管运行另存 `terminal.log`，主动关闭后不再恢复。Stop 放行不代表验证通过。
 - **工程偏好与三域 Review（Spec / Coding / Lesson）**
   - `spechub pref list [--project <name>] [--scope spec|coding|lesson|all] [--json]`
   - `spechub review prompt <spec|coding|lesson> <slug> [--phase <P1>] [--round N] [--series ID] [--json]`
-  - Coding Review 首轮覆盖本阶段，后续仅复核遗留问题、上轮开始以来的变化及受影响路径。测试前说明复用证据、定向检查与理由。仅用户要求、影响扩大无法定向覆盖或基线失效无法局部重建时可全量回归，执行前说明原因。
+  - Spec 和 Lesson 首轮通读，Coding 首轮覆盖本阶段。三域工作流复审仅在同一主会话、原生线程和基线均可核实时复用未变材料，复核遗留问题、上轮开始以来的变化及受影响路径。会话或线程变化、README（含子目录）、偏好、模板或历史材料变化，以及无法还原差异时完整复读，轮次预算不重置。Spec 和 Lesson 脱离工作流时按全面审查处理。
+  - Coding Review 测试前说明复用证据、定向检查与理由。仅用户要求、影响扩大无法定向覆盖或基线失效无法局部重建时可全量回归，执行前说明原因。
   - 工作流自动提供阶段与轮次。手动审查用 `spechub review prompt coding <slug> --phase P1 --round 1 --series demo-01`，同组递增轮次，新一组换 ID。非工作流下省略轮次和组名仅预览。每轮首次读取固定 SQLite 基线，同轮重读不覆盖。Git 忽略文件与外部环境需单独核对。
   - 回复前运行 `spechub review record <slug> --phase P1 --round 1 --issues "修订路径及遗留问题" --evidence "检查命令、结果及证据路径"`，手动审查附同一 `--series ID`。记录不含凭据。缺失基线或证据时先定向重建。
-  - 偏好源码真源位于 `spec_hub/reviews/preferences/pref-*.md`（支持 `spec_hub/reviews/preferences/<project>/*.md` 项目级 overlay）；工作台由单一持久化 `WorkflowStore`（纯函数 Reducer + SQLite 事件流）驱动三域阶段内可见终端自动 Review（默认轮次上限：Spec 2 轮 / Coding 每 Phase 3 轮 / Lesson 2 轮，回复末行输出 `[TASK:passed]` / `[TASK:review]` / `[TASK:escalated]` 驱动状态流转，本轮修改过文件时必须复审，若已达轮次上限则停在 `max_rounds` 等待人工介入，不能自行通过或推进 Phase），跨阶段与修改 Skill/Preference 一律留给 L2 人工确认，左下角「Reviewer 人设」入口专门以 `spec-hub` 为 `cwd` 迭代人设与内置 Prompt/Skill。
+  - 偏好源码真源位于 `spec_hub/assets/preferences/pref-*.md`（支持 `spec_hub/assets/preferences/<project>/*.md` 项目级 overlay）；工作台由单一持久化 `WorkflowStore`（纯函数 Reducer + SQLite 事件流）驱动三域阶段内可见终端自动 Review（默认轮次上限：Spec 2 轮 / Coding 每 Phase 3 轮 / Lesson 2 轮，回复末行输出 `[TASK:passed]` / `[TASK:review]` / `[TASK:escalated]` 驱动状态流转，本轮修改过文件时必须复审，若已达轮次上限则停在 `max_rounds` 等待人工介入，不能自行通过或推进 Phase），跨阶段与修改 Skill/Preference 一律留给 L2 人工确认，左下角「Reviewer 人设」入口专门以 `spec-hub` 为 `cwd` 迭代人设与内置 Prompt/Skill。
 - **生命周期插件**
   - `spechub plugin install <local_dir_or_git_url> [--ref R] [--projects P1,P2]`
   - `spechub plugin uninstall <name>`
@@ -149,7 +164,7 @@ spec-hub/
 | 提交并推送 | 审查、测试、提交并推送当前分支，跳过版本发布与标签 |
 | 仅归档 | 保留原归档操作，适用于非 Git 项目或不需要推送的交付 |
 
-**归档中** 是后台任务分组。可切换到其他 Spec 继续工作，保持工作台运行即可。打开原 Spec 的「归档」终端可查看审查、测试、构建结果及权限请求。归档 Agent 读取 Spec 和可用的开发记录、工作流、Review、Verify 路径。可在 **Agent 设置 → 按会话类型覆盖默认设置 → Archive 归档** 选择模型和 Effort。通用规则见 [归档执行规范](spec_hub/archives/archive.md)，项目补充要求可写入数据目录下的 `archives/<项目名>.md`。
+**归档中** 是后台任务分组。可切换到其他 Spec 继续工作，保持工作台运行即可。打开原 Spec 的「归档」终端可查看审查、测试、构建结果及权限请求。归档 Agent 读取 Spec 和可用的开发记录、工作流、Review、Verify 路径。可在 **Agent 设置 → 按会话类型覆盖默认设置 → Archive 归档** 选择模型和 Effort。通用规则见 [归档执行规范](spec_hub/assets/archive.md)，项目补充要求可写入数据目录下的 `archives/<项目名>.md`。
 
 **失败恢复**。审核、构建、推送或远端核验失败时，Spec 保持开发中，侧栏显示「等待处理」。修复后点 **继续归档**。已记录审核通过的提交时直接复核并重试发布，不重复提交或覆盖标签。中断后首次打开工作台会保留任务，须手动继续。Git 推送和本地归档不能跨系统回滚，若推送成功后本地归档失败，重试会先检查远端是否已一致。
 
@@ -190,7 +205,7 @@ Windows 短暂文件锁会自动重试。插件目录或注册表仍被占用或
 
 ## 开发与交付约定
 
-- **前端缓存版本同步**：改动 `spec_hub/workbench/static/` 下的 `app.js` 或 `style.css` 时，必须同步递增 `index.html` 中对应的 `?v=` 查询参数。
+- **前端缓存版本同步**：修改 `spec_hub_web/` 下的 JavaScript 时，同步递增 `index.html` 中 `app.js` 与所有本地模块 import 的 `?v=`，确保同一个模块只加载一个版本。修改 `style.css` 时单独递增其入口版本。
 - **生命周期状态单一收口**：涉及 `specs.status` 与工作流状态联动的变更（如 `set_status`、`archive_spec`）必须统一收口在 `SpecService` 内，确保 CLI 与 Web 双入口行为一致。
 - **自动化推进边界**：阶段内 L1 自检返工默认在可见终端自动闭环；严禁未经人工确认跨大阶段自动推进（如 `draft -> saved -> in_progress`）。
 
@@ -235,7 +250,7 @@ git remote get-url --push origin
 
 [发布脚本](scripts/release.ps1) 默认使用当前 Python，也接受 `-Python` 参数。脚本依次执行以下检查，任一步失败即停止。
 
-1. 运行 `python -m pytest -q -rs`，核对源码、包配置和 README 版本。检查跳过的用例是否影响本次发布。
+1. 运行 `python -m pytest -q -rs`，核对源码、包配置和 README 版本。再单独运行 [隔离发布验证](verify/archive-e2e.md) 中的 `TestArchiveRelease`，仅使用临时工作仓和本地裸仓。检查跳过的用例是否影响本次发布。
 2. 运行 `python -m build`，生成源码包和 wheel。
 3. 在专用环境 `.venv/release-check` 安装 wheel 并执行 `pip check`。离开仓库根目录验证 `--version`，再回到根目录核对工具版本、仓库版本和日期。该环境仅供验包，脚本会重新安装其中的依赖。
 4. 将 wheel、源码包和校验文件 `SHA256SUMS` 放在 `dist/vX.Y.Z/`。仅分发本次成功验证且列在校验文件中的产物。
@@ -249,7 +264,7 @@ git remote get-url --push origin
 | [审查](verify/workflow-e2e.md) | 人设、三域、回放、经验回流 |
 | [集成](verify/integration-e2e.md) | 插件与接单 |
 | [归档](verify/archive-e2e.md) | 本地同步、Git 发布与恢复 |
-| [环境专项](verify/environment-e2e.md) | 原生 Agent、联网提炼与桌面 |
+| [环境专项](verify/environment-e2e.md) | 本地 Agent 模拟响应与桌面 |
 
 接单变更按影响面选下面一行。失败、漏跑、关键证据缺失或所需授权不足时停止提交和发布。选跑结论只覆盖所选范围，单测、相关 lint、构建和验包要求照常执行。
 
@@ -259,9 +274,11 @@ python -m pytest verify/e2e/test_intake_e2e.py verify/e2e/test_plugins_e2e.py -v
 python -m pytest verify/e2e/test_intake_e2e.py verify/e2e/test_plugins_e2e.py verify/e2e/test_archive_local_e2e.py -v -ra
 ```
 
-明确要求全量、影响面无法界定或发布验收要求时，按 [全量步骤与覆盖索引](verify/e2e/coverage.md) 核对清单、执行 `python -m pytest verify/e2e/ -v -ra` 并单独记录人工专项。联网 Claude 默认跳过，缺环境或跳过不能判全量通过。
+明确要求全量、影响面无法界定或发布验收要求时，按 [全量步骤与覆盖索引](verify/e2e/coverage.md) 核对清单、执行 `python -m pytest verify/e2e/ -v -ra` 并单独记录人工专项。Agent 用例使用隔离配置和本地模拟响应，无需登录或调用在线模型。全量通过要求零失败、零跳过。
 
 `-CheckOnly` 仅验证和打包，不创建标签。涉及工作台、终端或自动流程的发布验收还须在验包后，从源码目录外运行验包环境的 `.venv/release-check/Scripts/spechub.exe --data-dir <隔离目录> ui --port 18763 --no-browser`（使用绝对路径及空闲端口）。保存首页截图、`/api/health` 原文，与 `version --json` 对照版本、日期与数据路径，关闭后检查监听及子进程释放。
+
+Windows 可在构建后运行 `.venv/Scripts/python -m pytest verify/e2e/check_wheel.py -v`，使用仓外临时工作目录、Chromium 和本地 Agent 探针检查验包环境的工作台、模板及新建与恢复会话的 Hook。该检查需要 E2E 依赖，须显式指定文件。
 
 ### 3. 正式发布并自动打标签
 

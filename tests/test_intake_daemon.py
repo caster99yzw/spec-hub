@@ -9,12 +9,16 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from spec_hub.intake import IntakeDaemon, IntakeRepository
-from spec_hub.plugins import HookDispatcher, PluginRegistry
-from spec_hub.specs import SpecService
-from spec_hub.storage import resolve_paths
-from spec_hub.workbench.app import DRAFT_SYSTEM_GUARD, create_app
-from spec_hub.workflow import WorkflowEngine, WorkflowEvent, WorkflowStore
+from spec_hub.core.intake import IntakeDaemon, IntakeRepository
+from spec_hub.core.hooks import HookDispatcher
+from spec_hub.core.plugin import PluginRegistry
+from spec_hub.core.spec import SpecService
+from spec_hub.config import resolve_paths
+from spec_hub.core.draft import DRAFT_SYSTEM_GUARD, Drafting
+from spec_hub.app import create_app
+from spec_hub.core.workflow_actions import WorkflowCoordinator
+from spec_hub.core.workflow import WorkflowEvent
+from spec_hub.core.workflow_store import WorkflowStore
 
 
 class _FakeSession:
@@ -42,7 +46,7 @@ class _FakeSession:
     def compute_live_status(self) -> str:
         return self.status
 
-    def _broadcast(self, msg: dict) -> None:
+    def publish(self, msg: dict) -> None:
         self.broadcasts.append(msg)
 
     def to_summary(self) -> dict:
@@ -54,7 +58,7 @@ class _FakeSession:
         }
 
 
-class _FakeSessionManager:
+class _FakeAgentRuntime:
     def __init__(self) -> None:
         self.server_base_url = "http://127.0.0.1:8765"
         self.started: list[_FakeSession] = []
@@ -144,8 +148,8 @@ class TestIntakeDaemon(unittest.TestCase):
             proj_b = tmp / "proj-b"
             proj_a.mkdir()
             proj_b.mkdir()
-            service.add_project("alpha", proj_a)
-            service.add_project("beta", proj_b)
+            service.projects.register("alpha", proj_a)
+            service.projects.register("beta", proj_b)
 
             claimed_log = tmp / "claimed.log"
             pull_body = (
@@ -174,17 +178,15 @@ class TestIntakeDaemon(unittest.TestCase):
             reg = PluginRegistry(paths)
             reg.install(str(plg_dir))
 
-            sessions = _FakeSessionManager()
+            sessions = _FakeAgentRuntime()
             workflow = WorkflowStore(service.store)
-            engine = WorkflowEngine(service, sessions, workflow, inject_delay=0.0)
+            engine = WorkflowCoordinator(service, sessions, workflow, inject_delay=0.0)
             repo = IntakeRepository(service.store)
+            dispatcher = HookDispatcher(paths, reg)
+            drafting = Drafting(service, sessions, workflow, repo, dispatcher)
             daemon = IntakeDaemon(
-                service=service,
-                sessions=sessions,
-                workflow=workflow,
-                repo=repo,
-                dispatcher=HookDispatcher(paths, reg),
-                draft_system_prompt=DRAFT_SYSTEM_GUARD,
+                list_projects=service.projects.list_all, launch=drafting.launch_order,
+                repo=repo, dispatcher=dispatcher,
                 auto_start=False,
             )
 

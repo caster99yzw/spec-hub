@@ -77,8 +77,8 @@ class TestProjectOnboarding(unittest.TestCase):
     def test_project_default_name_derivation_and_rename_updates_fts(self) -> None:
         from fastapi.testclient import TestClient
 
-        from spec_hub.storage import resolve_paths
-        from spec_hub.workbench import create_app
+        from spec_hub.config import resolve_paths
+        from spec_hub.app import create_app
 
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)

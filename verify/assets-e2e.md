@@ -22,6 +22,10 @@ python -m pytest verify/e2e/test_specs_e2e.py::test_create_move_and_conflicts -v
 python -m pytest verify/e2e/test_specs_e2e.py::test_search_catalog_and_restart -v -ra
 # B06 TODO 计数、状态切换及归档位置
 python -m pytest verify/e2e/test_specs_e2e.py::test_todo_status_and_archive -v -ra
+# B06 CLI 勾选、HTTP 撤销后 linked 原件逐字节一致
+python -m pytest verify/e2e/test_specs_e2e.py::test_linked_todo_preserves_original_bytes -v -ra
+# B03 登记时 Hook 改写文件，核对状态推断与显式覆盖
+python -m pytest verify/e2e/test_specs_e2e.py::test_register_after_hook_edit -v -ra
 ```
 
 按节点保留命令、退出码、日志及相关截图或文件，汇总到本次根 report.md。核对 [分支预期](e2e/coverage.md#页面操作分支与预期)。检查夹具关闭浏览器、服务、监听端口和子进程，仅清理本次临时资源。失败、漏跑、所需环境或证据缺失立即停止提交和发布。

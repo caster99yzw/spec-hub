@@ -16,8 +16,8 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from spec_hub.storage import resolve_paths
-from spec_hub.workbench import create_app
+from spec_hub.config import resolve_paths
+from spec_hub.app import create_app
 from tests.fakes import FakePtyProcess
 
 
@@ -27,8 +27,8 @@ def _shell_cmd() -> str:
 
 class TestWorkbenchSessions(unittest.TestCase):
     def setUp(self) -> None:
-        from spec_hub.workbench import distiller as dist_mod
-        from spec_hub.workbench import sessions as sess_mod
+        from spec_hub.core import distill as dist_mod
+        from spec_hub.runtime import claude as sess_mod
 
         self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmp_path = Path(self._td.name).resolve()
@@ -38,7 +38,7 @@ class TestWorkbenchSessions(unittest.TestCase):
         env = patch.dict("os.environ", {"SPECHUB_PTY_CMD": _shell_cmd()})
         env.start()
         self.addCleanup(env.stop)
-        p1 = patch.object(sess_mod, "_spawn_pty", FakePtyProcess.spawn)
+        p1 = patch("spec_hub.runtime.terminal._spawn_pty", FakePtyProcess.spawn)
         p2 = patch.object(
             dist_mod,
             "run_headless_claude_distill",
@@ -217,21 +217,23 @@ class TestWorkbenchSessions(unittest.TestCase):
             switched_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
             sess_obj = app.state.sessions.get_session(sid)
             assert sess_obj is not None
-            fake_pid = getattr(sess_obj.pty, "pid", None)
+            sess_obj.transcript_path = "prior.jsonl"
+            fake_pid = sess_obj.terminal.pid
             assert fake_pid is not None
 
             with patch(
-                "spec_hub.workbench.sessions._read_claude_pid_session_file",
+                "spec_hub.runtime.claude_transcript._read_claude_pid_session_file",
                 return_value={"pid": fake_pid, "sessionId": switched_uuid},
             ):
                 synced = app.state.sessions.sync_session_from_pid_file(sess_obj)
                 assert synced == switched_uuid
+                self.assertIsNone(sess_obj.transcript_path)
 
             spec_switched = client.get("/api/specs/hook-spec").json()
             assert spec_switched["claude_session_id"] == switched_uuid
 
     def test_hook_bridge_handles_utf8_chinese_stdin_without_pythonutf8(self) -> None:
-        from spec_hub.workbench import hook_bridge
+        from spec_hub.runtime import hook_bridge
 
         received: list[dict] = []
 
@@ -325,7 +327,7 @@ class TestWorkbenchSessions(unittest.TestCase):
             assert linked_after[old_uuid]["distill_status"] == "skipped"
 
     def test_sqlite_sessions_migration_adds_verify_mode_and_label_losslessly(self) -> None:
-        from spec_hub.storage import SQLiteStore
+        from spec_hub.database import SQLiteStore
 
         tmp_path = self.tmp_path
         paths = resolve_paths(tmp_path / "legacy-data")
@@ -584,8 +586,8 @@ class TestWorkbenchSessions(unittest.TestCase):
             v1_obj = app.state.sessions.get_session(v1["session_id"])
             assert v1_obj is not None
             with patch(
-                "spec_hub.workbench.sessions._read_claude_pid_session_file",
-                return_value={"pid": getattr(v1_obj.pty, "pid", 0), "sessionId": "99999999-aaaa-bbbb-cccc-000000000009"},
+                "spec_hub.runtime.claude_transcript._read_claude_pid_session_file",
+                return_value={"pid": getattr(v1_obj.terminal.pty, "pid", 0), "sessionId": "99999999-aaaa-bbbb-cccc-000000000009"},
             ):
                 app.state.sessions.sync_session_from_pid_file(v1_obj, force_persist=True)
 
@@ -600,11 +602,11 @@ class TestWorkbenchSessions(unittest.TestCase):
 
             # resolve_resumable_claude_session_id must ignore verify sessions in DB
             with patch(
-                "spec_hub.workbench.sessions._claude_session_transcript_exists",
+                "spec_hub.runtime.claude_transcript._claude_session_transcript_exists",
                 side_effect=lambda sid, cwd=None: sid in (v1_uuid, v2_uuid),
             ):
                 assert (
-                    app.state.sessions.resolve_resumable_claude_session_id(
+                    app.state.sessions.bindings.resolve_resumable_claude_session_id(
                         spec_id=spec_after_hooks["id"],
                         saved_csid=None,
                         cwd=str(proj_a),
@@ -662,7 +664,7 @@ class TestWorkbenchSessions(unittest.TestCase):
         for sess in app.state.sessions.list_sessions():
             assert sess["status"] == "exited"
         for sess_obj in app.state.sessions._sessions.values():
-            assert not sess_obj.pty.isalive()
+            assert not sess_obj.terminal.pty.isalive()
 
     def test_ws_incremental_reconnect_and_health_platform_meta(self) -> None:
         tmp_path = self.tmp_path
@@ -707,7 +709,7 @@ class TestWorkbenchSessions(unittest.TestCase):
             sess_obj = app.state.sessions.get_session(sid)
             assert sess_obj is not None
             deadline = time.time() + 5.0
-            while time.time() < deadline and "SECOND_CHUNK_MARKER" not in sess_obj.snapshot_buffer():
+            while time.time() < deadline and "SECOND_CHUNK_MARKER" not in sess_obj.terminal.stream.snapshot_buffer():
                 time.sleep(0.05)
 
             # Reconnect with `since=last_seq`: receives ONLY incremental delta (no duplicate FIRST_CHUNK_MARKER)
@@ -720,18 +722,18 @@ class TestWorkbenchSessions(unittest.TestCase):
                 assert int(delta_msg["seq"]) > last_seq
 
             # When ring buffer evicted older chunks, snapshot_since reports truncated=True
-            sess_obj.max_buffer_chars = 64
-            sess_obj.append_output("A" * 50)
-            sess_obj.append_output("B" * 50)
-            data_trunc, latest_trunc, truncated = sess_obj.snapshot_since(1)
+            sess_obj.terminal.stream.max_buffer_chars = 64
+            sess_obj.terminal.stream.append_output("A" * 50)
+            sess_obj.terminal.stream.append_output("B" * 50)
+            data_trunc, latest_trunc, truncated = sess_obj.terminal.stream.snapshot_since(1)
             assert truncated is True
             assert "B" * 50 in data_trunc
-            assert latest_trunc >= sess_obj.output_seq
+            assert latest_trunc >= sess_obj.terminal.stream.output_seq
         for sess_obj in app.state.sessions._sessions.values():
-            assert not sess_obj.pty.isalive()
+            assert not sess_obj.terminal.pty.isalive()
 
     def test_hook_bridge_forwards_hook_output_json_in_utf8(self) -> None:
-        from spec_hub.workbench import hook_bridge
+        from spec_hub.runtime import hook_bridge
 
         resp_bytes = json.dumps(
             {
@@ -831,10 +833,7 @@ class TestWorkbenchSessions(unittest.TestCase):
             assert [s["session_id"] for s in after_close["sessions"]] == [main_sid, c2["session_id"]]
 
     def test_ensure_claude_workspace_trusted_prepopulates_and_preserves_config(self) -> None:
-        from spec_hub.workbench.sessions import (
-            _claude_project_config_key,
-            _ensure_claude_workspace_trusted,
-        )
+        from spec_hub.runtime.claude import _claude_project_config_key, _ensure_claude_workspace_trusted
 
         tmp_path = self.tmp_path
         cfg = tmp_path / ".claude.json"
@@ -882,7 +881,7 @@ class TestWorkbenchSessions(unittest.TestCase):
         assert cfg.read_text(encoding="utf-8") == "{corrupt-json"
 
     def test_start_session_auto_trusts_claude_cwd_only_for_claude_binary(self) -> None:
-        from spec_hub.workbench import sessions as sess_mod
+        from spec_hub.runtime import claude as sess_mod
 
         tmp_path = self.tmp_path
         proj = tmp_path / "fresh-project"
@@ -920,7 +919,7 @@ class TestWorkbenchSessions(unittest.TestCase):
         """Verify tabs survive workbench restart (`close_all`) while user-closed tabs, chat tabs,
         missing transcripts, and archived specs are never restored.
         """
-        from spec_hub.workbench import sessions as sess_mod
+        from spec_hub.runtime import claude_transcript as sess_mod
 
         tmp_path = self.tmp_path
         hub_data = tmp_path / "hub-data"
@@ -947,7 +946,7 @@ class TestWorkbenchSessions(unittest.TestCase):
 
         with (
             patch.object(sess_mod, "_claude_session_transcript_exists", _fake_transcript_exists),
-            patch.object(sess_mod, "_spawn_pty", _recording_spawn),
+            patch("spec_hub.runtime.terminal._spawn_pty", _recording_spawn),
         ):
             # ── First workbench run: start main + 3 verify tabs + 1 chat tab ──
             app1 = create_app(resolve_paths(hub_data))
@@ -1053,7 +1052,7 @@ class TestWorkbenchSessions(unittest.TestCase):
 
     def test_verify_restore_skips_deleted_cwd_and_restores_multiple_tabs_in_order(self) -> None:
         """Restoring verify sessions preserves launch order across multiple projects and skips missing cwds."""
-        from spec_hub.workbench import sessions as sess_mod
+        from spec_hub.runtime import claude_transcript as sess_mod
 
         tmp_path = self.tmp_path
         hub_data = tmp_path / "hub-data"
@@ -1119,8 +1118,8 @@ class TestWorkbenchSessions(unittest.TestCase):
                 ]
 
     def test_submit_line_retries_cr_when_hook_ack_missing_and_stops_on_ack(self) -> None:
-        from spec_hub.specs import SpecService
-        from spec_hub.workbench.sessions import SessionManager
+        from spec_hub.core.spec import SpecService
+        from spec_hub.runtime.agent import AgentRuntime
 
         tmp_path = self.tmp_path / "submit-ack"
         tmp_path.mkdir(parents=True, exist_ok=True)
@@ -1128,11 +1127,11 @@ class TestWorkbenchSessions(unittest.TestCase):
         proj_dir.mkdir()
         paths = resolve_paths(tmp_path / "hub-data")
         svc = SpecService(paths)
-        proj = svc.add_project("demo", proj_dir)
-        mgr = SessionManager(svc.store)
+        proj = svc.projects.register("demo", proj_dir)
+        mgr = AgentRuntime(svc.store)
         fake_pty = FakePtyProcess(["claude.cmd"], cwd=str(proj_dir), dimensions=(32, 120), env={})
         try:
-            with patch("spec_hub.workbench.sessions._spawn_pty", return_value=fake_pty):
+            with patch("spec_hub.runtime.terminal._spawn_pty", return_value=fake_pty):
                 sess = mgr.start_session(
                     project_id=proj["id"],
                     project_name="demo",

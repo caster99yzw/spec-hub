@@ -39,9 +39,11 @@ class AgentProbe
             Console.WriteLine("Binding " + args[0] + " " + args[1]);
         var sid = Environment.GetEnvironmentVariable("SPECHUB_SESSION_ID");
         var prefix = Path.Combine(record.data, sid);
-        File.WriteAllText(prefix + ".probe", new JavaScriptSerializer().Serialize(new {
+        // Consumers read the record as soon as the final path exists.
+        File.WriteAllText(prefix + ".probe.tmp", new JavaScriptSerializer().Serialize(new {
             record.cwd, record.data, record.args, plugin = Environment.GetEnvironmentVariable("PROBE_PLUGIN")
         }));
+        File.Move(prefix + ".probe.tmp", prefix + ".probe");
         string line;
         while ((line = Console.ReadLine()) != null)
         {

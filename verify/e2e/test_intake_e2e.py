@@ -96,7 +96,11 @@ def test_intake_pool_and_daemon(probe_workbench, browser):
         )
         claimed_row.wait_for(state="visible", timeout=5_000)
         assert "已接单" in claimed_row.inner_text()
-        claimed_row.click()
+        # A pending sidebar request must not delay or steal workspace selection.
+        pending = []
+        page.route("**/api/specs?*", lambda route: pending.append(route), times=1)
+        with page.expect_request("**/api/specs?*"):
+            claimed_row.click()
         page.wait_for_function(
             "([slug, sid]) => state.selectedSpec?.slug === slug && state.activeSessionId === sid",
             arg=[e2e3_slug, sessions["E2E-3"]],
@@ -104,6 +108,12 @@ def test_intake_pool_and_daemon(probe_workbench, browser):
         page.locator(".xterm-slot.slot-active .xterm-screen").wait_for(state="visible")
         log(hub, jump=page.evaluate("() => ({slug: state.selectedSpec.slug, sid: state.activeSessionId})"))
         page.screenshot(path=str(hub.screenshots_dir / "intake-jump.png"))
+        page.click(f'.spec-card[data-slug="{hub.spec_slug}"]')
+        page.wait_for_function("s => state.selectedSpec?.slug === s", arg=hub.spec_slug)
+        with page.expect_response("**/api/specs?*"):
+            pending.pop().continue_()
+        page.wait_for_load_state("networkidle")
+        assert page.evaluate("state.selectedSlug") == hub.spec_slug
         assert sorted((r["changes"]["external_id"], r["changes"]["order_id"], r["spec"]["slug"])
                       for r in launched()) == [
             (key, by_ext[key]["id"], by_ext[key]["spec_slug"]) for key in ("E2E-2", "E2E-3")
@@ -152,7 +162,7 @@ def test_intake_order_chain(probe_workbench, browser):
         client.post(url + "/archive", json={}).raise_for_status()
         assert workflow(hub, client, slug)["status"] == "archived"
         page.locator(f'.intake-row[data-spec-slug="{slug}"][data-status="done"]').click()
-        page.wait_for_function("(slug) => state.selectedSpec.slug === slug", arg=slug)
+        page.wait_for_function("(slug) => state.selectedSpec?.slug === slug", arg=slug)
         cli(hub, "intake", "pull")
         assert cli(hub, "intake", "list", "--status", "done")[0]["spec_slug"] == slug
         assert cli(hub, "intake", "list", "--status", "dismissed")[0]["external_id"] == "ignore"

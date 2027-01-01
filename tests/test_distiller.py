@@ -10,9 +10,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from spec_hub.specs import SpecService
-from spec_hub.storage import resolve_paths
-from spec_hub.workbench.distiller import (
+from spec_hub.core.spec import SpecService
+from spec_hub.config import resolve_paths
+from spec_hub.core.distill import (
     DEFAULT_DISTILL_MODEL,
     DISTILL_MODEL_ENV,
     LessonDistiller,
@@ -90,13 +90,13 @@ class TestDistiller(unittest.TestCase):
             "trigger_scene": "为已有 SQLite 表新增列并加索引时",
             "redlines": "- 禁止在 SCHEMA_SQL 中直接为新增列 CREATE INDEX",
             "pitfalls": "- 曾导致老库启动报 no such column 错误",
-            "touched_paths": ["spec_hub/storage/sqlite.py"],
+            "touched_paths": ["spec_hub/database.py"],
         }
         parsed = parse_distill_response(f"```json\n{json.dumps(payload, ensure_ascii=False)}\n```")
         assert parsed is not None
         assert parsed["category"] == "环境与平台陷阱"
         assert parsed["title"] == payload["title"]
-        assert parsed["touched_paths"] == ["spec_hub/storage/sqlite.py"]
+        assert parsed["touched_paths"] == ["spec_hub/database.py"]
 
     def test_distiller_skips_short_sessions_handles_no_lesson_and_persists_lesson_idempotently(
         self,
@@ -108,7 +108,7 @@ class TestDistiller(unittest.TestCase):
             proj_dir.mkdir()
 
             svc = SpecService(resolve_paths(hub_data))
-            svc.add_project("demo", proj_dir)
+            svc.projects.register("demo", proj_dir)
             spec = svc.new_spec("demo-spec", project_name="demo", title="演示规格", no_hooks=True)
 
             # 1. Short session (< 3 user turns) -> skipped without invoking LLM
@@ -170,7 +170,7 @@ class TestDistiller(unittest.TestCase):
                         "trigger_scene": "给既有 SQLite 表增量加列并建索引时",
                         "redlines": "- 新增列的 CREATE INDEX 必须位于 ALTER TABLE 之后",
                         "pitfalls": "- 放在 SCHEMA_SQL 顶部会导致老库启动直接崩溃",
-                        "touched_paths": ["spec_hub/storage/sqlite.py"],
+                        "touched_paths": ["spec_hub/database.py"],
                     },
                     ensure_ascii=False,
                 )
@@ -199,8 +199,11 @@ class TestDistiller(unittest.TestCase):
             # Generated LESSON-001 is immediately searchable via unified `catalog()`
             cat_lessons = svc.catalog(kind="lesson")
             assert [c["code"] for c in cat_lessons] == ["LESSON-001"]
+            lesson = Path(cat_lessons[0]["file_path"]).read_text(encoding="utf-8")
+            assert "## 红线与约束" in lesson
+            assert "## 踩坑与教训" in lesson
             assert "CREATE INDEX" in cat_lessons[0]["boundary_summary"]
-            assert "spec_hub/storage/sqlite.py" in cat_lessons[0]["touched_paths"]
+            assert "spec_hub/database.py" in cat_lessons[0]["touched_paths"]
 
     def test_headless_claude_env_falls_back_to_codemaker_hub_proxy_and_defaults_to_gemini_4_neon(
         self,
@@ -266,12 +269,12 @@ class TestDistiller(unittest.TestCase):
             )
 
             with (
-                patch("spec_hub.workbench.distiller.shutil.which", return_value="/usr/bin/claude"),
+                patch("spec_hub.core.distill.shutil.which", return_value="/usr/bin/claude"),
                 patch(
-                    "spec_hub.workbench.distiller._build_headless_claude_env",
+                    "spec_hub.core.distill._build_headless_claude_env",
                     return_value=isolated_env,
                 ),
-                patch("spec_hub.workbench.distiller.subprocess.run", side_effect=_fake_run),
+                patch("spec_hub.core.distill.subprocess.run", side_effect=_fake_run),
             ):
                 out = run_headless_claude_distill("hello prompt")
 
@@ -285,6 +288,43 @@ class TestDistiller(unittest.TestCase):
         if os.name == "nt":
             assert captured["creationflags"] & subprocess.CREATE_NO_WINDOW
 
+    def test_visible_launch_type_error_is_recorded_without_relaunch(self) -> None:
+        self._check_failed_launch(TypeError("after draft creation"), "after draft creation")
+
+    def test_missing_visible_draft_never_starts_background_distillation(self) -> None:
+        for outcome in (None, {"lesson": {"id": 1}}):
+            with self.subTest(outcome=outcome):
+                self._check_failed_launch(outcome, "可见提炼未返回有效的 Lesson 草稿，请检查工作台会话和 Hook 地址")
+
+    def _check_failed_launch(self, outcome, expected):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            svc = SpecService(resolve_paths(root / "hub-data"))
+            svc.projects.register("demo", root)
+            spec = svc.new_spec("launch-error", project_name="demo", title="Launch", no_hooks=True)
+            for sid in ("one", "two"):
+                transcript = root / f"{sid}.jsonl"
+                _write_transcript(transcript, [("user", "start")])
+                svc.specs.record_spec_claude_session(
+                    spec_id=spec["id"], claude_session_id=sid, mode="implement",
+                    transcript_path=str(transcript),
+                )
+            launcher = MagicMock(side_effect=[outcome])
+            runner = MagicMock()
+            distiller = LessonDistiller(
+                svc, visible_distill_launcher=launcher, llm_runner=runner,
+                auto_start=False, min_user_turns=1,
+            )
+            result = distiller.distill_spec_pending(spec["id"])
+            self.assertEqual(result["status"], "failed")
+            launcher.assert_called_once()
+            runner.assert_not_called()
+            links = svc.list_spec_sessions("launch-error")
+            self.assertEqual(len(links), 2)
+            for link in links:
+                self.assertEqual(link["distill_status"], "failed")
+                self.assertEqual(link["distill_error"], expected)
+
     def test_visible_distill_consolidates_multiple_sessions_per_spec_and_skips_deleted_spec(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -292,7 +332,7 @@ class TestDistiller(unittest.TestCase):
             proj_dir.mkdir()
             paths = resolve_paths(tmp / "hub-data")
             svc = SpecService(paths)
-            svc.add_project("demo", proj_dir)
+            svc.projects.register("demo", proj_dir)
             spec = svc.new_spec("multi-sess-spec", project_name="demo", title="多会话合并提炼", no_hooks=True)
 
             t1 = tmp / "sess-1.jsonl"
@@ -332,14 +372,14 @@ class TestDistiller(unittest.TestCase):
 
             launched_calls: list[tuple] = []
 
-            def fake_launcher(sp, primary_csid, primary_tpath, extra_paths=None):
-                launched_calls.append((sp["slug"], primary_csid, primary_tpath, list(extra_paths or [])))
-                lesson = svc.create_lesson(
+            def fake_launcher(*, spec, claude_session_id, transcript_path, extra_transcript_paths):
+                launched_calls.append((spec["slug"], claude_session_id, transcript_path, extra_transcript_paths))
+                lesson = svc.lessons.create(
                     project_name="demo",
                     title="合并提炼教训",
                     status="draft",
-                    source_spec_slug=sp["slug"],
-                    source_session_id=primary_csid,
+                    source_spec_slug=spec["slug"],
+                    source_session_id=claude_session_id,
                 )
                 return {"lesson": lesson}
 

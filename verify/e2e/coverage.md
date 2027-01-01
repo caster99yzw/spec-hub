@@ -4,23 +4,23 @@
 
 ## 全量验收与证据
 
-在仓根启用 dev 环境。先运行 `spechub verify list --project spec-hub --json`，对照 README 中的六个直属入口。逐项核对文件、函数以及收集到的所有参数。每次运行前设置新的短路径 SPECHUB_VERIFY_OUTPUT_DIR，隔离偏好、Git 与 Agent 配置。网络、桌面与受控夹具各自独立判定。
+在仓根启用 dev 环境。先运行 `spechub verify list --project spec-hub --json`，对照 README 中的六个直属入口。逐项核对文件、函数以及收集到的所有参数。默认输出到 `outputs/verify/<8位随机标识>/`。指定 SPECHUB_VERIFY_OUTPUT_DIR 时，每次使用新的短路径，隔离偏好、Git 与 Agent 配置。本地 Agent 集成、桌面与受控夹具各自独立判定。
 
 ```powershell
 python -m pytest --collect-only -q
 python -m pytest -q -rs
 python -m pytest verify/e2e/ --collect-only -q
-python -m pytest verify/e2e/ -v -ra --ignore=verify/e2e/test_agents_e2e.py --ignore=verify/e2e/test_distill_e2e.py
+python -m pytest verify/e2e/ -v -ra --ignore=verify/e2e/test_agents_e2e.py
 ```
 
-第一条只应发现 tests。核心只排除 agents 与 distill。本次套件交付须在两个全新目录连续运行末行，再换新目录反向运行同一核心清单。对照节点集合、顺序及首次失败，保留各轮独立结果。
+第一条只应发现 tests。核心只排除依赖本机 Codex CLI 的 agents。本次套件交付须在两个全新目录连续运行末行，再换新目录反向运行同一核心清单。对照节点集合、顺序及首次失败，保留各轮独立结果。
 
 ```powershell
-$files = Get-ChildItem verify/e2e/test_*_e2e.py -Exclude test_agents_e2e.py,test_distill_e2e.py | Sort-Object Name -Descending | Select-Object -ExpandProperty FullName
+$files = Get-ChildItem verify/e2e/test_*_e2e.py -Exclude test_agents_e2e.py | Sort-Object Name -Descending | Select-Object -ExpandProperty FullName
 python -m pytest @files -v -ra
 ```
 
-另建目录执行 `python -m pytest verify/e2e/ -v -ra`，按 [环境专项](../environment-e2e.md) 完成原生交互及桌面人工步骤。工作台、终端或自动流程发布验收还须执行 README 的 CheckOnly 与安装包页面检查。
+另建目录执行 `python -m pytest verify/e2e/ -v -ra`，按 [环境专项](../environment-e2e.md) 核对本地 Agent 结果并完成桌面人工步骤。工作台、终端或自动流程发布验收还须执行 README 的 CheckOnly 与[安装包页面检查](../environment-e2e.md#windows-安装包工作台)。
 
 每次选跑或全量均在本次根 report.md 列明变更依据、编号、选项、未选原因、版本、环境、命令、退出码、耗时、通过/失败/跳过/未执行数、预期、实际与相对证据路径。按类及场景分目录，不覆盖被测 Verify 子报告。检查截图、日志、Markdown 与构建文件的内容和大小，确认进程与端口释放。正常路径不接受 console.error、pageerror、未捕获异常或意外 5xx。故障仅接受预期错误。选中项失败、跳过、漏项、零收集、受阻、残留或关键证据不足均判 Fail，停止提交和发布。未选项不计入统计。全部符合才报所选范围 Pass，重跑不能抹去首次失败。
 
@@ -32,8 +32,8 @@ python -m pytest @files -v -ra
 |---|---|---|---|
 | B01 | `workbench-e2e.md` | version、--version、ui | workbench，隔离自检 isolation |
 | B02 | `assets-e2e.md` | project add/list/remove | projects |
-| B03 | `assets-e2e.md` | project import-specs、register | projects |
-| B04 | `assets-e2e.md` | new、move、create-session 预览 | specs，原生启动见 B23 |
+| B03 | `assets-e2e.md` | project import-specs、register | projects，登记期间 Hook 改写见 specs 的 test_register_after_hook_edit |
+| B04 | `assets-e2e.md` | new、move、create-session 预览 | specs、agent_settings |
 | B05 | `assets-e2e.md` | list、show、search、catalog | specs |
 | B06 | `assets-e2e.md` | phases、todo check/uncheck、status | specs，现有 workflow_spec |
 | B07 | `workbench-e2e.md` | agent、claude、codex 预览 | agent_settings，现有 agents，模型发现见 B23 |
@@ -44,17 +44,21 @@ python -m pytest @files -v -ra
 | B11 | `workflow-e2e.md` | 派发与阶段审查 | workflow_coding、ui |
 | B12 | `workflow-e2e.md` | 重启和重复事件 | workflow_replay |
 | B13 | `workbench-e2e.md` | verify list、弹窗 | verify、workbench |
-| B14 | `workbench-e2e.md` | verify run 预览、并行页签 | verify、session、workbench，原生实启见 B23 |
+| B14 | `workbench-e2e.md` | verify run 预览、并行页签 | verify、session、workbench，使用本地探针启动 |
 | B15 | `workbench-e2e.md` | Stop、关闭及恢复 | session、verify、isolation、workbench |
 | B16 | `integration-e2e.md` | plugin install/list/test/enable/disable/scope/uninstall | plugins |
 | B17 | `integration-e2e.md` | intake pull/list、托盘 | intake |
 | B18 | `archive-e2e.md` | archive、仅归档与强制 | archive_local、archive |
 | B19 | `archive-e2e.md` | 发布策略与引用核对 | archive |
 | B20 | `archive-e2e.md` | 发布失败、停止与恢复 | archive |
-| B21 | `workflow-e2e.md` | lesson distill、可见提炼 | workflow_lesson，子进程隔离见 isolation 的 test_distill_child_environment，后台见 B23 |
+| B21 | `workflow-e2e.md` | lesson distill、可见提炼 | workflow_lesson，子进程隔离见 isolation 的 test_distill_child_environment |
 | B22 | `workflow-e2e.md` | lesson list/show、catalog、审查与删除 | workflow_lesson、ui |
-| B23 | `environment-e2e.md` | agent/claude/codex、create-session、verify run 实启，模型发现与后台提炼 | agents、distill，另见专项步骤 |
-| B24 | `environment-e2e.md` | desktop、install-shortcut、open-dir、open-doc | 见 [B24 人工步骤](../environment-e2e.md) |
+| B23 | `environment-e2e.md` | CLI 缺失诊断、模型目录、模拟拒绝与终端恢复 | agents，使用独立配置和本地响应服务 |
+| B24 | `environment-e2e.md` | desktop、install-shortcut、open-dir、open-doc | desktop 回调验证与 [B24 人工步骤](../environment-e2e.md) |
+
+## P5 工作台刷新
+
+[工作台定向用例](../workbench-e2e.md) 中的 refresh 覆盖 B01 缓存升级与启动断网恢复、B05 在途更新、B08 终端重连、B09 与 B14 页签启动时的正文刷新、B02 与 B17 项目及订单校准。B06 保存期间重复点击与单次写入由 specs 的 test_todo_status_and_archive 验证。测试夹具按页面入口版本导入状态和终端清理函数，仅在 Playwright 上下文中挂载诊断变量。
 
 ## P3 跨域验证
 
@@ -72,7 +76,7 @@ python -m pytest @files -v -ra
 
 保留原 ui 节点名供原命令调用，独立运行阶段派发、审查、升级与重放。多页签与 01–04 截图移到 `test_workbench_e2e.py::test_multi_tab_verify_and_zero_js_errors`。起草、Lesson、Reviewer、接单托盘分别由 workflow_spec、workflow_lesson、reviewer、intake 独立建数。贯穿归档与提炼的完整链见上表。
 
-agent_settings、workbench、session 与 verify 的离线启动检查由 Windows PowerShell Add-Type 在隔离目录编译 AgentProbe.cs。探针接收真实进程参数，不连接模型。Archive 只读取落库配置并核对角色解析。B08 使用 websockets 同步客户端连接本机服务。B13 使用 Windows 目录联接验证真实路径去重。B15 仅在停服期间从合成库移除旧版缺少的列，重启后对照 CLI 历史、关闭标记、主绑定和页签顺序。B08 和 B15 通过离线进程启动参数回显区分新建和恢复。证据目录会进入转录路径两次，Windows 下宜使用较短的绝对路径。
+agent_settings、workbench、session 与 verify 的离线启动检查由 Windows PowerShell Add-Type 在隔离目录编译 AgentProbe.cs。探针接收真实进程参数，不连接模型。Archive 只读取落库配置并核对角色解析。B08 独立运行 ConPTY，核对 shell 无绑定。异源有效会话与同源未知会话在 ASGI 层分别返回 4403、4404，websockets 同步客户端另核对本机服务两次 HTTP 403、未升级且响应体为空。Claude 探针在新建和恢复时分别核对并调用实际 Hook 脚本。B13 使用 Windows 目录联接验证真实路径去重。B13–B15 的双仓测试在父仓和未独立登记的子仓运行同名案例，核对两份独立输出、主绑定和重启后唯一恢复的子仓页签。B15 仅在停服期间从合成库移除旧版缺少的列，重启后对照 CLI 历史、关闭标记、主绑定和页签顺序。B08 和 B15 通过离线进程启动参数回显区分新建和恢复。证据目录会进入转录路径两次，Windows 下宜使用较短的绝对路径。
 
 B07 与 B09 中启动 Reviewer 的节点使用独立 Git 工作仓内的 spec_hub 包副本。Reviewer 从导入包位置推导工作目录，单独指定数据目录无法隔离这一入口。启动会话前核对 /api/reviewer/profile 的仓根、提示目录和偏好路径，结束后核对临时 profile/.claude.json 的所有信任目录均在本用例内。该验证只使用本地探针。
 
@@ -81,7 +85,7 @@ B07 与 B09 中启动 Reviewer 的节点使用独立 Git 工作仓内的 spec_hu
 2026-12-31，Windows，Python 3.13.3，pytest 9.2.0，httpx 0.29.0，Playwright 1.66.1，pywinpty 3.1.2。以下均为改动夹具前的结果。运行数据仅留在本地输出根目录。沙箱拒绝回环连接（10013），首次快测和组合尝试中断，以下在允许回环连接的环境复测。
 
 - `python -m pytest --collect-only -q` 收集 87 项，均在 tests 下。禁用 Git 全局和系统配置时，`python -m pytest -q -rs` 的 3 个发布测试失败，84 项通过（17.28s）。在隔离配置中显式指定 core.autocrlf=true 后 87 项通过（21.24s）。
-- `python -m pytest verify/e2e/ --collect-only -q` 收集下列 8 项。原组合用 `python -m pytest verify/e2e/ -v -ra --durations=0 --ignore=verify/e2e/test_distill_e2e.py`，6 通过、1 失败，退出码 1，总耗时 37.91s。独跑与组合的结果一致。组合列仅计 call，独跑列含启动清理。distill 未获联网授权且缺 Claude，未执行。
+- 历史基线收集 8 项，执行其中 7 项，6 通过、1 失败，退出码 1，总耗时 37.91s。独跑与组合的结果一致。组合列仅计 call，独跑列含启动清理。原后台联网用例当时未执行，现已移除。
 - UI 在 Lesson 审查等待终端显示 `spechub review prompt lesson` 超时。将偏好目录改到原夹具的 data/preferences 并指定 Windows 换行设置后，组合仍超时。该配置下独跑产出 01–06 截图，最终控制台断言因 `GET /api/agents/codex/models` 返回 503 失败。保留原断言，后续拆分需单独验证终端和原生目录。
 
 | 脚本 | 组合 call 秒 | 独跑秒 | 结果 |
@@ -103,8 +107,6 @@ Windows + pywinpty，浏览器节点另需 Playwright 和 Chromium、Edge 或 Ch
 # 专项，先检查条件
 # python -m pytest verify/e2e/test_agents_e2e.py::test_agent_settings_and_codex_terminal -v -ra --durations=0
 python -m pytest verify/e2e/test_archive_e2e.py::test_archive_progress_and_stop -v -ra --durations=0
-# 专项，先检查条件
-# python -m pytest verify/e2e/test_distill_e2e.py::test_real_headless_claude_distills_lesson_and_indexes_into_catalog -v -ra --durations=0
 python -m pytest verify/e2e/test_session_e2e.py::test_real_conpty_multi_session_hooks_clear_and_verify_isolation -v -ra --durations=0
 python -m pytest verify/e2e/test_ui_e2e.py::test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors -v -ra --durations=0
 python -m pytest verify/e2e/test_workflow_coding_e2e.py::test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases -v -ra --durations=0
@@ -121,17 +123,17 @@ python -m pytest verify/e2e/test_workflow_spec_e2e.py::test_spec_workflow_e2e_no
 | workflow_lesson 第 55 行 | B22，两轮提炼审查、转正和丢弃空稿 | workflow，服务、终端与合成回合 |
 | archive 第 7 行 | B19、B20，策略展示、归档进度与停止，未证明推送成功 | archive，临时 Git 仓、服务与浏览器 |
 | agents 第 78 行 | B07、B08、B23，设置、Codex 终端及恢复 | 设置断言拆到 workbench，原生进程保留在 environment，依赖 Codex、本地响应服务与浏览器，模型目录为替身 |
-| distill 第 31 行 | B21、B23，后台提炼、文件内容及目录索引 | environment，真实 Claude、获准账号与联网条件，未获准仅收集 |
+| 原 distill | B21，后台提炼、文件内容及目录索引 | 模拟提炼和目录断言见 tests/test_distiller.py，工作台入库见 ui，子进程隔离见 isolation |
 
 - UI 第 90、104、183、202 行依次对应 `01-verify-modal.png`、`02-multi-tabs.png`、`03-waiting-badge.png`、`04-after-close.png`，随 B13–B15 保留。第 640 行 `05-reviewer-profile.png` 随 B09 移至 reviewer，第 712 行 `06-intake-pool.png` 随 B17 移至 intake。拆出后各浏览器节点分别核对原第 777–778 行的控制台和页面异常断言。
 - Agents 第 126 行 `agents.png` 对应设置页面，第 162 行 `review-stalled.png` 用于停滞诊断，第 176 行 `terminal.png` 对应原生终端。分别记录正常检查点与条件触发的诊断截图，避免将未触发故障误计为缺图。
 
 ## 专项条件
 
-- 原生工作目录由 pytest 的 tmp_path 提供，不能位于 Git 仓内，防止把父仓纳入信任范围。证据保存在本次输出目录。Claude 专项目录必须已存在且独立于默认用户配置，测试清除继承的 API 密钥、代理和偏好路径，只传入获准的配置目录。
-- Windows 后台提炼的测试夹具显式指定环境和主目录，禁止从当前用户注册表补读凭据。用 `python -m pytest verify/e2e/test_isolation_e2e.py::test_distill_child_environment -v -ra` 独立检查此边界。该探针不计为 B23 原生调用通过。
+- 原生工作目录由 pytest 的 tmp_path 提供，不能位于 Git 仓内，防止把父仓纳入信任范围。证据保存在本次输出目录。测试清除继承的 API 密钥、代理和偏好路径。
+- Windows 后台提炼的测试夹具显式指定环境和主目录，禁止从当前用户注册表补读凭据。用 `python -m pytest verify/e2e/test_isolation_e2e.py::test_distill_child_environment -v -ra` 独立检查此边界。
 
-- B23 的 agents 需要 PATH 中有 Codex，使用独立 CODEX_HOME、回环响应服务与替代目录。检查设置、请求及终端恢复。真实目录与模型不可用诊断分开执行。Claude Hooks 按环境专项人工交互步骤核验。distill 会调用真实 Claude，只有在隔离测试账号获准联网时才可执行，须显式设置 `CLAUDE_CONFIG_DIR` 指向该账号目录及 `SPECHUB_E2E_ALLOW_CLAUDE=1`。其他环境单选仅收集，全量保留授权门禁跳过记录。
+- B23 需要 PATH 中有 Codex，使用独立 CODEX_HOME 和回环响应服务。分别核对本机目录、模拟错误与终端恢复，详见[环境专项](../environment-e2e.md)。
 - B24 按 [桌面验收步骤](../environment-e2e.md) 运行 `spechub desktop`，安装快捷方式前先检查同名原件，检查快捷方式目标，选择目录并取消一次。对合成项目和文档运行 `spechub open-dir <slug>`、`spechub open-doc <slug>` 并与 UI 对照。活动会话中关窗先取消再确认，保存截图、active-work 和进程退出记录，只移除本次创建的测试快捷方式。
 
 ## HTTP 与 WebSocket
@@ -194,7 +196,7 @@ B08 终端连接携带 `since`。以原始非 JSON 文本和 `input` 分别验�
 | B20 扩展 | TODO 未完、脏工作区、项目根与仓根不符、origin 多地址或读写不一致、HEAD 多出两个提交、远端分叉、目标变化、标签冲突、缺完成标记、构建失败、拒绝原子推送、停止、重启及继续 | 按发生时点阻止启动或停在等待处理。启动后中断须保留 in_progress，重启不自动发布。无强推、无覆盖、无提前归档。推送前后分别中断，重试复核已审提交和远端，最终只归档一次、不重复提交 |
 | B21 扩展 | 归档后观察 distiller，合并多会话，运行 lesson distill，覆盖短记录、无经验、失败、重复和指定会话 | 比对队列、来源 ID、产物数量和内容。无有效经验不产生正式条目，普通重跑不重复，失败不冒充成功，已删除来源不再提炼 |
 | B22 扩展 | Lesson 可见终端两轮审查、升级、通过、空稿丢弃，lesson list/show、catalog 回查，删除 Lesson 并尝试删除 Spec | 草稿与正式分组正确，通过后仅一份可检索资产，按编号和 slug 查得同一来源。删除后文件与索引一致，普通 Spec 拒绝物理删除 |
-| B23 专项 | 真机 Claude Hooks 与 Codex 日志各跑新建、回合结束、恢复、提炼，刷新 Codex 模型目录，模拟 CLI 缺失 | 原生 ID、审查触发次数和恢复上下文吻合。缺 CLI 或不可用模型给出可诊断结果。记录实际版本及响应来源，区分目录可见与调用成功 |
+| B23 专项 | 模拟 CLI 缺失，刷新 Codex 模型目录，使用本地响应服务验证模型拒绝、会话新建、回合结束、恢复和提炼 | 核对版本、线程 ID、审查触发次数和恢复上下文。缺 CLI 或不可用模型给出可诊断结果 |
 | B24 专项 | 隔离 Windows 用户或经授权的当前桌面验证 desktop、install-shortcut、选目录与取消、open-dir/open-doc、活动任务关窗取消及确认 | 快捷方式指向测试环境，系统打开目标正确。核对 active-work 与关闭提示，取消后仍能交互，确认后进程释放，撤销测试快捷方式 |
 
 ## 组合路径与插件事件

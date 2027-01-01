@@ -76,6 +76,9 @@ def test_cli_preview_and_launch(live_workbench, agent_bin):
     output = Path(result["output"])
     assert output.parent == hub.alpha_root / "outputs/verify" and output.is_dir()
     assert result["args"][-1] == preview["prompt"].replace(preview["output_dir"], str(output))
+    with closing(sqlite3.connect(hub.data_dir / "spec_hub.db")) as db:
+        assert db.execute("SELECT COUNT(*) FROM sessions WHERE mode='verify'").fetchone()[0] == 0
+    assert not (output / "terminal.log").exists()
 
 
 def _open(hub, client, project, name, sid):
@@ -110,6 +113,13 @@ def test_upgrade_and_restore_once(start_workbench, browser, agent_bin):
         assert flags == {"m": 0, "z": 0, "a": 0, "b": 0, "c": 1}
         assert client.get(url).json()["claude_session_id"] == "m"
         assert client.get(url).json()["resumable_verify_count"] == 3
+        output = Path(original["a"])
+        moved = output.rename(output.with_name("moved-output"))
+        try:
+            assert client.get(url).json()["resumable_verify_count"] == 2
+            assert not output.exists()
+        finally:
+            moved.rename(output)
         hub.beta_root.rename(hub.beta_root.with_name("moved"))
         assert client.get(url).json()["resumable_verify_count"] == 2
         with workbench_page(hub, browser) as page:
@@ -150,3 +160,134 @@ def test_finished_spec_skips_restore(start_workbench, archive):
         url = f"/api/specs/{hub.spec_slug}"
         assert client.get(url).json()["resumable_verify_count"] == 0
         assert client.post(url + "/verify-sessions/restore").json()["sessions"] == []
+
+
+def test_legacy_recovery_after_interrupted_retirement(start_workbench, agent_bin):
+    with start_workbench("legacy") as hub, httpx.Client(base_url=hub.base_url) as client:
+        url = f"/api/specs/{hub.spec_slug}"
+        old = _open(hub, client, "alpha-app", "ui-smoke", "replaced")
+        _open(hub, client, "alpha-app", "ui-smoke", "independent")
+    with closing(sqlite3.connect(hub.data_dir / "spec_hub.db")) as db:
+        assert db.execute("UPDATE sessions SET output_dir=NULL WHERE mode='verify'").rowcount == 2
+        db.commit()
+
+    with start_workbench("legacy", restart=True, agent_bin=agent_bin) as hub, httpx.Client(
+        base_url=hub.base_url, timeout=15,
+    ) as client:
+        restore = url + "/verify-sessions/restore"
+        tabs = client.post(restore).raise_for_status().json()["sessions"]
+        assert [s["claude_session_id"] for s in tabs] == ["replaced", "independent"]
+        client.delete(f"/api/sessions/{tabs[0]['session_id']}").raise_for_status()
+
+    # Simulate the predecessor still being open after a crash during restore.
+    with closing(sqlite3.connect(hub.data_dir / "spec_hub.db")) as db:
+        assert db.execute("UPDATE sessions SET closed_by_user=0 WHERE id=?", (old,)).rowcount == 1
+        db.commit()
+    with start_workbench("legacy", restart=True, agent_bin=agent_bin) as hub, httpx.Client(
+        base_url=hub.base_url, timeout=15,
+    ) as client:
+        assert client.get(url).json()["resumable_verify_count"] == 1
+        tabs = client.post(restore).raise_for_status().json()["sessions"]
+        assert [s["claude_session_id"] for s in tabs] == ["independent"]
+        assert client.post(restore).raise_for_status().json()["sessions"] == []
+
+
+def test_ambiguous_workspace_target_never_launches(live_workbench):
+    hub = live_workbench
+    other = hub.alpha_root / ".xbd/repos/group/.xbd/repos/beta-lib"
+    (other / "verify").mkdir(parents=True)
+    (other / "verify/perf-check.md").write_text("# Other", encoding="utf-8")
+    result = cli(hub, "verify", "run", hub.spec_slug, "--verify", "beta-lib:perf-check", error=True)
+    assert "beta-lib" in result["error"]
+    url = f"{hub.base_url}/api/specs/{hub.spec_slug}"
+    response = httpx.post(url + "/verify-sessions", json={
+        "verifies": [{"project": "alpha-app", "name": "ui-smoke"},
+                     {"project": "beta-lib", "name": "perf-check"}],
+    })
+    assert response.status_code == 400 and "beta-lib" in response.json()["detail"]
+    assert not httpx.get(url).raise_for_status().json()["sessions"]
+    assert not any((root / "outputs").exists() for root in (hub.alpha_root, hub.beta_root, other))
+
+
+def test_same_case_across_repos_survives_restart(start_workbench, agent_bin):
+    from chain_checks import wait_for
+
+    with start_workbench("dual", agent_bin=agent_bin) as hub, httpx.Client(
+        base_url=hub.base_url, timeout=15,
+    ) as client:
+        url = f"/api/specs/{hub.spec_slug}"
+        (hub.beta_root / "verify/ui-smoke.md").write_text("# Beta smoke\n", encoding="utf-8")
+        main = client.post(url + "/session", json={}).raise_for_status().json()
+        record_transcript(hub, client, main, "main")
+        projects = ["alpha-app", "beta-lib"]
+        cases = [{"project": name, "name": "ui-smoke"} for name in projects]
+        previews = [
+            cli(hub, "verify", "run", hub.spec_slug, "--verify", name + ":ui-smoke.md",
+                "--changed-projects", "alpha-app,beta-lib", "--note", "双仓验证")
+            for name in projects
+        ]
+        invalid = client.post(url + "/verify-sessions", json={
+            "verifies": [cases[0], {"project": "beta-lib", "name": "missing"}],
+        })
+        assert invalid.status_code == 404
+        assert not any((root / "outputs").exists() for root in (hub.alpha_root, hub.beta_root))
+        assert [s["session_id"] for s in client.get(url).json()["sessions"]] == [main["session_id"]]
+        tabs = client.post(url + "/verify-sessions", json={
+            "verifies": cases, "changed_projects": projects, "note": "双仓验证",
+        }).raise_for_status().json()["sessions"]
+        assert [tab["project"] for tab in tabs] == projects
+        assert len({tab["output_dir"] for tab in tabs}) == 2
+        for tab, preview, root in zip(tabs, previews, [hub.alpha_root, hub.beta_root], strict=True):
+            assert Path(tab["cwd"]) == root == Path(preview["cwd"])
+            assert Path(tab["output_dir"]).parent == root / "outputs/verify"
+            probe = hub.data_dir / (tab["session_id"] + ".probe")
+            wait_for(lambda: probe.exists() and probe.stat().st_size)
+            args = json.loads(probe.read_text(encoding="utf-8-sig"))["args"]
+            assert preview["prompt"].replace(preview["output_dir"], tab["output_dir"]) in args
+            record_transcript(hub, client, tab, tab["claude_session_id"])
+            log = Path(tab["terminal_log_path"])
+            wait_for(lambda: log.exists() and log.stat().st_size)
+
+        closed, kept = tabs
+        hook = f"/api/sessions/{closed['session_id']}/hook"
+        stop = {"hook_event_name": "Stop", "last_assistant_message": "[TASK:passed]"}
+        assert client.post(hook, json=stop).json()["hook_output"]["decision"] == "block"
+        assert "hook_output" not in client.post(hook, json=stop).json()
+        for tab in tabs:
+            Path(tab["report_path"]).write_text("# Fail " + tab["project"], encoding="utf-8")
+        assert "hook_output" not in client.post(f"/api/sessions/{kept['session_id']}/hook", json=stop).json()
+        client.delete(f"/api/sessions/{closed['session_id']}").raise_for_status()
+        detail = client.get(url).json()
+        assert detail["session"]["session_id"] == main["session_id"]
+        assert detail["claude_session_id"] == "main"
+        assert detail["workflow"]["task"] != "passed"
+
+    with start_workbench("dual", restart=True, agent_bin=agent_bin) as hub, httpx.Client(
+        base_url=hub.base_url, timeout=15,
+    ) as client:
+        assert client.get(url).json()["resumable_verify_count"] == 1
+        restore = url + "/verify-sessions/restore"
+        restored, = client.post(restore).raise_for_status().json()["sessions"]
+        assert restored["resumed"]
+        binding = "Binding --resume " + kept["claude_session_id"]
+        wait_for(lambda: binding in Path(restored["terminal_log_path"]).read_text(encoding="utf-8"))
+        for key in ("project", "cwd", "output_dir", "report_path", "terminal_log_path", "claude_session_id"):
+            assert restored[key] == kept[key]
+        assert client.post(restore).raise_for_status().json()["sessions"] == []
+        assert client.get(url).json()["claude_session_id"] == "main"
+        for tab in tabs:
+            assert Path(tab["terminal_log_path"]).read_bytes().strip()
+            assert Path(tab["report_path"]).read_text(encoding="utf-8") == "# Fail " + tab["project"]
+
+        client.delete(f"/api/sessions/{restored['session_id']}").raise_for_status()
+
+    # Simulate interruption between recording the restored session and retiring its predecessor.
+    with closing(sqlite3.connect(hub.data_dir / "spec_hub.db")) as db:
+        assert db.execute("UPDATE sessions SET closed_by_user=0 WHERE id=?", (kept["session_id"],)).rowcount == 1
+        db.commit()
+    with start_workbench("dual", restart=True, agent_bin=agent_bin) as hub, httpx.Client(
+        base_url=hub.base_url, timeout=15,
+    ) as client:
+        assert client.get(url).json()["resumable_verify_count"] == 0
+        assert client.post(restore).raise_for_status().json()["sessions"] == []
+        assert client.get(url).json()["claude_session_id"] == "main"

@@ -15,6 +15,25 @@ python -m pytest verify/e2e/test_workbench_e2e.py::test_versions_home_and_local_
 python -m pytest verify/e2e/test_workbench_e2e.py::test_chat_and_enhance_leave_main_untouched -v -ra
 ```
 
+## refresh
+
+```powershell
+# B14 Ctrl+K 跨项目选择后清除原 Verify 弹窗和勾选
+python -m pytest verify/e2e/test_refresh_e2e.py::test_verify_selection_does_not_follow_palette -v -ra
+# B09、B14 在 Verify 与聊天启动期间外部编辑正文
+python -m pytest verify/e2e/test_refresh_e2e.py::test_side_tab_launch_during_document_refresh -v -ra
+# B01 启动请求断网后恢复
+python -m pytest verify/e2e/test_refresh_e2e.py::test_online_after_failed_boot -v -ra
+# B01 预热旧版脚本缓存及新上下文
+python -m pytest verify/e2e/test_refresh_e2e.py::test_module_cache_upgrade -v -ra
+# B05 跨项目迟到响应与在途变更
+python -m pytest verify/e2e/test_refresh_e2e.py::test_late_selection_and_dirty_read -v -ra
+# B02、B05、B17 隐藏暂停、聚焦补查、项目与订单校准
+python -m pytest verify/e2e/test_refresh_e2e.py::test_hidden_resume_and_calibration -v -ra
+# B08 重连后保留输入焦点、终端实例
+python -m pytest verify/e2e/test_refresh_e2e.py::test_reconnect_keeps_focus_and_terminal -v -ra
+```
+
 ## agent_settings
 
 ```powershell
@@ -33,7 +52,11 @@ python -m pytest verify/e2e/test_session_e2e.py::test_real_conpty_multi_session_
 python -m pytest verify/e2e/test_session_e2e.py::test_websocket_close_codes -v -ra
 # B08 WebSocket 重放与隔离
 python -m pytest verify/e2e/test_session_e2e.py::test_websocket_replay_and_isolation -v -ra
-# B08 主会话恢复与新建
+# B08 独立 ConPTY 输入、缩放、增量续接与退出
+python -m pytest verify/e2e/test_session_e2e.py::test_standalone_terminal -v -ra
+# B08 读取线程启动前观测到进程退出，停止时仍须释放连接
+python -m pytest verify/e2e/test_session_e2e.py::test_exit_observed_before_reader_start -v -ra
+# B08 主会话恢复与新建，核对 SessionStart 自定义长路径更新绑定、跨项目回调不改内存与数据库，并分别执行生成的 Hook 脚本
 python -m pytest verify/e2e/test_session_e2e.py::test_resume_and_fresh_main -v -ra
 # B08 拒绝其他目录和聊天绑定
 python -m pytest verify/e2e/test_session_e2e.py::test_resume_rejects_other_directory_and_chat -v -ra
@@ -46,6 +69,12 @@ python -m pytest verify/e2e/test_session_e2e.py::test_resume_rejects_other_direc
 python -m pytest verify/e2e/test_verify_e2e.py::test_discovery_and_dirty_recommendations -v -ra
 # B14 预览不启动、有效启动一次
 python -m pytest verify/e2e/test_verify_e2e.py::test_cli_preview_and_launch -v -ra
+# B13–B14 同名仓库的歧义请求在启动前整批拒绝
+python -m pytest verify/e2e/test_verify_e2e.py::test_ambiguous_workspace_target_never_launches -v -ra
+# B13–B15 父子仓同名案例，预览、并行启动、Stop、关闭及一次恢复
+python -m pytest verify/e2e/test_verify_e2e.py::test_same_case_across_repos_survives_restart -v -ra
+# B15 无输出目录的旧页签恢复中断后，关闭状态按原生会话隔离
+python -m pytest verify/e2e/test_verify_e2e.py::test_legacy_recovery_after_interrupted_retirement -v -ra
 # B15 旧库升级与一次恢复
 python -m pytest verify/e2e/test_verify_e2e.py::test_upgrade_and_restore_once -v -ra
 # B15 完成或归档后不恢复
@@ -80,4 +109,4 @@ python -m pytest verify/e2e/test_isolation_e2e.py::test_occupied_port -v -ra
 - workbench 核对版本、静态资源、Chat 和增强隔离。只查多页签时追加节点名 `::test_multi_tab_verify_and_zero_js_errors` 到文件名。对照 01–04 截图、主会话 ID 和两个独立 terminal.log，输入标记只能出现在第一个 Verify 页签。
 - agent_settings 核对设置页、配置优先级、七类角色及 CLI 预览。Archive 只验证配置解析，未发起发布。Reviewer 须从本用例的 reviewer-repo 启动，核对工作目录与临时用户的信任记录均未指向开发仓。
 - session 核对跨项目输入、续接、截断、Hook 与主绑定。主会话恢复和新建分别在终端核对探针收到的 `--resume` 和 `--session-id`。其他项目的转录和同目录 Chat 都不能用来恢复主绑定。握手前服务拒绝连接时，网络层返回 HTTP 403，另在 ASGI 层核对 4403 和 4404。
-- verify 核对仓库去重和推荐集合、命令行预览与受控启动、旧库升级与恢复。检查 launches.txt，预览和无效引用均不得启动探针，有效实启只记录一次。对照各实例 cli.jsonl、server.log、processes.jsonl 和合成库中的会话标记，核对恢复前后页签顺序和输出目录，并在每个 terminal.log 中查验对应的 `Binding --resume` 记录。已有报告时 Stop 放行只代表文件存在。
+- verify 核对仓库去重和推荐集合、命令行预览与受控启动、旧库升级与恢复。检查 launches.txt，预览和无效引用均不得启动探针，有效实启只记录一次。对照各实例 cli.jsonl、server.log、processes.jsonl 和合成库中的会话标记，核对恢复前后页签顺序和输出目录，并在每个 terminal.log 中查验对应的 `Binding --resume` 记录。已有报告时 Stop 放行只代表文件存在。 双仓场景核对 `dual/` 下两份报告与日志、预览和启动提示、主会话绑定及子仓恢复后的项目名。已关闭的父仓页签不再恢复。

@@ -6,17 +6,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from spec_hub.storage import SQLiteStore, resolve_paths
-from spec_hub.workflow import (
-    DEFAULT_MAX_ROUNDS,
-    LESSON_WF_ID,
-    SPEC_WF_ID,
-    WorkflowEvent,
-    WorkflowStore,
-    initial_workflow_state,
-    reduce_workflow,
-    replay_workflow,
-)
+from spec_hub.config import resolve_paths
+from spec_hub.database import SQLiteStore
+from spec_hub.core.workflow import WorkflowEvent, initial_workflow_state, reduce_workflow, replay_workflow
+from spec_hub.core.workflow_prompts import DEFAULT_MAX_ROUNDS, LESSON_WF_ID, SPEC_WF_ID
+from spec_hub.core.workflow_store import WorkflowStore
 
 
 class TestWorkflowReducerAndStore(unittest.TestCase):
@@ -221,6 +215,24 @@ class TestWorkflowReducerAndStore(unittest.TestCase):
         self.assertEqual(st_prog.gate_reason, "")
         self.assertEqual(st_prog.last_verdict, "")
 
+    def test_dispatch_rejects_stale_skipped_and_blocked_phases(self):
+        from dataclasses import replace
+        from spec_hub.core.workflow import dispatch_target
+
+        phases = [{"id": "P1", "completed": False}, {"id": "P2", "completed": False}]
+        state = initial_workflow_state("draft", status="saved")
+        for invalid in ("P2", "P9", ""):
+            with self.assertRaises(RuntimeError):
+                dispatch_target(state, phases, invalid)
+        phases[0]["completed"] = True
+        self.assertEqual(dispatch_target(state, phases, "p2"), "P2")
+        for task in ("exec", "review", "escalated", "max_rounds", "interrupted"):
+            with self.assertRaises(RuntimeError):
+                dispatch_target(replace(state, wf="P1", task=task), phases, "P2")
+        phases[1]["completed"] = True
+        with self.assertRaises(RuntimeError):
+            dispatch_target(state, phases, "P2")
+
     def test_interrupt_and_full_replay_equivalence_across_restart(self) -> None:
         events = [
             WorkflowEvent("SpecDraftStarted"),
@@ -281,7 +293,7 @@ class TestWorkflowReducerAndStore(unittest.TestCase):
         self.assertIn("默认禁止全量回归", instruction)
 
         # L2 forbidden next_cmd (e.g. git commit / editing preferences) is blocked by gate -> escalated with visible reason
-        bad_cmd = "修改 spec_hub/reviews/preferences/pref-code-health.md 并执行 git commit -m fix"
+        bad_cmd = "修改 spec_hub/assets/preferences/pref-code-health.md 并执行 git commit -m fix"
         st3, eff3 = reduce_workflow(
             st2,
             WorkflowEvent(

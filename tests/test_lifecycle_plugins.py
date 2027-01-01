@@ -8,9 +8,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from spec_hub.plugins import HookBlockedError, PluginRegistry
-from spec_hub.specs import SpecService
-from spec_hub.storage import resolve_paths
+from spec_hub.core.hooks import HookBlockedError
+from spec_hub.core.plugin import PluginRegistry
+from spec_hub.core.spec import SpecService
+from spec_hub.config import resolve_paths
 
 
 def _create_plugin(
@@ -44,7 +45,7 @@ class TestLifecyclePlugins(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             service = SpecService(resolve_paths(root / "data"))
-            service.add_project("demo", root)
+            service.projects.register("demo", root)
             spec = service.new_spec("missing", project_name="demo")
             Path(spec["file_path"]).rename(root / "withheld.md")
             before = service.specs.get("missing")
@@ -57,7 +58,7 @@ class TestLifecyclePlugins(unittest.TestCase):
         from tests.fakes import FakeGit
 
         with tempfile.TemporaryDirectory() as td, patch(
-            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+            "spec_hub.core.plugin._run_git", FakeGit().run_registry_git
         ):
             root = Path(td)
             paths = resolve_paths(root / "data")
@@ -92,7 +93,7 @@ class TestLifecyclePlugins(unittest.TestCase):
             return rename(path, target)
 
         with tempfile.TemporaryDirectory() as td, patch(
-            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+            "spec_hub.core.plugin._run_git", FakeGit().run_registry_git
         ):
             root = Path(td)
             paths = resolve_paths(root / "data")
@@ -115,7 +116,7 @@ class TestLifecyclePlugins(unittest.TestCase):
         from tests.fakes import FakeGit
 
         with tempfile.TemporaryDirectory() as td, patch(
-            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+            "spec_hub.core.plugin._run_git", FakeGit().run_registry_git
         ):
             root = Path(td)
             paths = resolve_paths(root / "data")
@@ -123,7 +124,7 @@ class TestLifecyclePlugins(unittest.TestCase):
             source = _create_plugin(root / "demo.git", name="demo", hooks=[], script_body="old")
             registry.install(str(source), ref="stable")
             (source / "hook.py").write_text("new", encoding="utf-8")
-            with patch("spec_hub.plugins.registry._rmtree_force", side_effect=PermissionError), \
+            with patch("spec_hub.core.plugin._rmtree_force", side_effect=PermissionError), \
                     self.assertRaisesRegex(RuntimeError, "已安装.*清理失败") as error:
                 registry.install(str(source), ref="next")
             work, = paths.plugins_dir.glob(".staging-*")
@@ -135,7 +136,7 @@ class TestLifecyclePlugins(unittest.TestCase):
         from tests.fakes import FakeGit
 
         with tempfile.TemporaryDirectory() as td, patch(
-            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+            "spec_hub.core.plugin._run_git", FakeGit().run_registry_git
         ):
             root = Path(td)
             paths = resolve_paths(root / "data")
@@ -152,11 +153,11 @@ class TestLifecyclePlugins(unittest.TestCase):
                     self.assertEqual(list(paths.plugins_dir.iterdir()), [directory])
 
     def test_git_install_retries_registry_and_cleanup_locks(self) -> None:
-        from spec_hub.plugins.registry import _rmtree_force
+        from spec_hub.core.plugin import _rmtree_force
         from tests.fakes import FakeGit
 
         with tempfile.TemporaryDirectory() as td, patch(
-            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+            "spec_hub.core.plugin._run_git", FakeGit().run_registry_git
         ):
             root = Path(td)
             paths = resolve_paths(root / "data")
@@ -179,7 +180,7 @@ class TestLifecyclePlugins(unittest.TestCase):
                 return _rmtree_force(path)
 
             with patch.object(Path, "replace", autospec=True, side_effect=replace_after_lock) as swap, patch(
-                "spec_hub.plugins.registry._rmtree_force", side_effect=cleanup_after_lock,
+                "spec_hub.core.plugin._rmtree_force", side_effect=cleanup_after_lock,
             ) as cleanup:
                 registry.install(str(source), ref="new")
             self.assertEqual(swap.call_count, 2)
@@ -202,7 +203,7 @@ class TestLifecyclePlugins(unittest.TestCase):
             return rename(path, target)
 
         with tempfile.TemporaryDirectory() as td, patch(
-            "spec_hub.plugins.registry._run_git", FakeGit().run_registry_git
+            "spec_hub.core.plugin._run_git", FakeGit().run_registry_git
         ), patch.object(Path, "rename", locked_once):
             root = Path(td)
             paths = resolve_paths(root / "data")
@@ -222,8 +223,8 @@ class TestLifecyclePlugins(unittest.TestCase):
             proj_b = tmp_path / "proj-b"
             proj_a.mkdir()
             proj_b.mkdir()
-            service.add_project("proj-a", proj_a)
-            service.add_project("proj-b", proj_b)
+            service.projects.register("proj-a", proj_a)
+            service.projects.register("proj-b", proj_b)
 
             plg_dir = _create_plugin(
                 tmp_path / "ext-tracker",
@@ -270,7 +271,7 @@ class TestLifecyclePlugins(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
             fake_git = FakeGit()
-            with patch("spec_hub.plugins.registry._run_git", fake_git.run_registry_git):
+            with patch("spec_hub.core.plugin._run_git", fake_git.run_registry_git):
                 paths = resolve_paths(tmp_path / "hub-data")
                 plugins = PluginRegistry(paths)
 
@@ -308,7 +309,7 @@ class TestLifecyclePlugins(unittest.TestCase):
 
             proj = tmp_path / "p1"
             proj.mkdir()
-            service.add_project("p1", proj)
+            service.projects.register("p1", proj)
             service.new_spec("s1", project_name="p1", title="Spec 1", no_hooks=True)
 
             bad_json = _create_plugin(
@@ -375,7 +376,7 @@ class TestLifecyclePlugins(unittest.TestCase):
             assert archived["status"] == "archived"
 
     def test_before_session_start_hook_injects_session_env(self) -> None:
-        from spec_hub.plugins import HookDispatcher
+        from spec_hub.core.hooks import HookDispatcher
 
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
@@ -419,7 +420,7 @@ class TestLifecyclePlugins(unittest.TestCase):
 
             proj = tmp_path / "proj"
             proj.mkdir()
-            service.add_project("proj", proj)
+            service.projects.register("proj", proj)
             service.new_spec("arch-ext", project_name="proj", title="Archive Ext", no_hooks=True)
             service.set_status("arch-ext", "in_progress", no_hooks=True)
 
@@ -481,7 +482,7 @@ class TestLifecyclePlugins(unittest.TestCase):
                 "# Old Spec\n\n> 状态：已归档\n> ext_ticket_id: 202\n",
                 encoding="utf-8",
             )
-            service.add_project("proj", proj)
+            service.projects.register("proj", proj)
 
             plg = _create_plugin(
                 tmp_path / "plg-import-sync",

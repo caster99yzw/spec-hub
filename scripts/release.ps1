@@ -34,6 +34,8 @@ try {
     }
     Invoke-ReleaseStep $Python @("-m", "pytest", "-q", "-rs")
 
+    Invoke-ReleaseStep $Python @("-m", "pytest", "verify/e2e/test_archive_e2e.py::TestArchiveRelease", "-q", "-rs")
+
     $output = Join-Path $root "dist/v$version"
     Invoke-ReleaseStep $Python @("-m", "build", "--outdir", $output)
     $wheel = Join-Path $output "spec_hub-$version-py3-none-any.whl"

@@ -1,4 +1,4 @@
-"""L3 integration tests: WorkflowEngine, Hook translation, Subagent guard, Lesson & Reviewer workspace."""
+"""L3 integration tests: WorkflowCoordinator, Hook translation, Subagent guard, Lesson & Reviewer workspace."""
 
 from __future__ import annotations
 
@@ -11,9 +11,10 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from spec_hub.storage import resolve_paths
-from spec_hub.workbench import create_app
-from spec_hub.workflow import inspect_transcript_tail
+from spec_hub.config import resolve_paths
+from spec_hub.app import create_app
+from spec_hub.runtime.claude_transcript import inspect_transcript_tail
+from spec_hub.core.task_protocol import parse_terminal_task_outcome
 from tests.fakes import FakePtyProcess
 
 
@@ -40,8 +41,8 @@ def _write_pref(prefs_dir: Path, filename: str, *, pref_id: str, title: str, sco
 
 class TestWorkbenchWorkflowIntegration(unittest.TestCase):
     def setUp(self) -> None:
-        from spec_hub.workbench import distiller as dist_mod
-        from spec_hub.workbench import sessions as sess_mod
+        from spec_hub.core import distill as dist_mod
+        from spec_hub.runtime import claude as sess_mod
 
         self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmp_path = Path(self._td.name).resolve()
@@ -51,7 +52,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
         env = patch.dict("os.environ", {"SPECHUB_PTY_CMD": _shell_cmd()})
         env.start()
         self.addCleanup(env.stop)
-        p1 = patch.object(sess_mod, "_spawn_pty", FakePtyProcess.spawn)
+        p1 = patch("spec_hub.runtime.terminal._spawn_pty", FakePtyProcess.spawn)
         p2 = patch.object(
             dist_mod,
             "run_headless_claude_distill",
@@ -71,6 +72,44 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_new_prompt_excludes_previous_verdict_before_last_message_is_flushed(self):
+        path = _write_jsonl(self.tmp_path / "turn.jsonl", [
+            {"type": "assistant", "uuid": "old", "content": "[TASK:passed]"},
+            {"type": "user", "uuid": "new", "content": "复查最新改动"},
+        ])
+        current = inspect_transcript_tail(path, fallback_assistant_text="[TASK:escalated]")
+        self.assertEqual(current.last_assistant_text, "[TASK:escalated]")
+        self.assertNotEqual(current.turn_id, "old")
+        self.assertEqual(inspect_transcript_tail(path).last_assistant_text, "")
+
+    def test_stop_after_tool_result_uses_current_reply_and_keeps_prompt(self):
+        path = _write_jsonl(self.tmp_path / "after-edit.jsonl", [
+            {"type": "user", "uuid": "u1", "content": "复审"},
+            {"type": "assistant", "uuid": "progress", "content": [
+                {"type": "text", "text": "正在修改文件"},
+                {"type": "tool_use", "name": "Edit", "id": "edit-1"},
+            ]},
+            {"type": "user", "uuid": "result", "content": [
+                {"type": "tool_result", "tool_use_id": "edit-1", "content": "OK"},
+            ]},
+        ])
+        turn = inspect_transcript_tail(path, fallback_assistant_text="[TASK:review]")
+        self.assertEqual(turn.last_assistant_text, "[TASK:review]")
+        self.assertEqual(turn.turn_id, "prompt:u1")
+        self.assertTrue(turn.mutated_in_turn)
+        self.assertFalse(turn.user_interrupted)
+
+    def test_identical_stop_text_on_distinct_unflushed_turns(self):
+        path = self.tmp_path / "partial.jsonl"
+
+        def stop(prompt_id):
+            _write_jsonl(path, [{"type": "user", "uuid": prompt_id, "content": "复审"}])
+            return inspect_transcript_tail(path, fallback_assistant_text="[TASK:review]").turn_id
+
+        first = stop("u1")
+        self.assertEqual(first, stop("u1"))
+        self.assertNotEqual(first, stop("u2"))
+
     def test_inspect_transcript_tail_strict_last_line_mutation_and_interrupt(self) -> None:
         tp = self.tmp_path / "t1.jsonl"
         # 1) Exact last line `[TASK:passed]` matches and detects zero mutations
@@ -89,7 +128,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
             ],
         )
         tail = inspect_transcript_tail(tp)
-        self.assertEqual(tail.verdict, "passed")
+        self.assertEqual(parse_terminal_task_outcome(tail.last_assistant_text)[0], "passed")
         self.assertFalse(tail.mutated_in_turn)
         self.assertEqual(tail.turn_id, "a-1")
         self.assertFalse(tail.user_interrupted)
@@ -113,7 +152,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
             ],
         )
         tail_mut = inspect_transcript_tail(tp)
-        self.assertEqual(tail_mut.verdict, "review")
+        self.assertEqual(parse_terminal_task_outcome(tail_mut.last_assistant_text)[0], "review")
         self.assertTrue(tail_mut.mutated_in_turn)
 
         # 3) Prose mentioning `[TASK:passed]` without standalone last line -> verdict is None
@@ -130,7 +169,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 },
             ],
         )
-        self.assertIsNone(inspect_transcript_tail(tp).verdict)
+        self.assertIsNone(parse_terminal_task_outcome(inspect_transcript_tail(tp).last_assistant_text)[0])
 
         # 4) User interrupt detection (real user text interrupt -> True)
         _write_jsonl(
@@ -180,8 +219,8 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
         )
         tail_cmd = inspect_transcript_tail(tp)
         self.assertFalse(tail_cmd.user_interrupted)
-        self.assertEqual(tail_cmd.verdict, "review")
-        self.assertEqual(tail_cmd.next_cmd, "运行 python -m unittest tests.test_workflow 并复查")
+        self.assertEqual(parse_terminal_task_outcome(tail_cmd.last_assistant_text)[0], "review")
+        self.assertEqual(parse_terminal_task_outcome(tail_cmd.last_assistant_text)[1], "运行 python -m unittest tests.test_workflow 并复查")
         self.assertEqual(tail_cmd.turn_id, "a-4")
 
     def test_spec_and_coding_workflow_with_all_todos_checked_still_reviews_phase(self) -> None:
@@ -190,14 +229,14 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
         proj_dir.mkdir()
         paths = resolve_paths(self.tmp_path / "hub-data")
         app = create_app(paths)
-        app.state.workflow_engine.inject_delay = 0.0
+        app.state.coordinator.inject_delay = 0.0
 
         injected: list[tuple[str, str]] = []
         orig_submit = app.state.sessions.submit_line
 
-        def _capture_submit(sid: str, text: str, *, enter_delay: float = 0.15) -> None:
+        def _capture_submit(sid: str, text: str, *, enter_delay: float = 0.15, **options) -> None:
             injected.append((sid, text))
-            orig_submit(sid, text, enter_delay=enter_delay)
+            orig_submit(sid, text, enter_delay=enter_delay, **options)
 
         with patch.object(app.state.sessions, "submit_line", side_effect=_capture_submit):
             with TestClient(app) as client:
@@ -335,7 +374,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
         proj_dir.mkdir()
         paths = resolve_paths(self.tmp_path / "hub-data-sub")
         app = create_app(paths)
-        app.state.workflow_engine.inject_delay = 0.0
+        app.state.coordinator.inject_delay = 0.0
 
         injected: list[str] = []
         with patch.object(
@@ -408,7 +447,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
 
     @patch.dict("os.environ", SPECHUB_PREFERENCES_DIR="")
     def test_lesson_two_round_review_and_reviewer_profile_isolation(self) -> None:
-        from spec_hub.storage.paths import get_repo_root
+        from spec_hub.config import get_repo_root
 
         proj_dir = self.tmp_path / "proj-les"
         proj_dir.mkdir()
@@ -421,7 +460,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
             scope="spec, coding, lesson",
         )
         app = create_app(paths)
-        app.state.workflow_engine.inject_delay = 0.0
+        app.state.coordinator.inject_delay = 0.0
 
         injected: list[str] = []
         with patch.object(
@@ -435,7 +474,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                     "/api/projects",
                     json={"name": "spec-hub", "root_path": str(get_repo_root())},
                 )
-                lesson = app.state.service.create_lesson(
+                lesson = app.state.service.lessons.create(
                     project_name="proj-les",
                     title="不要硬编码黑名单",
                     status="draft",
@@ -492,7 +531,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                     f"/api/sessions/{sdata['session']['session_id']}/hook",
                     json={"hook_event_name": "UserPromptSubmit", "session_id": "rev-uuid-123"},
                 )
-                self.assertEqual(app.state.sessions.get_saved_reviewer_session_id(), "rev-uuid-123")
+                self.assertEqual(app.state.sessions.bindings.get_saved_reviewer_session_id(), "rev-uuid-123")
 
     def test_visible_lesson_distill_card_auto_review_promote_and_active_work_api(self) -> None:
         proj_dir = self.tmp_path / "proj-vdis"
@@ -500,7 +539,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
         paths = resolve_paths(self.tmp_path / "hub-data-vdis")
         app = create_app(paths)
         app.state.sessions.server_base_url = "http://127.0.0.1:8770"
-        app.state.workflow_engine.inject_delay = 0.0
+        app.state.coordinator.inject_delay = 0.0
 
         injected: list[str] = []
         with patch.object(
@@ -519,7 +558,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 self.assertFalse(aw0["has_active"])
 
                 # Launch visible lesson distill -> creates draft LESSON card ('提炼中') + visible session
-                launched = app.state.workflow_engine.start_visible_lesson_distill(
+                launched = app.state.distiller.visible_distill_launcher(
                     spec=spec,
                     claude_session_id="src-csid-1",
                     transcript_path=str(self.tmp_path / "src.jsonl"),
@@ -590,7 +629,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                     mode="implement",
                     cwd=str(proj_dir),
                 )
-                les2 = app.state.service.create_lesson(
+                les2 = app.state.service.lessons.create(
                     project_name="proj-vdis",
                     title="Discard Me",
                     status="draft",
@@ -617,7 +656,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
         proj_dir.mkdir()
         paths = resolve_paths(self.tmp_path / "hub-data-rearm")
         app = create_app(paths)
-        app.state.workflow_engine.inject_delay = 0.0
+        app.state.coordinator.inject_delay = 0.0
 
         injected: list[str] = []
         with patch.object(

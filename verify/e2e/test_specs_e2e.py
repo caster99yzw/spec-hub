@@ -1,12 +1,13 @@
-"""B04–B06. Cross-check CLI, disk, live APIs and refreshed browser state."""
+"""B03–B06. Cross-check CLI, disk, live APIs and refreshed browser state."""
 import hashlib
 from pathlib import Path
 
 import httpx
 from playwright.sync_api import expect
 
-from spec_hub.specs import SpecService
-from spec_hub.storage import resolve_paths
+from spec_hub.core.spec import SpecService
+from spec_hub.config import resolve_paths
+from chain_checks import plugin
 from workbench_checks import cli, workbench_page
 
 
@@ -78,7 +79,7 @@ def test_search_catalog_and_restart(start_workbench, browser):
         digest = hashlib.sha256(path.read_bytes()).digest()
         expected = _search_snapshot(hub)
         assert "星云检索" in cli(hub, "show", doc["code"])["title"]
-        lesson = SpecService(resolve_paths(hub.data_dir)).create_lesson(
+        lesson = SpecService(resolve_paths(hub.data_dir)).lessons.create(
             project_name="alpha-app", title="查询经验", source_spec_slug="first", status="saved",
             redlines="保留隔离目录", pitfalls="命中集合漂移", touched_paths=["src/index.py"],
         )
@@ -134,11 +135,21 @@ def test_todo_status_and_archive(live_workbench, browser):
         page.locator('.spec-card[data-slug="gates"]').click()
         stage = page.locator("#btn-stage-action")
         expect(stage).to_have_text("保存")
+        selection = page.evaluate("state.selection")
+        pending = []
+        writes = []
+        page.on("request", lambda r: writes.append(r.url) if r.method == "POST" else None)
+        page.route("**/gates/status", lambda route: pending.append(route), times=1)
+        with page.expect_request("**/gates/status"):
+            stage.click()
+            if page.locator("#btn-force-gate").is_visible():
+                page.click("#btn-force-gate")
         stage.click()
-        page.locator('#btn-force-gate:visible, #btn-stage-action[data-action="implement"]').first.wait_for()
-        if page.locator("#btn-force-gate").is_visible():
-            page.click("#btn-force-gate")
+        assert len(pending) == 1
+        pending.pop().continue_()
         expect(stage).to_have_text("开始执行")
+        assert page.evaluate("state.selection") == selection
+        assert writes == [hub.base_url + "/api/specs/gates/status"]
         check_status("saved")
         stage.click()
         page.wait_for_function("() => state.selectedSpec.status === 'in_progress'")
@@ -160,3 +171,49 @@ def test_todo_status_and_archive(live_workbench, browser):
     check_status("archived")
     assert archived["status"] == "archived" and not path.exists()
     assert Path(archived["file_path"]).is_file()
+
+
+def test_linked_todo_preserves_original_bytes(live_workbench):
+    hub = live_workbench
+    external = hub.unrelated_root / "linked.md"
+    original = "# 独立文档\n### P1: Demo\r\n- [ ] first\n- [ ] second".encode("utf-8")
+    external.write_bytes(original)
+    slug = cli(hub, "register", external, "--project", "unrelated-proj")["slug"]
+    cli(hub, "todo", "check", slug, "P1", 1)
+    assert external.read_bytes() == original.replace(b"[ ]", b"[x]", 1)
+    with httpx.Client(base_url=hub.base_url) as client:
+        detail = client.get(f"/api/specs/{slug}").raise_for_status().json()
+        assert detail["phases"][0]["done"] == 1 and "[x] first" in detail["content"]
+        client.post(f"/api/specs/{slug}/todos/P1/1", json={"checked": False}).raise_for_status()
+    assert external.read_bytes() == original
+    assert cli(hub, "phases", slug)["done"] == 0
+
+
+def test_register_after_hook_edit(live_workbench):
+    hub = live_workbench
+    root = plugin(hub, {"before_save": "block"})
+    (root / "observe.py").write_text("""
+import json
+import os
+import sys
+from pathlib import Path
+
+payload = json.load(sys.stdin)
+path = Path(payload["spec"]["file_path"]).resolve()
+assert path.parent == Path(__file__).resolve().parent
+stamp = path.stat().st_mtime_ns + 2_000_000_000
+path.write_text("# Revised\\n> 状态：已保存\\n", encoding="utf-8")
+os.utime(path, ns=(stamp, stamp))
+print(json.dumps({"ok": True}))
+""", encoding="utf-8")
+    cli(hub, "plugin", "install", root)
+    with httpx.Client(base_url=hub.base_url) as client:
+        for name, explicit in (("infer", None), ("override", "in_progress")):
+            path = root / f"{name}.md"
+            path.write_text("# Original\n", encoding="utf-8")
+            options = ["--status", explicit] if explicit else []
+            rec = cli(hub, "register", path, "--project", "alpha-app", *options)
+            detail = client.get(f"/api/specs/{rec['slug']}").raise_for_status().json()
+            assert rec["status"] == detail["status"] == (explicit or "saved")
+            assert rec["title"] == detail["title"] == "Revised"
+            assert detail["content"] == path.read_text(encoding="utf-8")

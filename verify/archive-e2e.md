@@ -16,6 +16,8 @@ python -m pytest verify/e2e/test_archive_local_e2e.py::test_force_archive_and_no
 ## archive
 
 ```powershell
+# B19–B20 本地裸仓发布、冲突、中断与重试，发布脚本单独执行此组
+python -m pytest verify/e2e/test_archive_e2e.py::TestArchiveRelease -q -rs
 # B19 发布前置条件
 python -m pytest verify/e2e/test_archive_e2e.py::test_publication_preflight -v -ra
 # B18 进度与停止

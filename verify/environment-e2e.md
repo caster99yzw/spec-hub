@@ -1,25 +1,22 @@
-# Spec Hub 原生 Agent、联网提炼与桌面专项
+# Spec Hub 本地 Agent 与桌面专项
 
-适用于原生 CLI、模型发现、联网提炼或桌面壳变化。逐项确认下方条件。缺依赖时记录阻塞，未授权时禁止联网。
+适用于 CLI 诊断、模型目录、会话恢复或桌面壳变化。
 
 从仓根使用 Windows、Python 3.11+、dev 依赖和 Git。页面用例另需 Playwright Chromium、Edge 或 Chrome。按 [覆盖索引](e2e/coverage.md) 创建独立输出目录。每行可单选，参数化节点默认覆盖所有参数，可按收集清单追加 `[参数]`。同文件全部相关时用文件路径去掉双冒号及其后节点名，多选合并路径且去重。
 
-## B23 依赖与人工补验
+## B23 本地 Agent 集成
 
-空 PATH 用例独立执行。其余 agents 节点需要本机 Codex，终端链还需要浏览器。仅使用 Git 仓外临时项目、独立 CODEX_HOME 与回环服务。核查 native.jsonl 的版本、两次真实目录响应、400、线程 ID、回合及 Lesson 来源和 terminal.png。终端链设置页用替代目录，gpt-5.2 回答来自本地 SSE。目录可见、回环调用和联网调用分列，不能互相证明。
-
-distill 会实际调用 claude -p。仅在获准联网的专用测试账号下，把 CLAUDE_CONFIG_DIR 指向独立测试配置并设置 SPECHUB_E2E_ALLOW_CLAUDE=1。禁止复制个人密钥。核对合成对话、提炼文件、来源与目录索引，退出专用终端并回收测试配置。未授权时单选不执行，显式全量保留 skip。
-
-### B04、B07、B14 与 B23 原生交互
-
-1. 在获准的隔离账号和空白 PowerShell 中为每种 CLI 各建一个 Git 仓外项目。将 SPECHUB_DATA_DIR、SPECHUB_PREFERENCES_DIR、CLAUDE_CONFIG_DIR、CODEX_HOME 分设到本次测试目录，使用专用登录，清除 SPECHUB_PTY_CMD 和继承的服务凭据。记录 claude --version、codex --version、提供方和模型。注册 `spechub project add demo $project`，仅写合成内容到项目 verify/smoke.md，要求输出测试标记。
-2. `spechub ui` 的设置页选择被测 Agent。执行 `spechub create-session --project demo --query "起草演示 Spec，记住标记 resume-demo"`。另在工作台新建同类草稿并输入独立标记，观察 Claude SessionStart、UserPromptSubmit、Stop 或 Codex 原生日志，与 sessions、workflow 事件和终端比对。首回合完成只触发一次审查。若有首次信任提示只确认测试目录。
-3. 在工作台补充合成约束至至少三轮，关闭并恢复主会话，询问该草稿的独立标记。核对原生 ID、转录路径及回答。标记 done，核对提炼来源为原会话、Lesson 审查与入库。对独立草稿分别运行 `spechub agent <slug>`、`spechub claude <slug>`、`spechub codex <slug>` 及 `spechub verify run <slug> --verify demo:smoke --note smoke-marker`（替换实际 slug）。检查启动参数、工作目录、标记和 Verify 独立绑定。Verify 启动提示应包含标题、规范路径、备注和报告路径，正文由 Agent 读取。这里仅测试启动入口，禁止委派本轮验证。
-4. 保留脱敏事件、截图、ID、审查次数和实际响应来源，停止会话与服务，确认端口和子进程释放。未获准实调、Hook 缺失或无法恢复均记录对应阻塞或失败。
+运行下方 agents 用例。空 PATH 覆盖缺失诊断，其他用例需要本机 Codex CLI，终端链还需要浏览器。使用 Git 仓外临时项目、独立 CODEX_HOME 和回环服务，不传入个人凭据。检查 native.jsonl 中的版本、两次 app-server 目录结果、模拟 400 错误、线程 ID、回合和 Lesson 来源，并核对 terminal.png。终端链使用替代目录和本地 SSE 响应，检查三轮对话后恢复同一线程并新增一个回合。
 
 ## B24 Windows 桌面人工验收
 
-默认使用一次性 Windows 用户并确认桌面未重定向到真实用户。经用户明确授权可在当前桌面执行，保留数据、偏好、WebView2 用户目录和进程隔离。系统可能保留最近打开记录。安装待验版本、WebView2 和文档关联程序，先检查 PATH 中的 spechub 和 spechub-desktop 均属于测试环境。以下使用独立 PowerShell。
+本项目的 B24 默认在当前 Windows 桌面直接执行，无需逐次请求授权。隔离测试数据、偏好、WebView2 用户目录和进程，只操作本次创建的窗口、标签页和合成文件。快捷方式写入临时目录，保留真实桌面原件。系统可能保留最近打开记录。也可使用一次性 Windows 用户，先确认桌面未重定向到真实用户。
+
+安装待验版本、WebView2 和文档关联程序，先检查 PATH 中的 spechub 和 spechub-desktop 均属于测试环境。以下使用独立 PowerShell。
+
+### 真实服务与窗口回调
+
+`python -m pytest verify/e2e/test_desktop_e2e.py::test_desktop_close_callbacks -v -ra` 使用真实 Uvicorn 和窗口替身，检查图标、取消选目录、活动任务提示、关窗取消后服务可用、确认后端口释放。核对 `close.json`。此项不能替代下方实际桌面验收。
 
 ### 快捷方式
 
@@ -41,7 +38,7 @@ from unittest.mock import patch
 
 from win32com.client import Dispatch
 from spec_hub.cli import main
-from spec_hub.workbench import desktop
+from spec_hub.runtime import desktop
 
 with tempfile.TemporaryDirectory() as temp:
     link = Path(temp) / "Spec Hub.lnk"
@@ -102,6 +99,14 @@ spechub desktop --port 18764
 - 启动合成会话并保持工作中，另窗保存 `Invoke-RestMethod http://127.0.0.1:18764/api/active-work`。关窗提示须逐项吻合。先取消并验证仍能交互，再确认关闭。保存两次截图、进程树前后快照，确认原 PID 和监听均消失。
 - 仅关闭本次进程和测试标签页。只撤销确认由本次创建且目标未变的快捷方式，已有原件须核对哈希。导出脱敏证据后清理测试目录，仅销毁本次创建的一次性测试用户。
 
+## Windows 安装包工作台
+
+执行 README 的 `release.ps1 -CheckOnly` 后，在开发环境用独立证据目录运行下列命令。此项需要 .venv/release-check、PowerShell 和 Chromium，单独指定文件以避免日常离线收集依赖构建结果。检查仓外版本、首页和重连截图、health.json、static.json、模板目录与内容、新建及恢复会话的 Hook 和 processes.jsonl。此项使用本地探针，B24 桌面人工操作另验。
+
+```powershell
+python -m pytest verify/e2e/check_wheel.py::test_installed_workbench -v -ra
+```
+
 ## agents
 
 ```powershell
@@ -113,13 +118,6 @@ python -m pytest verify/e2e/test_agents_e2e.py::test_native_model_refresh -v -ra
 python -m pytest verify/e2e/test_agents_e2e.py::test_unavailable_model -v -ra
 # B23 核对原生 ID 和一次审查。恢复后保留原三回合且只新增一个回合，提炼来源一致
 python -m pytest verify/e2e/test_agents_e2e.py::test_agent_settings_and_codex_terminal -v -ra
-```
-
-## distill
-
-```powershell
-# B23 授权 Claude 后台提炼及目录索引
-python -m pytest verify/e2e/test_distill_e2e.py::test_real_headless_claude_distills_lesson_and_indexes_into_catalog -v -ra
 ```
 
 按节点保留命令、退出码、日志及相关截图或文件，汇总到本次根 report.md。核对 [分支预期](e2e/coverage.md#页面操作分支与预期)。检查夹具关闭浏览器、服务、监听端口和子进程，仅清理本次临时资源。失败、漏跑、所需环境或证据缺失立即停止提交和发布。

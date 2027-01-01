@@ -137,7 +137,8 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
         assert second["scope"]["changed"] == [".xbd/repos/beta-lib/新增.md", "README.md"]
         assert second["scope"]["matches_report"]
         assert "核对文档" in second["prompt"] and "检查 README.md 通过" in second["prompt"]
-        assert "仅增量复审" in second["prompt"]
+        assert second["scope"]["rules_changed"] and second["scope"]["full_read"]
+        assert "完整复读" in second["prompt"]
         (live_workbench.beta_root / "README.md").write_text("second fix", encoding="utf-8")
         assert not cli(live_workbench, *prompt)["scope"]["matches_report"]
 
@@ -262,3 +263,47 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
             json={"hook_event_name": "Stop", "session_id": "csid-coding-e2e", "transcript_path": str(tp)},
         )
         _wait_workflow(client, slug, expected_wf="P2", expected_task="passed")
+
+
+def test_review_changes_outside_previous_findings(live_workbench):
+    from chain_checks import log
+
+    hub = live_workbench
+    doc = cli(hub, "show", hub.spec_slug)
+    prompt = ("review", "prompt", "coding", hub.spec_slug, "--phase", "P1", "--series", "changes")
+    root = hub.alpha_root
+    extra = root / "outside.txt"
+    extra.write_text("before", encoding="utf-8")
+    first = cli(hub, *prompt, "--round", 1)
+    assert first["scope"]["full_read"]
+    with Path(doc["file_path"]).open("a", encoding="utf-8") as file:
+        file.write("\ncentral draft fix\n")
+    extra.rename(root / "renamed.txt")
+    cli(hub, "review", "record", hub.spec_slug, "--phase", "P1", "--series", "changes",
+        "--round", 1, "--issues", "previous issue", "--evidence", "fixture")
+    (root / "unreported.txt").write_text("extra problem", encoding="utf-8")
+    second = cli(hub, *prompt, "--round", 2)
+    scope = second["scope"]
+    log(hub, review=scope)
+    assert not scope["full_read"] and not scope["matches_report"]
+    assert "第 2 轮，仅增量复审。" in second["prompt"]
+    assert {"/@spec", "outside.txt", "renamed.txt", "unreported.txt"} <= set(scope["changed"])
+    assert "previous issue" in second["prompt"]
+    nested = hub.beta_root / "README.md"
+    original = nested.read_bytes()
+    try:
+        nested.write_bytes(original + b"\nChanged project rules\n")
+        changed = cli(hub, *prompt, "--round", 2)["scope"]
+        log(hub, review=changed)
+        assert ".xbd/repos/beta-lib/README.md" in changed["changed"]
+        assert changed["rules_changed"] and changed["full_read"]
+        assert changed["round"] == 2
+    finally:
+        nested.write_bytes(original)
+    pref = hub.data_dir / "preferences/pref-fixture.md"
+    pref.write_text("---\nid: pref-fixture\ntitle: Fixture\nscope: coding\n---\n\n- **Rule**: changed", encoding="utf-8")
+    third = cli(hub, *prompt, "--round", 3)
+    log(hub, review=third["scope"])
+    assert third["scope"]["rules_changed"] and third["scope"]["full_read"]
+    assert "/@preference/pref-fixture" in third["scope"]["changed"]
+    assert third["scope"]["round"] == 3

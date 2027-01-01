@@ -39,17 +39,19 @@ def _job(name):
 
 
 @contextmanager
-def serve(root: Path, directory: Path, port: int, env: dict):
+def serve(root: Path, directory: Path, port: int, env: dict, *, launcher: Path | None = None):
     data = directory / "data"
     log = directory / "server.log"
     url = f"http://127.0.0.1:{port}"
-    cmd = [sys.executable, "-m", "spec_hub.cli"]
+    cmd = [str(launcher)] if launcher else [sys.executable, "-m", "spec_hub.cli"]
     job = None
     if sys.platform == "win32":
         # Join before importing the CLI. The venv launcher may itself be a parent process.
         name = f"spechub-{uuid.uuid4()}"
         job = _job(name)
         cmd = [sys.executable, str(Path(__file__).resolve()), name]
+        if launcher:
+            cmd += ["--launcher", str(launcher)]
     cmd += ["--data-dir", str(data), "ui", "--port", str(port), "--no-browser"]
     with log.open("ab") as stream:
         proc = subprocess.Popen(cmd, cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT,
@@ -112,6 +114,8 @@ if __name__ == "__main__":
     handle = win32job.OpenJobObject(win32job.JOB_OBJECT_ASSIGN_PROCESS, False, sys.argv.pop(1))
     win32job.AssignProcessToJobObject(handle, win32api.GetCurrentProcess())
     handle.Close()
+    if sys.argv[1] == "--launcher":
+        sys.exit(subprocess.call(sys.argv[2:]))
     sys.path.insert(0, os.getcwd())
     from spec_hub.cli import main
 

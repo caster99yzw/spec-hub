@@ -11,13 +11,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from spec_hub.cli import main as cli_main
-from spec_hub.reviews import (
-    format_preference_index,
-    load_preferences,
-    parse_preference_file,
-)
-from spec_hub.specs import SpecService
-from spec_hub.storage.paths import get_builtin_preferences_dir, resolve_paths
+from spec_hub.core.preferences import format_preference_index, load_preferences, parse_preference_file
+from spec_hub.core.review_snapshot import review_round
+from spec_hub.core.spec import SpecService
+from spec_hub.core.workflow import WorkflowState
+from spec_hub.core.workflow_store import WorkflowStore
+from spec_hub.config import get_builtin_preferences_dir, resolve_paths
 
 
 def _run_cli(data_dir: Path, *args: str) -> tuple[int, str, str]:
@@ -54,11 +53,51 @@ def _write_pref(
 
 
 class TestPreferencesAndReviewCli(unittest.TestCase):
+    def test_inherited_empty_package_path_uses_current_preferences(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            package = root / "spec_hub"
+            assets = package / "assets"
+            stale = package / "reviews" / "preferences"
+            _write_pref(
+                assets / "preferences", "pref-current.md", pref_id="pref-current",
+                title="Current", scope="coding", body="## 规范\n- **Check** the current rules.",
+            )
+            with patch("spec_hub.config.ASSETS_DIR", assets), patch.dict(
+                "os.environ", SPECHUB_PREFERENCES_DIR=str(stale),
+            ):
+                for state in ("missing", "empty", "empty-overlay", "metadata"):
+                    if state == "empty":
+                        stale.mkdir(parents=True, exist_ok=True)
+                    elif state == "empty-overlay":
+                        (stale / "demo").mkdir()
+                    elif state == "metadata":
+                        (stale / ".gitkeep").touch()
+                    with self.subTest(state=state):
+                        code, output, err = _run_cli(root / "data", "pref", "list", "--json")
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual([row["id"] for row in json.loads(output)], ["pref-current"])
+                        self.assertEqual(stale.exists(), state != "missing")
+                        paths = resolve_paths(root / "data")
+                        self.assertEqual(paths.agent_env["SPECHUB_PREFERENCES_DIR"], str(assets / "preferences"))
+
+                _write_pref(
+                    stale / "demo", "custom.MD", pref_id="pref-project",
+                    title="Project", scope="coding", body="## 规范\n- **Check** the project rules.",
+                )
+                code, output, err = _run_cli(root / "data", "pref", "list", "--project", "demo", "--json")
+                self.assertEqual(code, 0, err)
+                self.assertEqual([row["id"] for row in json.loads(output)], ["pref-project"])
+
+            external = root / "empty"
+            with patch.dict("os.environ", SPECHUB_PREFERENCES_DIR=str(external)):
+                self.assertEqual(resolve_paths(root / "data").preferences_dir, external)
+
     def test_manual_review_baselines_are_isolated_and_missing_is_not_clean(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             data = Path(td) / "data"
             service = SpecService(resolve_paths(data))
-            service.add_project("demo", Path(td))
+            service.projects.register("demo", Path(td))
             service.new_spec("manual", project_name="demo", title="Manual", no_hooks=True)
 
             def read_scope(series, number):
@@ -69,7 +108,7 @@ class TestPreferencesAndReviewCli(unittest.TestCase):
                 self.assertEqual(code, 0, err)
                 return json.loads(out)["scope"]
 
-            with patch("spec_hub.reviews.incremental.snapshot", return_value={"a": "original"}) as scan:
+            with patch("spec_hub.core.review_snapshot.snapshot", return_value={"a": "original"}) as scan:
                 read_scope("a", 1)
                 self.assertIsNone(read_scope("b", 2)["changed"])
                 self.assertEqual(read_scope("a", 2)["changed"], [])
@@ -77,6 +116,67 @@ class TestPreferencesAndReviewCli(unittest.TestCase):
                 self.assertEqual(read_scope("a", 3)["changed"], ["a", "b"])
                 scan.return_value = None
                 self.assertIsNone(read_scope("a", 3)["changed"])
+
+    def test_review_uses_persisted_codex_thread(self):
+        from spec_hub.runtime.bindings import AgentBindings
+
+        with tempfile.TemporaryDirectory() as td:
+            service = SpecService(resolve_paths(Path(td) / "data"))
+            service.projects.register("demo", Path(td))
+            doc = service.new_spec("thread", project_name="demo", no_hooks=True)
+            AgentBindings(service.store).record_start(
+                session_id="sid", claude_session_id=None, spec_id=doc["id"],
+                project_id=doc["project_id"], mode="create", label="", cwd=td,
+            )
+
+            def scope(number):
+                state = WorkflowState(slug=doc["slug"], wf="S1", task="review",
+                                      review_round=number, version=number + 1)
+                with patch.object(WorkflowStore, "get_state", return_value=state), patch(
+                    "spec_hub.core.review_snapshot.snapshot", return_value={"/@spec": "same"}
+                ):
+                    return review_round(service.store, doc, None, None, None, domain="spec")
+
+            with service.store.connect() as conn:
+                conn.execute(
+                    "INSERT INTO agent_bindings(session_id, slug, cwd, role, profile, thread_id) VALUES (?, ?, ?, ?, ?, ?)",
+                    ("sid", doc["slug"], td, "main", '{"agent":"codex"}', "original"),
+                )
+            self.assertTrue(scope(1)["full_read"])
+            self.assertFalse(scope(2)["full_read"])
+            for thread in ("replacement", None):
+                with service.store.connect() as conn:
+                    conn.execute("UPDATE agent_bindings SET thread_id=? WHERE session_id='sid'", (thread,))
+                result = scope(2)
+                self.assertTrue(result["context_lost"])
+                self.assertTrue(result["full_read"])
+                self.assertEqual(result["round"], 2)
+
+    def test_document_review_requires_same_session_and_available_baseline(self):
+        for domain, phase in (("spec", "S1"), ("lesson", "L1")):
+            with self.subTest(domain=domain), tempfile.TemporaryDirectory() as td:
+                service = SpecService(resolve_paths(Path(td) / "data"))
+                doc = {"slug": "draft", "status": "draft", "project_root_path": td}
+
+                def scope(number, inputs):
+                    state = WorkflowState(
+                        slug="draft", wf=phase, task="review", review_round=number,
+                        version=number + 3, max_rounds=2,
+                    )
+                    with patch.object(WorkflowStore, "get_state", return_value=state), patch(
+                        "spec_hub.core.review_snapshot._review_inputs", return_value=inputs
+                    ):
+                        return review_round(service.store, doc, None, None, None, domain=domain)
+
+                before = {"/@spec": "a", "/@session": ["sid", "thread"]}
+                self.assertTrue(scope(1, before)["full_read"])
+                current = {**before, "/@spec": "b"}
+                self.assertFalse(scope(2, current)["full_read"])
+                for inputs in (None, {"/@spec": "b"}, {**current, "/@session": ["sid", "new"]}):
+                    result = scope(2, inputs)
+                    self.assertTrue(result["context_lost"])
+                    self.assertTrue(result["full_read"])
+                    self.assertEqual(result["round"], 2)
 
     def test_builtin_preferences_are_valid_and_cover_all_scopes(self) -> None:
         builtin_dir = get_builtin_preferences_dir()
@@ -233,9 +333,9 @@ class TestPreferencesAndReviewCli(unittest.TestCase):
             )
 
             service = SpecService(paths)
-            service.add_project("demo", proj_dir)
+            service.projects.register("demo", proj_dir)
             spec = service.new_spec("demo-feature", project_name="demo", title="Demo Feature", no_hooks=True)
-            lesson = service.create_lesson(
+            lesson = service.lessons.create(
                 project_name="demo",
                 title="不要硬编码黑名单",
                 category="架构与规范",

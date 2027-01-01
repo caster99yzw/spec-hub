@@ -5,19 +5,53 @@ import json
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from fastapi.testclient import TestClient
 
-from spec_hub.agents import codex
-from spec_hub.agents.settings import Profile, load_settings
-from spec_hub.storage import resolve_paths
-from spec_hub.storage.paths import get_builtin_preferences_dir
-from spec_hub.workbench.app import create_app
-from spec_hub.workbench.distiller import clean_claude_transcript
+from spec_hub.runtime import codex_models as codex
+from spec_hub.runtime.claude_transcript import _claude_project_slug, locate_claude_transcript
+from spec_hub.runtime.codex_rollout import Rollout
+from spec_hub.runtime.settings import Profile, load_settings
+from spec_hub.core.archive import ArchiveService
+from spec_hub.config import resolve_paths
+from spec_hub.config import get_builtin_preferences_dir
+from spec_hub.core.verify_run import VerifyRun
+from spec_hub.app import create_app
+from spec_hub.core.distill import clean_claude_transcript
 from tests.fakes import FakeRpc, FakePtyProcess
+
+
+class TestTranscriptLookup(unittest.TestCase):
+    def test_long_filename_still_requires_matching_project(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(Path, "home", return_value=Path(td)):
+            projects = Path(td) / ".claude" / "projects"
+            # Keep the directory below MAX_PATH and cross it with the UUID filename.
+            cwd = (Path(td).anchor + "project").ljust(230 - len(str(projects)) - 1, "x")
+            project = projects / _claude_project_slug(cwd)
+            project.mkdir(parents=True)
+            sid = str(uuid.uuid4())
+            path = project / f"{sid}.jsonl"
+            self.assertGreaterEqual(len(str(path)), 260)
+            # Use an independent writer so the lookup must handle a plain path.
+            target = Path("\\\\?\\" + str(path)) if os.name == "nt" else path
+            target.write_text("probe", encoding="utf-8")
+            try:
+                for kwargs in ({"cwd": cwd, "strict_cwd": True}, {"transcript_path": str(path)}, {}):
+                    found = locate_claude_transcript(sid, **kwargs)
+                    self.assertIsNotNone(found)
+                    self.assertEqual(found.read_text(encoding="utf-8"), "probe")
+                self.assertIsNone(locate_claude_transcript(sid, cwd=td, strict_cwd=True))
+                self.assertIsNone(locate_claude_transcript(
+                    sid, transcript_path=str(path), cwd=td, strict_cwd=True,
+                ))
+                # Distillation may see an old binding saved before Hook validation.
+                self.assertIsNone(locate_claude_transcript(sid, transcript_path=str(path), cwd=td))
+            finally:
+                target.unlink()
 
 
 class TestAgentSessions(unittest.TestCase):
@@ -25,14 +59,14 @@ class TestAgentSessions(unittest.TestCase):
         tmp_path = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ))
         os.environ["CODEX_HOME"] = str(tmp_path)
-        self.enterContext(patch("spec_hub.workbench.sessions._spawn_pty", FakePtyProcess.spawn))
-        self.enterContext(patch("spec_hub.workbench.sessions.SessionManager._follow_codex",
+        self.enterContext(patch("spec_hub.runtime.terminal._spawn_pty", FakePtyProcess.spawn))
+        self.enterContext(patch("spec_hub.runtime.agent.AgentRuntime._follow_codex",
                                 lambda *_: None))
         os.environ.pop("SPECHUB_PTY_CMD", None)
         self.enterContext(patch.object(codex, "Rpc", FakeRpc))
         app = create_app(resolve_paths(tmp_path / "hub", preferences_dir=get_builtin_preferences_dir()))
         self.state = app.state
-        self.state.workflow_engine.inject_delay = 0
+        self.state.coordinator.inject_delay = 0
         self.client = self.enterContext(TestClient(app))
         self.enterContext(patch("shutil.which", return_value="codex"))
         project = tmp_path / "repo"
@@ -41,9 +75,53 @@ class TestAgentSessions(unittest.TestCase):
         self.client.post("/api/specs", json={"slug": "one", "project": "proj", "title": "Spec"}).raise_for_status()
         self.client.put("/api/agents", json={"default": {"agent": "codex", "effort": "ultra"}}).raise_for_status()
 
+    def test_draft_blank_title(self):
+        result = self.client.post("/api/sessions/create-spec", json={
+            "project": "proj", "title": "   ", "idea": "备选标题",
+        }).raise_for_status().json()
+        self.assertEqual(result["spec"]["title"], "备选标题")
+
+    def test_draft_slug(self):
+        name = "示例 Project"
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.client.post("/api/projects", json={"name": name, "root_path": root}).raise_for_status()
+        result = self.client.post("/api/sessions/create-spec", json={"project": name}).raise_for_status().json()
+        slug = result["spec"]["slug"]
+        self.assertEqual(result["session"]["spec_slug"], slug)
+        self.assertTrue(self.state.workflow.list_events(slug))
+
+    def test_order_slug(self):
+        name = "示例 Project"
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.client.post("/api/projects", json={"name": name, "root_path": root}).raise_for_status()
+        drafting = self.state.drafting
+        with patch.object(drafting.repo, "bind_spec_slug", return_value={}) as bind, patch.object(
+            drafting.dispatcher, "dispatch"
+        ):
+            result = drafting.launch_order(dict(id=7, project_name=name, title="订单",
+                                                plugin_name="demo", external_id="order"))
+        slug = result["spec"]["slug"]
+        bind.assert_called_once_with(7, slug)
+        self.assertEqual(result["session"]["spec_slug"], slug)
+        self.assertEqual(result["spec"]["ext_data"]["intake_order_id"], 7)
+
+    def test_publish_cleanup_failure(self):
+        sessions, recovery, distiller = Mock(), Mock(), Mock()
+        sessions.list_sessions_for_spec.return_value = [
+            {"session_id": "bad", "status": "idle"},
+            {"session_id": "busy", "status": "running"},
+            {"session_id": "ok", "status": "exited"},
+        ]
+        sessions.stop_session.side_effect = [OSError("stop failed"), True]
+        with self.assertLogs("spec_hub.core.archive", level="ERROR"):
+            ArchiveService(self.state.service, sessions, recovery, distiller).after_publish({"slug": "one", "id": 1})
+        self.assertEqual(sessions.stop_session.call_args_list, [call("bad"), call("ok")])
+        recovery.mark_spec_verify_sessions_closed.assert_called_once_with(1)
+        distiller.enqueue_pending_for_spec.assert_called_once_with(1)
+
     def test_child_inherits_workbench_review_preferences(self):
         sess = self.client.post("/api/specs/one/session", json={}).raise_for_status().json()
-        env = self.state.sessions.get_session(sess["session_id"]).pty.env
+        env = self.state.sessions.get_session(sess["session_id"]).terminal.pty.env
         with patch.dict(os.environ, env, clear=True):
             child = resolve_paths()
         self.assertEqual(child.data_dir, self.state.paths.data_dir)
@@ -68,9 +146,9 @@ class TestAgentSessions(unittest.TestCase):
         ]
 
     def record(self, session, kind, **data):
-        if not hasattr(session.pty, "rollout"):
-            session.pty.rollout = codex.Rollout(session.pty.env, session.session_id)
-        rollout = session.pty.rollout
+        if not hasattr(session.terminal.pty, "rollout"):
+            session.terminal.pty.rollout = Rollout(session.terminal.pty.env, session.session_id)
+        rollout = session.terminal.pty.rollout
         root = rollout.root / dt.date.today().strftime("%Y/%m/%d")
         root.mkdir(parents=True, exist_ok=True)
         if not rollout.path:
@@ -89,17 +167,71 @@ class TestAgentSessions(unittest.TestCase):
         info = self.client.post("/api/specs/one/session", json={}).raise_for_status().json()
         return self.state.sessions.get_session(info["session_id"])
 
+    def test_dispatch_once_across_slug_code_and_concurrent_clicks(self):
+        doc = self.state.service.set_status("one", "saved")
+        runtime = self.state.sessions
+        url = "/api/specs/one/dispatch-phase"
+        def send(ref):
+            return self.client.post(f"/api/specs/{ref}/dispatch-phase", json={"phase": "P1"})
+
+        with patch.object(self.state.service, "set_status", wraps=self.state.service.set_status) as transition:
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(send, ("one", doc["code"])))
+            self.assertEqual(sorted(r.status_code for r in results), [200, 409])
+            transition.assert_called_once_with("one", "in_progress")
+        events = self.state.workflow.list_events("one")
+        self.assertEqual(sum(e["event_type"] == "PhaseDispatched" for e in events), 1)
+        session = runtime.get_session_for_spec("one")
+        self.assertEqual(len(runtime.live_summaries()), 1)
+        self.assertEqual(len(session.terminal.pty.writes), 2)
+        self.assertEqual(session.terminal.pty.writes[-1], "\r")
+        version = self.state.workflow.get_state("one").version
+        stale = self.client.post(url, json={"phase": "P1", "version": version - 1, "repeat": True})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(self.state.workflow.list_events("one"), events)
+
+    def test_failed_phase_start_and_uncertain_input(self):
+        service, runtime = self.state.service, self.state.sessions
+        service.set_status("one", "saved")
+        url = "/api/specs/one/dispatch-phase"
+        request = {"phase": "P1"}
+        with patch.object(service, "set_status", wraps=service.set_status) as change:
+            with patch.object(runtime, "start_session", side_effect=FileNotFoundError("missing")):
+                self.assertEqual(self.client.post(url, json=request).status_code, 400)
+            self.assertFalse(any(e["event_type"] == "PhaseDispatched"
+                                 for e in self.state.workflow.list_events("one")))
+            with patch.object(runtime, "submit_line", side_effect=OSError("interrupted")) as submit:
+                self.assertEqual(self.client.post(url, json=request).status_code, 409)
+                self.assertEqual(self.client.post(url, json=request).status_code, 409)
+                submit.assert_called_once()
+            change.assert_called_once()
+        events = self.state.workflow.list_events("one")
+        self.assertEqual(sum(e["event_type"] == "PhaseDispatched" for e in events), 1)
+        self.assertFalse(runtime.get_session_for_spec("one").terminal.pty.writes)
+
+    def test_invalid_or_busy_phase_does_not_change_saved_spec(self):
+        service = self.state.service
+        doc = service.set_status("one", "saved")
+        url = "/api/specs/one/dispatch-phase"
+        self.assertEqual(self.client.post(url, json={"phase": "P9"}).status_code, 409)
+        self.assertEqual(self.state.sessions.live_summaries(), [])
+        session = self.main_session()
+        self.record(session, "task_started", turn_id="busy")
+        self.assertEqual(self.client.post(url, json={"phase": "P1"}).status_code, 409)
+        self.assertFalse(session.terminal.pty.writes)
+        self.assertEqual(service.show_spec(doc["slug"])["status"], "saved")
+
     def test_codex_review_and_resume_keep_original_session(self):
         session = self.main_session()
         self.assertIsNone(session.thread_id)
-        self.assertIn('model_reasoning_effort="ultra"', session.pty.spawn_cmd)
+        self.assertIn('model_reasoning_effort="ultra"', session.terminal.pty.spawn_cmd)
         self.record(session, "task_started", turn_id="first")
         self.client.put("/api/agents", json={"default": {"agent": "claude"}}).raise_for_status()
         assert self.main_session() is session
         self.record(session, "patch_apply_end", success=True)
         self.record(session, "task_complete", turn_id="first")
         self.record(session, "task_complete", turn_id="first")
-        assert sum("review" in x.lower() for x in session.pty.writes) == 1
+        assert sum("review" in x.lower() for x in session.terminal.pty.writes) == 1
         self.record(session, "task_started", turn_id="review")
         with Path(session.transcript_path).open("a") as f:
             f.write(json.dumps({"type": "response_item", "payload": {
@@ -113,8 +245,48 @@ class TestAgentSessions(unittest.TestCase):
         self.client.delete("/api/sessions/" + session.session_id).raise_for_status()
         restored = self.main_session()
         assert restored.resumed and restored.profile == session.profile
-        assert restored.pty.spawn_cmd[2:4] == ["resume", session.thread_id]
-        assert not list(codex.Rollout(restored.pty.env, restored.session_id, restored.thread_id).events())
+        assert restored.terminal.pty.spawn_cmd[2:4] == ["resume", session.thread_id]
+        assert not list(Rollout(restored.terminal.pty.env, restored.session_id, restored.thread_id).events())
+
+    def test_superseded_turn_cannot_advance_current_session(self):
+        stale = self.main_session()
+        self.record(stale, "task_started", turn_id="old")
+        current = self.client.post("/api/specs/one/session", json={
+            "resume": False, "reuse_existing": False,
+        }).raise_for_status().json()
+        with patch.object(self.state.sessions, "on_session_stop") as stop:
+            self.record(stale, "task_complete", turn_id="old", last_agent_message="[TASK:passed]")
+            stop.assert_not_called()
+        self.assertEqual(self.main_session().session_id, current["session_id"])
+
+    def test_shutdown_continues_after_one_terminal_fails_to_stop(self):
+        main = self.main_session()
+        runtime = self.state.sessions
+        info = self.client.post("/api/specs/one/chat-sessions", json={}).raise_for_status().json()["session"]
+        chat = runtime.get_session(info["session_id"])
+        with patch.object(main.terminal, "stop", side_effect=OSError("still running")):
+            with self.assertLogs("spec_hub.runtime.agent", level="ERROR"):
+                runtime.close_all()
+        self.assertNotEqual(main.compute_live_status(), "exited")
+        self.assertFalse(chat.terminal.pty.isalive())
+        runtime.stop_session(main.session_id)
+        self.assertFalse(main.terminal.pty.isalive())
+
+    def test_registration_failure_releases_terminal(self):
+        spawned = []
+
+        def spawn(*args, **kwargs):
+            spawned.append(FakePtyProcess.spawn(*args, **kwargs))
+            return spawned[-1]
+
+        runtime = self.state.sessions
+        with patch("spec_hub.runtime.terminal._spawn_pty", spawn), patch.object(
+            runtime.bindings, "record_start", side_effect=RuntimeError("storage failure")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "storage failure"):
+                runtime.start_session(project_id=None, project_name="test", cwd=str(Path.cwd()), command="cmd.exe")
+        self.assertFalse(spawned[0].isalive())
+        self.assertEqual(runtime.list_sessions(), [])
 
     def test_native_terminal_and_side_tab_isolation(self):
         main = self.main_session()
@@ -123,11 +295,11 @@ class TestAgentSessions(unittest.TestCase):
         chat = self.state.sessions.get_session(sid)
         self.state.sessions.write_input(sid, "/model")
         self.state.sessions.resize(sid, 100, 25)
-        assert chat.pty.cols == 100 and chat.pty.rows == 25
+        assert chat.terminal.pty.cols == 100 and chat.terminal.pty.rows == 25
         self.record(chat, "task_started", turn_id="chat")
         self.record(chat, "task_complete", turn_id="chat", last_agent_message="[TASK:passed]")
-        assert chat.pty.writes == ["/model"]
-        assert not list(codex.Rollout(main.pty.env, main.session_id).events())
+        assert chat.terminal.pty.writes == ["/model"]
+        assert not list(Rollout(main.terminal.pty.env, main.session_id).events())
         assert not self.client.get("/api/specs/one").json()["codex_thread_id"]
 
     def test_empty_codex_tab_has_no_resumable_rollout(self):
@@ -136,6 +308,22 @@ class TestAgentSessions(unittest.TestCase):
         client.delete("/api/sessions/" + info["session_id"]).raise_for_status()
         assert not client.get("/api/specs/one").json()["codex_thread_id"]
         assert not client.post("/api/specs/one/session", json={}).json()["resumed"]
+
+    def test_missing_codex_rollout_is_not_offered_for_verify_restore(self):
+        spec = self.client.get("/api/specs/one").json()
+        runtime = self.state.sessions
+        tab = runtime.start_session(
+            project_id=spec["project_id"], project_name="proj", cwd=spec["project_root_path"],
+            spec_id=spec["id"], spec_slug="one", mode="verify",
+        )
+        self.record(tab, "task_started", turn_id="verify")
+        runtime.stop_session(tab.session_id, closed_by_user=False)
+        self.assertEqual(self.client.get("/api/specs/one").json()["resumable_verify_count"], 1)
+        with patch.object(Path, "glob", side_effect=AssertionError("history rescan")):
+            rows = self.client.get("/api/specs").raise_for_status().json()
+            self.assertEqual(rows[0]["resumable_verify_count"], 1)
+        Path(tab.transcript_path).unlink()
+        self.assertEqual(self.client.get("/api/specs/one").json()["resumable_verify_count"], 0)
 
     def test_verify_restore_keeps_codex_and_profile(self):
         client, state = self.client, self.state
@@ -146,14 +334,14 @@ class TestAgentSessions(unittest.TestCase):
         self.record(sess, "task_started", turn_id="v1")
         state.sessions.stop_session(sess.session_id, closed_by_user=False)
         client.put("/api/agents", json={"default": {"agent": "claude"}}).raise_for_status()
-        restored = state.sessions.restore_verify_sessions_for_spec(spec_id=spec["id"], spec_slug="one")
+        restored = state.verify_recovery.restore_verify_sessions_for_spec(spec_id=spec["id"], spec_slug="one")
         assert len(restored) == 1
         assert restored[0].thread_id == sess.thread_id and restored[0].resumed
         assert restored[0].profile == sess.profile
-        assert not state.sessions.list_resumable_verify_sessions(spec["id"])
+        assert not state.verify_recovery.list_resumable_verify_sessions(spec["id"])
 
     def test_codex_cli_uses_native_binary_for_multiline_prompts(self):
-        from spec_hub.cli import _launch_agent_cli
+        from spec_hub.cli.agents import _launch_agent_cli
         root = Path(os.environ["CODEX_HOME"])
         exe = root / "node_modules/@openai/codex/vendor/bin/codex.exe"
         exe.parent.mkdir(parents=True)
@@ -172,7 +360,7 @@ class TestAgentSessions(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(main(["--data-dir", str(state.paths.data_dir), "agent", "one", "--json"]), 0)
         self.assertEqual(json.loads(out.getvalue())["profile"]["effort"], "high")
-        with patch("spec_hub.workbench.distiller.subprocess.run") as run:
+        with patch("spec_hub.core.distill.subprocess.run") as run:
             run.return_value.returncode = 0
             run.return_value.stdout = "NO_LESSON"
             assert state.distiller._run_headless("sample", None) == "NO_LESSON"
@@ -180,13 +368,32 @@ class TestAgentSessions(unittest.TestCase):
             assert 'model_reasoning_effort="low"' in run.call_args.args[0]
             assert run.call_args.kwargs["input"] == "sample"
 
+    def test_codex_interruption_preserves_first_verify_report_reminder(self):
+        spec = self.client.get("/api/specs/one").json()
+        output = VerifyRun(Path(spec["project_root_path"]) / "run")
+        session = self.state.sessions.start_session(
+            project_id=spec["project_id"], project_name="proj", cwd=spec["project_root_path"],
+            spec_id=spec["id"], spec_slug="one", mode="verify", output=output,
+        )
+        self.record(session, "task_started", turn_id="cancel")
+        self.record(session, "turn_aborted", turn_id="cancel")
+        self.assertEqual(session.compute_live_status(), "idle")
+        self.assertFalse(session.terminal.pty.writes)
+        with patch.object(self.state.sessions, "submit_line") as submit:
+            for turn in ("finish", "retry"):
+                self.record(session, "task_started", turn_id=turn)
+                self.record(session, "task_complete", turn_id=turn)
+                submit.assert_called_once()
+            self.assertIn(output.report_path, submit.call_args.args[1])
+        self.assertEqual(session.compute_live_status(), "idle")
+
     def test_codex_interruption_does_not_inject_review(self):
         session = self.main_session()
         self.record(session, "task_started", turn_id="edit")
         self.record(session, "patch_apply_end", success=True)
         self.record(session, "turn_aborted", turn_id="edit")
         assert self.client.get("/api/specs/one").json()["workflow"]["task"] == "interrupted"
-        assert not session.pty.writes
+        assert not session.terminal.pty.writes
 
     def test_shell_edit_to_central_spec_triggers_same_thread_review(self):
         session = self.main_session()
@@ -194,7 +401,7 @@ class TestAgentSessions(unittest.TestCase):
         with session.document.open("a", encoding="utf-8") as file:
             file.write("Edited by shell")
         self.record(session, "task_complete", turn_id="shell")
-        assert "review" in session.pty.writes[0].lower()
+        assert "review" in session.terminal.pty.writes[0].lower()
 
     def test_batch_listing_separates_main_threads_from_verify(self):
         client, state = self.client, self.state

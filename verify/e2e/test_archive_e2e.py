@@ -1,25 +1,37 @@
 """Exercise the archive UI without contacting a hosted repository or model."""
+import os
 from pathlib import Path
 import shutil
 import sys
+import unittest
+from unittest.mock import patch
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+
+from spec_hub.app import create_app
+from spec_hub.config import resolve_paths
+from spec_hub.core.archive import ArchiveService
+from spec_hub.runtime.git import git
+from spec_hub.runtime.session import AgentTurn
+from tests.fakes import FakePtyProcess
 
 from chain_checks import hook, inputs, log, wait_for, workflow
 from publication_probe import check_targets, run
+from workbench_checks import workbench_page
 
 URL = "/api/specs/archive-ui"
 PUB = URL + "/publication"
 
 
-def repository(hub):
-    root, remote = hub.output_dir / "release", hub.output_dir / "offline.git"
+def repository(case_dir):
+    root, remote = case_dir / "release", case_dir / "offline.git"
     root.mkdir()
     run(root, "init", "-b", "release-test")
     run(root, "init", "--bare", "-b", "release-test", str(remote))
     run(root, "remote", "add", "origin", remote.as_posix())
-    check_targets(hub.output_dir, root)
+    check_targets(case_dir, root)
     # Keep the ref allowlist independent of the pre-receive fault injection.
     guard = remote / "hooks/update"
     guard.write_text(
@@ -45,7 +57,7 @@ def register(client, root, slug="archive-ui"):
 
 def test_publication_preflight(probe_workbench):
     hub = probe_workbench
-    root, remote = repository(hub)
+    root, remote = repository(hub.output_dir)
     sub = root / "nested"
     sub.mkdir()
     second = hub.output_dir / "second.git"
@@ -81,14 +93,11 @@ def test_publication_preflight(probe_workbench):
 
 
 def test_archive_progress_and_stop(live_workbench, browser):
-    root, remote = repository(live_workbench)
+    root, remote = repository(live_workbench.output_dir)
     run(root, "commit", "--allow-empty", "-m", "base")
     with httpx.Client(base_url=live_workbench.base_url) as client:
         register(client, root)
-        page = browser.new_page(viewport={"width": 1440, "height": 900})
-        try:
-            page.set_default_timeout(10000)
-            page.goto(live_workbench.base_url)
+        with workbench_page(live_workbench, browser) as page:
             card = page.locator('.spec-card[data-slug="archive-ui"]')
             card.click()
             page.click("#btn-stage-action")
@@ -106,8 +115,7 @@ def test_archive_progress_and_stop(live_workbench, browser):
             page.click("#btn-archive-only")
             page.wait_for_function("() => state.selectedSpec.status === 'archived'")
             assert not run(root, "tag") and not run(remote, "for-each-ref")
-        finally:
-            page.close()
+
 
 def snapshot(hub, client, root, remote):
     assert not run(remote, "for-each-ref", "refs/heads/master")
@@ -132,7 +140,7 @@ def wait_state(client, expected):
 
 
 def start_review(hub, client, agent_bin, policy, *, fail_build=False):
-    root, remote = repository(hub)
+    root, remote = repository(hub.output_dir)
     run(root, "commit", "--allow-empty", "-m", "base")
     check_targets(hub.output_dir, root)
     run(root, "push", "origin", "release-test")
@@ -288,3 +296,141 @@ def check_policy(client, root, hub):
     run(other, "remote", "add", "origin", (hub.output_dir / "offline.git").as_posix())
     register(client, other, "another-project")
     assert client.get("/api/specs/another-project/publication").json()["policy"] == "release"
+
+
+class TestArchiveRelease(unittest.TestCase):
+    """Run publication and retry checks against a guarded local bare origin."""
+
+    @pytest.fixture(autouse=True)
+    def release_workspace(self, workbench_output_dir, monkeypatch):
+        monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+        self.repo, self.remote = repository(workbench_output_dir)
+        self.data = workbench_output_dir / "data"
+
+    def setUp(self):
+        git(self.repo, "config", "commit.gpgsign", "false")
+        git(self.repo, "config", "tag.gpgSign", "false")
+        git(self.repo, "commit", "--allow-empty", "-m", "base")
+        git(self.repo, "push", "origin", "release-test")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        (self.repo / "example.txt").write_text("feature\n", encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, SPECHUB_PTY_CMD="test-shell"))
+        self.enterContext(patch("spec_hub.runtime.terminal._spawn_pty", FakePtyProcess.spawn))
+        app = create_app(resolve_paths(self.data))
+        self.state = app.state
+        self.client = self.enterContext(TestClient(app))
+        self.distill = self.enterContext(patch.object(self.state.distiller, "enqueue_pending_for_spec"))
+        svc = self.state.service
+        svc.projects.register("project", self.repo)
+        self.spec = svc.new_spec("demo", project_name="project")
+        svc.set_status("demo", "in_progress")
+        svc.set_todo("demo", "P1", 1, checked=True)
+        self.path = "/api/specs/demo/publication"
+        self.plan = self.client.get(self.path).raise_for_status().json()
+
+    def start(self):
+        result = self.client.post(self.path, json=self.plan).raise_for_status().json()
+        return self.state.sessions.get_session(result["session_id"])
+
+    def current(self):
+        return self.client.get("/api/specs/demo").raise_for_status().json()
+
+    def ready(self, session, tag="v1.0.0"):
+        git(self.repo, "add", "--", "example.txt")
+        git(self.repo, "commit", "-m", "feature")
+        oid = git(self.repo, "rev-parse", "HEAD")
+        job = self.state.archives.jobs()[self.spec["id"]]
+        self.state.sessions.handle_claude_hook(session.session_id, {
+            "event": "Stop", "last_assistant_message": f"[ARCHIVE_READY {job['nonce']} {oid} {tag}]",
+        })
+        self.state.archives.close()
+        return oid
+
+    def test_release_push_then_archive(self):
+        session = self.start()
+        self.assertEqual(session.role, "archive")
+        self.assertTrue(session.is_side_tab)
+        self.assertEqual(self.current()["archive_job"]["state"], "reviewing")
+        self.assertEqual(self.client.post(self.path, json=self.plan).status_code, 409)
+        self.assertEqual(self.client.post("/api/specs/demo/archive", json={}).status_code, 409)
+        git(self.repo, "tag", "unrelated")
+        oid = self.ready(session)
+        spec = self.current()
+        self.assertEqual(spec["status"], "archived", spec.get("archive_job"))
+        self.assertEqual(spec["ext_data"]["release"]["commit"], oid)
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), oid)
+        self.assertEqual(git(self.remote, "tag"), "v1.0.0")
+        self.assertEqual(git(self.remote, "cat-file", "-t", "v1.0.0"), "tag")
+        self.assertEqual(git(self.remote, "rev-parse", "v1.0.0^{commit}"), oid)
+        self.distill.assert_called_once_with(self.spec["id"])
+
+    def test_failure_after_tag_is_retryable(self):
+        session = self.start()
+        git(self.remote, "config", "receive.advertiseAtomic", "false")
+        oid = self.ready(session)
+        self.assertEqual(self.current()["archive_job"]["state"], "paused")
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        self.distill.assert_not_called()
+        tag = git(self.repo, "rev-parse", "v1.0.0")
+        git(self.remote, "config", "receive.advertiseAtomic", "true")
+        self.start()
+        self.state.archives.close()
+        self.assertEqual(self.current()["status"], "archived")
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), oid)
+        self.assertEqual(git(self.remote, "rev-parse", "v1.0.0"), tag)
+
+    def test_push_only(self):
+        self.plan["policy"] = "push"
+        oid = self.ready(self.start(), "-")
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), oid)
+        self.assertFalse(git(self.remote, "tag"))
+        self.assertEqual(self.current()["status"], "archived")
+
+    def test_block_incomplete_gate_and_changed_target(self):
+        self.plan["target"]["branch"] = "other"
+        self.assertEqual(self.client.post(self.path, json=self.plan).status_code, 409)
+        self.state.service.set_todo("demo", "P1", 1, checked=False)
+        self.assertEqual(self.client.get(self.path).status_code, 409)
+
+    def test_conflicting_tag_stops_before_push(self):
+        git(self.repo, "tag", "-a", "v1.0.0", "-m", "old")
+        self.ready(self.start())
+        self.assertEqual(self.current()["archive_job"]["state"], "paused")
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        self.assertEqual(git(self.repo, "rev-parse", "v1.0.0^{commit}"), self.base)
+
+    def test_no_completion_marker(self):
+        session = self.start()
+        session.on_turn_end(session, AgentTurn(last_assistant_text="tests failed"))
+        self.assertEqual(self.current()["archive_job"]["state"], "paused")
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        self.distill.assert_not_called()
+
+    def test_interrupted_job_recovers_without_publishing(self):
+        session = self.start()
+        sid = self.spec["id"]
+        other = ArchiveService(
+            self.state.service, self.state.sessions, self.state.verify_recovery, self.state.distiller,
+        )
+        self.assertEqual(other.jobs()[sid]["state"], "reviewing")
+        # A hard shutdown loses the exit callback as well as the child process.
+        session.on_turn_end = None
+        self.state.sessions.stop_session(session.session_id)
+        with patch("spec_hub.core.archive.owner_alive", return_value=False):
+            recovered = ArchiveService(
+                self.state.service, self.state.sessions, self.state.verify_recovery, self.state.distiller,
+            )
+        self.assertEqual(recovered.jobs()[sid]["state"], "paused")
+        self.assertNotEqual(self.start().session_id, session.session_id)
+        self.assertFalse(session.terminal.pty.isalive())
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+
+    def test_interrupted_confirmation_cannot_publish(self):
+        session = self.start()
+        job = self.state.archives.jobs()[self.spec["id"]]
+        session.on_turn_end(session, AgentTurn(
+            last_assistant_text=f"[ARCHIVE_READY {job['nonce']} {self.base} v1.2.3]",
+            user_interrupted=True,
+        ))
+        self.assertEqual(self.current()["archive_job"]["state"], "paused")
+        self.assertFalse(git(self.repo, "tag"))

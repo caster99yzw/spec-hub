@@ -10,8 +10,9 @@ import unittest
 from pathlib import Path
 
 from spec_hub.cli import main as cli_main
-from spec_hub.specs import SpecService, extract_semantic_facets
-from spec_hub.storage import resolve_paths
+from spec_hub.core.document import extract_semantic_facets
+from spec_hub.core.spec import SpecService
+from spec_hub.config import resolve_paths
 
 
 def _run_json(data_dir: Path, *args: str) -> tuple[int, dict | list]:
@@ -113,7 +114,7 @@ spec_hub/
 
             # Create a LESSON asset linked to the spec in proj-b to verify cross-project unified catalog
             svc = SpecService(resolve_paths(hub_data))
-            lesson = svc.create_lesson(
+            lesson = svc.lessons.create(
                 project_name="proj-b",
                 title="归档草稿不应污染搜索索引",
                 source_spec_slug="alpha-feature",

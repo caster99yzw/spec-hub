@@ -2,8 +2,8 @@ from pathlib import Path
 
 import httpx
 
-from spec_hub.specs import SpecService
-from spec_hub.storage import resolve_paths
+from spec_hub.core.spec import SpecService
+from spec_hub.config import resolve_paths
 from workbench_checks import cli, workbench_page
 
 
@@ -77,7 +77,7 @@ def test_preference_scope_and_overlays(live_workbench):
         assert [p["title"] for p in rows] == [expected]
     assert cli(hub, "pref", "list", "--project", "alpha-app", "--scope", "spec") == []
     cli(hub, "new", "outside", "--project", "unrelated-proj")
-    lesson = SpecService(resolve_paths(hub.data_dir)).create_lesson(
+    lesson = SpecService(resolve_paths(hub.data_dir)).lessons.create(
         project_name="alpha-app", title="隔离偏好", source_spec_slug=hub.spec_slug,
         status="draft", redlines="限定作用域", pitfalls="跨项目泄漏",
     )

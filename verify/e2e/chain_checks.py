@@ -106,3 +106,28 @@ else:
 def calls(root):
     path = Path(root) / "calls.jsonl"
     return [json.loads(row) for row in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def check_document_review(hub, domain, slug):
+    from workbench_checks import cli
+
+    prompt = ("review", "prompt", domain, slug)
+    second = cli(hub, *prompt)
+    scope = second["scope"]
+    log(hub, review=scope)
+    assert scope["round"] == 2 and not scope["full_read"]
+    assert {"/@spec", "outside-review.txt", "removed-review.txt"} <= set(scope["changed"])
+    assert "本轮范围为仅增量复审" in second["prompt"]
+    assert "outside-review.txt" in second["prompt"]
+    pref = hub.data_dir / "preferences/pref-document-check.md"
+    with pref.open("x", encoding="utf-8") as file:
+        file.write(f"---\nid: pref-document-check\ntitle: Fixture\nscope: {domain}\n---\n\n- **Rule**: changed")
+    try:
+        fallback = cli(hub, *prompt)
+        scope = fallback["scope"]
+        log(hub, review=scope)
+        assert scope["round"] == 2 and scope["full_read"] and scope["rules_changed"]
+        assert "/@preference/pref-document-check" in scope["changed"]
+        assert "本轮范围为完整复读" in fallback["prompt"] and "通读" in fallback["prompt"]
+    finally:
+        pref.unlink()

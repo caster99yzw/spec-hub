@@ -8,11 +8,11 @@ from pathlib import Path
 
 import httpx
 
-from spec_hub.agents import codex
-from spec_hub.agents.settings import load_settings
-from spec_hub.specs import SpecService
-from spec_hub.storage import resolve_paths
-from spec_hub.workbench import create_app
+from spec_hub.runtime import codex_models as codex
+from spec_hub.runtime.settings import load_settings
+from spec_hub.core.spec import SpecService
+from spec_hub.config import resolve_paths
+from spec_hub.app import create_app
 from tests.fakes import FakeRpc
 from workbench_checks import cli, agent_page
 
@@ -107,7 +107,7 @@ def test_defaults_overrides_and_previews(reviewer_workbench, agent_bin):
             assert preview["phase"] == "P1" and "P1" in preview["prompt"]
         assert [s["session_id"] for s in client.get("/api/sessions").json()] == [previous]
         service = SpecService(resolve_paths(hub.data_dir))
-        lesson = service.create_lesson(project_name="alpha-app", source_spec_slug=slug,
+        lesson = service.lessons.create(project_name="alpha-app", source_spec_slug=slug,
                                        title="经验", status="draft", redlines="隔离", pitfalls="漂移")
         # Publication requires an authorized Git history. Check its persisted profile without publishing.
         assert load_settings(service.store).resolve("archive").model == "archive-model"

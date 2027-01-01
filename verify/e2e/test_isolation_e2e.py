@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -20,16 +21,17 @@ def _digest(path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows user registry")
-@pytest.mark.usefixtures("isolated_distill_env")
 def test_distill_child_environment(native_project, workbench_output_dir, monkeypatch):
     """Probe the real child environment without launching a model or reading HKCU."""
-    from spec_hub.workbench import distiller
+    from spec_hub.core import distill as distiller
 
     profile = workbench_output_dir / "test-profile"
     profile.mkdir()
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
     with patch("winreg.OpenKey", side_effect=AssertionError("unexpected registry lookup")):
-        env = distiller._build_headless_claude_env()
+        env = distiller._build_headless_claude_env(
+            base_env=os.environ, home_dir=workbench_output_dir / "profile",
+        )
     assert not any(key.startswith(("ANTHROPIC_", "CLAUDE_")) for key in env
                    if key not in {"ANTHROPIC_MODEL", "CLAUDE_CONFIG_DIR"})
     assert "OPENAI_API_KEY" not in env and "HTTPS_PROXY" not in env

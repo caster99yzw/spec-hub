@@ -1,0 +1,296 @@
+from typing import TYPE_CHECKING, Any
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from pydantic import BaseModel
+
+from spec_hub.api import _request_hook_base
+from spec_hub.api.diff import _compute_file_git_diff
+from spec_hub.core.workflow import initial_workflow_state
+from spec_hub.core.workflow_prompts import render_implement_phase_prompt
+from spec_hub.runtime.bindings import latest_threads
+
+if TYPE_CHECKING:
+    from spec_hub.app import Services
+
+
+class SpecNewReq(BaseModel):
+    slug: str
+    project: str
+    title: str | None = None
+    no_hooks: bool = False
+
+
+class SpecRegisterReq(BaseModel):
+    file_path: str
+    project: str
+    slug: str | None = None
+    status: str | None = None
+    no_hooks: bool = False
+
+
+class StatusUpdateReq(BaseModel):
+    status: str
+    no_hooks: bool = False
+
+
+class TodoUpdateReq(BaseModel):
+    checked: bool
+    no_hooks: bool = False
+
+
+class DispatchPhaseReq(BaseModel):
+    phase: str
+    version: int | None = None
+    repeat: bool = False
+    cols: int = 120
+    rows: int = 32
+
+
+class PublishReq(BaseModel):
+    target: dict[str, str]
+    policy: str
+
+
+class ArchiveReq(BaseModel):
+    no_hooks: bool = False
+    exclude_from_search: bool = False
+
+
+def _with_session(
+    services, sp: dict[str, Any],
+    *,
+    wf_map: dict[str, dict[str, Any]] | None = None,
+    threads: dict[int, str | None] | None = None,
+    verifies: dict[int, list] | None = None,
+    jobs: dict | None = None,
+) -> dict[str, Any]:
+    sessions = services.sessions
+    archives = services.archives
+    service = services.service
+    verify_recovery = services.verify_recovery
+    workflow = services.workflow
+    sess = sessions.get_session_for_spec(sp["slug"])
+    sp["session"] = sess.to_summary() if sess else None
+    spec_id = sp["id"]
+    if sp["status"] == "in_progress":
+        job = (jobs if jobs is not None else archives.jobs(spec_id)).get(spec_id)
+        if job:
+            sp["archive_job"] = {k: v for k, v in job.items() if k not in ("nonce", "owner")}
+    if threads is None:
+        threads = latest_threads(service.store, [spec_id])
+    sp["codex_thread_id"] = threads.get(spec_id)
+    sp["sessions"] = sessions.list_sessions_for_spec(sp["slug"])
+    if verifies is None:
+        verifies = verify_recovery.resumable_verify_by_spec([spec_id])
+    sp["resumable_verify_count"] = len(verifies.get(spec_id, []))
+    if wf_map is not None:
+        sp["workflow"] = wf_map.get(sp["slug"]) or initial_workflow_state(
+            sp["slug"], kind=sp.get("kind") or "spec", status=sp.get("status") or "draft"
+        ).to_dict()
+    else:
+        sp["workflow"] = workflow.get_state(
+            sp["slug"], kind=sp.get("kind") or "spec", status=sp.get("status") or "draft"
+        ).to_dict()
+    return sp
+
+
+def register(app: FastAPI, services: "Services") -> None:
+    archives = services.archives
+    service = services.service
+    verify_recovery = services.verify_recovery
+    distiller = services.distiller
+    workflow = services.workflow
+    coordinator = services.coordinator
+
+    @app.get("/api/specs")
+    def list_specs(
+        project: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        kind: str = Query(default="spec"),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ):
+        try:
+            rows = (
+                service.search_specs(
+                    q.strip(), project=project, status=status, kind=kind, limit=limit
+                )
+                if q and q.strip()
+                else service.list_specs(project=project, status=status, kind=kind)
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        wf_map = workflow.list_states_map()
+        threads = latest_threads(service.store, [r["id"] for r in rows])
+        verifies = verify_recovery.resumable_verify_by_spec([r["id"] for r in rows])
+        jobs = archives.jobs()
+        return [_with_session(services, r, wf_map=wf_map, threads=threads, verifies=verifies, jobs=jobs) for r in rows]
+
+    @app.post("/api/specs")
+    def new_spec(req: SpecNewReq):
+        try:
+            return _with_session(services,
+                service.new_spec(
+                    req.slug,
+                    project_name=req.project,
+                    title=req.title,
+                    no_hooks=req.no_hooks,
+                )
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except (ValueError, FileExistsError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/specs/register")
+    def register_spec(req: SpecRegisterReq):
+        try:
+            return _with_session(services,
+                service.register_spec(
+                    req.file_path,
+                    project_name=req.project,
+                    slug=req.slug,
+                    status=req.status,
+                    no_hooks=req.no_hooks,
+                )
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/specs/{slug}")
+    def show_spec(slug: str):
+        try:
+            doc = _with_session(services, service.show_spec(slug, include_content=True))
+            doc["diff"] = _compute_file_git_diff(doc.get("file_path"), doc["content"])
+            return doc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/specs/{slug}/phases")
+    def get_phases(slug: str):
+        try:
+            return service.get_phases(slug)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/specs/{slug}/todos/{phase_id}/{index}")
+    def update_todo(slug: str, phase_id: str, index: int, req: TodoUpdateReq):
+        try:
+            return service.set_todo(
+                slug, phase_id, index, checked=req.checked, no_hooks=req.no_hooks
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/specs/{slug}/status")
+    def update_status(slug: str, req: StatusUpdateReq, request: Request):
+        try:
+            updated = service.set_status(slug, req.status, no_hooks=req.no_hooks)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        if updated.get("status") == "done" and updated.get("id") is not None:
+            _request_hook_base(request)
+            distiller.enqueue_pending_for_spec(updated["id"])
+        return _with_session(services, updated)
+
+    @app.post("/api/specs/{slug}/open-dir")
+    def open_dir(slug: str):
+        try:
+            return service.open_dir(slug)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/specs/{slug}/open-doc")
+    def open_doc(slug: str):
+        try:
+            return service.open_doc(slug)
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/specs/{slug}/dispatch-phase")
+    def dispatch_phase(slug: str, req: DispatchPhaseReq, request: Request):
+        try:
+            spec, session, state, hooks = coordinator.dispatch_phase(
+                slug, **req.model_dump(), hook_base_url=_request_hook_base(request),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"启动失败，请核对状态后重试：{exc}")
+        return {
+            "session": session.to_summary(),
+            "phase": state.wf,
+            "status": state.status,
+            "workflow": state.to_dict(),
+            "hook_results": hooks,
+            "prompt_preview": render_implement_phase_prompt(spec=spec, phase_id=state.wf),
+        }
+
+    @app.get("/api/specs/{slug}/workflow")
+    def get_spec_workflow(slug: str, include_events: bool = Query(default=False)):
+        try:
+            spec = service.show_spec(slug, include_content=False)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        wf = workflow.get_state(
+            spec["slug"], kind=spec.get("kind") or "spec", status=spec.get("status") or "draft"
+        ).to_dict()
+        if include_events:
+            wf["events"] = workflow.list_events(spec["slug"])
+        return wf
+
+    @app.get("/api/specs/{slug}/publication")
+    def preview_publication(slug: str):
+        try:
+            return archives.preview(slug)
+        except (KeyError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/specs/{slug}/publication", status_code=202)
+    def start_publication(slug: str, req: PublishReq, request: Request):
+        try:
+            job = archives.start(slug, req.target, req.policy, _request_hook_base(request))
+            return {"session_id": job.get("session_id"), "state": job["state"]}
+        except (KeyError, OSError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/specs/{slug}/archive")
+    def archive_spec(slug: str, request: Request, req: ArchiveReq | None = None):
+        try:
+            archived = service.archive_spec(
+                slug,
+                no_hooks=req.no_hooks if req else False,
+                exclude_from_search=req.exclude_from_search if req else False,
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        _request_hook_base(request)
+        archives.after_archive(archived)
+        return _with_session(services, archived)
+
+    @app.delete("/api/specs/{slug}")
+    def delete_lesson_endpoint(slug: str):
+        try:
+            existing = service.specs.get(slug)
+            if not existing:
+                raise KeyError(f"Lesson '{slug}' not found")
+            if existing.get("kind") != "lesson":
+                raise ValueError(f"Only lessons can be physically deleted (got '{existing['kind']}')")
+            if existing.get("id") is not None:
+                verify_recovery.mark_spec_verify_sessions_closed(existing["id"])
+            deleted = service.lessons.delete(existing["slug"])
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, "deleted": deleted}
+
+    @app.get("/api/distiller/status")
+    def get_distiller_status():
+        return distiller.get_status()

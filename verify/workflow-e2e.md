@@ -29,11 +29,21 @@ python -m pytest verify/e2e/test_workflow_spec_e2e.py::test_draft_review_budget_
 python -m pytest verify/e2e/test_workflow_coding_e2e.py::test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases -v -ra
 ```
 
+### 变化范围与审查预算
+
+运行 `python -m pytest verify/e2e/test_workflow_coding_e2e.py::test_review_changes_outside_previous_findings -v -ra`，核对首次整改、未列入问题的新增文件、删除和重命名、中央草稿、偏好变化。B10、B22 的两轮用例同时记录草稿和会话外变化，模板仍要求通读时保留完整读取。检查输出目录中的 `chain.jsonl`、`cli.jsonl` 和轮次记录。用受控回合核对审查范围、派发次数和执行结果。
+
 ## workflow_replay
 
 ```powershell
+# B11 新建、恢复、活动主会话派发，检查重启前后实际输入与重复请求
+python -m pytest verify/e2e/test_workflow_replay_e2e.py::test_saved_phase_dispatch_once -v -ra
+# B12 上下文丢失需完整复读，保留原轮次
+python -m pytest verify/e2e/test_workflow_replay_e2e.py::test_new_session_preserves_budget_but_requires_full_read -v -ra
 # B12 重启及重复 Stop 不重复推进
 python -m pytest verify/e2e/test_workflow_replay_e2e.py::test_restart_and_duplicate_stop -v -ra
+# 分别覆盖直接回复和工具返回后回复，转录落盘前后重复 Stop 只推进一次，下一回合相同回复仍能推进
+python -m pytest verify/e2e/test_workflow_replay_e2e.py::test_stop_replay_after_transcript_flush -v -ra
 ```
 
 ## workflow_lesson
@@ -43,7 +53,9 @@ python -m pytest verify/e2e/test_workflow_replay_e2e.py::test_restart_and_duplic
 python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_lesson_workflow_e2e_two_round_polish_promote_and_discard_empty -v -ra
 # B22 分组与晋升界面
 python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_lesson_groups_and_promotion_ui -v -ra
-# B21 离线可见提炼结果
+# B21 工作台重启后先完成或仅归档，两个来源合并为一个可见提炼会话
+python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_visible_distill_first_request_after_restart -v -ra
+# B21 命令行离线提炼结果
 python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_offline_distill_outcomes -v -ra
 ```
 

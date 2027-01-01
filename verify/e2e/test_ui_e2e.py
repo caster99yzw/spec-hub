@@ -19,6 +19,12 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
         # Dispatch P1 -> WorkflowStore transitions P1 to executing -> Stop hook auto-injects
         #    short CLI kickstart into real ConPTY -> [REVIEW:PASS] converges via WebSocket and marks P1 passed
         with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
+            from chain_checks import wait_for
+            # A newly attached shell is busy until its startup output settles.
+            wait_for(lambda: any(
+                row["spec_slug"] == live_workbench.spec_slug and row["status"] == "idle"
+                for row in client.get("/api/sessions").json()
+            ))
             disp_res = client.post(
                 f"/api/specs/{live_workbench.spec_slug}/dispatch-phase",
                 json={"phase": "P1"},
@@ -257,10 +263,17 @@ def test_draft_to_catalog(probe_workbench, browser):
         page.locator('#btn-force-gate:visible, #btn-stage-action[data-action="implement"]').first.wait_for()
         if page.locator("#btn-force-gate").is_visible():
             page.click("#btn-force-gate")
-        page.locator('#btn-stage-action[data-action="implement"]').click()
+        with page.expect_response("**/dispatch-phase") as response:
+            page.locator('#btn-stage-action[data-action="implement"]').click()
+        dispatch = response.value.json()
         page.wait_for_function("() => state.selectedSpec.status === 'in_progress'")
-        dispatch = client.post(url + "/dispatch-phase", json={"phase": "P1"}).raise_for_status().json()
         assert dispatch["session"]["session_id"] == sid
+        assert dispatch["phase"] == "P1"
+        wait_for(lambda: any("P1" in line for line in inputs(hub, sid)))
+        assert client.post(url + "/dispatch-phase", json={"phase": "P1"}).status_code == 409
+        events = client.get(url + "/workflow?include_events=true").json()["events"]
+        assert sum(event["event_type"] == "PhaseDispatched" for event in events) == 1
+        assert sum("P1 阶段" in line for line in inputs(hub, sid)) == 1
         for phase in ("P1", "P2"):
             client.post(url + "/todos/" + phase + "/1", json={"checked": True}).raise_for_status()
             state = review("coding", phase, sid)

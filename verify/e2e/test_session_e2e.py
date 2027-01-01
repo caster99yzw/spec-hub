@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+from contextlib import closing
 import time
 from pathlib import Path
 
@@ -13,9 +16,11 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import InvalidStatus
 from websockets.sync.client import connect
 
-from spec_hub.storage import resolve_paths
-from spec_hub.workbench import create_app
-from workbench_checks import cli, record_transcript
+from spec_hub.config import resolve_paths
+from spec_hub.runtime.claude_transcript import _transcript_path
+from spec_hub.runtime.terminal import TerminalProcess
+from spec_hub.app import create_app
+from workbench_checks import cli, record_transcript, run_configured_hook
 
 
 def test_real_conpty_multi_session_hooks_clear_and_verify_isolation(live_workbench) -> None:
@@ -43,7 +48,7 @@ def test_real_conpty_multi_session_hooks_clear_and_verify_isolation(live_workben
 
         assert client.post(
             f"/api/sessions/{main_sid}/hook",
-            json={"hook_event_name": "SessionStart", "session_id": uuid_v1},
+            json={"hook_event_name": "SessionStart", "session_id": uuid_v1, "transcript_path": "old.jsonl"},
         ).json()["status"] == "idle"
         assert client.post(
             f"/api/sessions/{main_sid}/hook",
@@ -71,6 +76,9 @@ def test_real_conpty_multi_session_hooks_clear_and_verify_isolation(live_workben
         ).json()
         assert r_restarted["status"] == "idle"
         assert r_restarted["claude_session_id"] == uuid_v2
+        sessions = client.get("/api/sessions").raise_for_status().json()
+        current = next(tab for tab in sessions if tab["session_id"] == main_sid)
+        assert current["transcript_path"] is None
 
         # dispatch-phase must reuse the same live PTY session rather than spawning a new one
         dispatched = client.post(
@@ -181,9 +189,15 @@ def test_real_conpty_multi_session_hooks_clear_and_verify_isolation(live_workben
 def test_websocket_close_codes(workbench_output_dir):
     # Uvicorn maps both pre-accept closes to HTTP 403. Observe ASGI codes separately.
     with TestClient(create_app(resolve_paths(workbench_output_dir / "data"))) as client:
-        for origin, code in (("https://invalid.example", 4403), ("http://testserver", 4404)):
+        live = client.app.state.sessions.start_session(
+            project_id=None, project_name="test", cwd=str(workbench_output_dir), command="cmd.exe",
+        )
+        for sid, origin, code in (
+            (live.session_id, "https://invalid.example", 4403),
+            ("missing", "http://testserver", 4404),
+        ):
             with pytest.raises(WebSocketDisconnect) as closed:
-                with client.websocket_connect("/ws/terminal/missing", headers={"origin": origin}):
+                with client.websocket_connect(f"/ws/terminal/{sid}", headers={"origin": origin}):
                     pytest.fail("Unexpected handshake")
             assert closed.value.code == code
 
@@ -217,10 +231,14 @@ def test_websocket_replay_and_isolation(live_workbench):
         client.post("/api/specs", json={"slug": "other", "project": "unrelated-proj"}).raise_for_status()
         a, b = [client.post(f"/api/specs/{slug}/session", json={}).json()["session_id"]
                 for slug in (hub.spec_slug, "other")]
+        with closing(sqlite3.connect(hub.data_dir / "spec_hub.db")) as db:
+            assert not db.execute("SELECT 1 FROM agent_bindings WHERE session_id IN (?, ?)", (a, b)).fetchall()
         for sid, origin in ((a, "https://invalid.example"), ("unknown", hub.base_url)):
             with pytest.raises(InvalidStatus) as rejected:
                 terminal(sid, origin=origin)
             assert rejected.value.response.status_code == 403
+            assert "upgrade" not in rejected.value.response.headers
+            assert not rejected.value.response.body
         with terminal(a) as left, terminal(b) as right:
             left.send(json.dumps({"type": "resize", "cols": 112, "rows": 37}))
             left.send('{"type":"ping"}')
@@ -258,6 +276,46 @@ def test_websocket_replay_and_isolation(live_workbench):
             assert _receive(ws, "exit")["status"] == "exited"
 
 
+def test_standalone_terminal(workbench_output_dir):
+    terminal = TerminalProcess("cmd.exe", cwd=str(workbench_output_dir), env={**os.environ, "PROMPT": "$G"})
+    terminal.start()
+    try:
+        terminal.resize(92, 26)
+        assert (terminal.cols, terminal.rows) == (92, 26)
+        since = 0
+        for marker in ("FIRST_LINE", "AFTER_RECONNECT"):
+            terminal.write("rem " + marker + "\r")
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                data, latest, reset = terminal.stream.snapshot_since(since)
+                if marker in data:
+                    break
+                time.sleep(0.05)
+            assert marker in data and not reset and latest > since
+            if since:
+                assert "FIRST_LINE" not in data
+            since = latest
+        terminal.write("exit\r")
+        terminal.wait(10)
+        assert terminal.stream.closed and not terminal.pty.isalive()
+        assert terminal.pty.closed and terminal.pty.fd == -1
+        assert terminal.pty.fileobj.fileno() == -1
+    finally:
+        terminal.stop()
+
+
+def test_exit_observed_before_reader_start(workbench_output_dir):
+    terminal = TerminalProcess(["cmd.exe", "/c", "exit"], cwd=str(workbench_output_dir), env=os.environ.copy())
+    try:
+        deadline = time.monotonic() + 10
+        while terminal.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not terminal.is_alive()
+    finally:
+        terminal.stop()
+    assert terminal.pty.fileobj.fileno() == -1
+
+
 def test_resume_and_fresh_main(start_workbench, agent_bin):
     with start_workbench("m") as hub, httpx.Client(base_url=hub.base_url) as client:
         url = f"/api/specs/{hub.spec_slug}/session"
@@ -271,14 +329,50 @@ def test_resume_and_fresh_main(start_workbench, agent_bin):
         base = hub.base_url.replace("http://", "ws://") + "/ws/terminal/"
         with connect(base + resumed["session_id"], origin=hub.base_url, proxy=None) as ws:
             _receive(ws, "output", f"Binding --resume {old}")
+        resume_settings = run_configured_hook(hub, client, resumed)
         fresh = client.post(url, json={"resume": False, "reuse_existing": False}).raise_for_status().json()
         assert not fresh["resumed"] and fresh["session_id"] != resumed["session_id"]
         new = fresh["claude_session_id"]
         assert new and new != old
         with connect(base + fresh["session_id"], origin=hub.base_url, proxy=None) as ws:
             _receive(ws, "output", f"Binding --session-id {new}")
+        # A custom transcript is discoverable only through the Hook's unprefixed path.
+        spec_url = f"/api/specs/{hub.spec_slug}"
+        assert client.get(spec_url).raise_for_status().json()["claude_session_id"] == old
+        folder = hub.output_dir / "transcripts"
+        while len(str(folder)) < 225:
+            folder /= "nested-directory"
+        raw = folder / f"{new}.jsonl"
+        target = _transcript_path(raw)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('{"type":"user","message":{"content":"probe"}}\n', encoding="utf-8")
+        client.post(f"/api/sessions/{fresh['session_id']}/hook", json={
+            "hook_event_name": "SessionStart", "session_id": new, "transcript_path": str(raw),
+        }).raise_for_status()
+        assert client.get(spec_url).raise_for_status().json()["claude_session_id"] == new
+        # A late Hook from another project must not replace the live or saved binding.
+        foreign = hub.output_dir / ".claude/projects/other-project/foreign.jsonl"
+        foreign.parent.mkdir(parents=True)
+        foreign.write_text("{}\n", encoding="utf-8")
+        for reported in (new, "foreign"):
+            client.post(f"/api/sessions/{fresh['session_id']}/hook", json={
+                "hook_event_name": "SessionStart", "session_id": reported, "transcript_path": str(foreign),
+            }).raise_for_status()
+            detail = client.get(spec_url).raise_for_status().json()
+            assert detail["claude_session_id"] == detail["session"]["claude_session_id"] == new
+            assert detail["session"]["transcript_path"] == str(raw)
+            with closing(sqlite3.connect(hub.data_dir / "spec_hub.db")) as db:
+                assert db.execute(
+                    "SELECT transcript_path FROM spec_claude_sessions WHERE claude_session_id IN (?, ?)",
+                    (new, "foreign"),
+                ).fetchall() == [(str(raw),)]
+        fresh_settings = run_configured_hook(hub, client, fresh)
+        assert fresh_settings != resume_settings
         history = cli(hub, "sessions", hub.spec_slug)
         assert {s["claude_session_id"] for s in history} == {old, new}
+        for tab, settings in ((fresh, fresh_settings), (resumed, resume_settings)):
+            client.delete("/api/sessions/" + tab["session_id"]).raise_for_status()
+            assert not settings.exists()
 
 
 def test_resume_rejects_other_directory_and_chat(start_workbench, agent_bin):
