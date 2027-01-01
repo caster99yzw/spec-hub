@@ -42,6 +42,7 @@ class DispatchPhaseReq(BaseModel):
     phase: str
     version: int | None = None
     repeat: bool = False
+    recover_session_id: str | None = None
     cols: int = 120
     rows: int = 32
 
@@ -222,7 +223,7 @@ def register(app: FastAPI, services: "Services") -> None:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except OSError as exc:
-            raise HTTPException(status_code=400, detail=f"启动失败，请核对状态后重试：{exc}")
+            raise HTTPException(status_code=400, detail=f"尚未开始，启动失败，请核对状态后重试：{exc}")
         return {
             "session": session.to_summary(),
             "phase": state.wf,

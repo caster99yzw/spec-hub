@@ -15,6 +15,7 @@ def test_restart_and_duplicate_stop(start_workbench, agent_bin, terminal):
         url = "/api/specs/" + slug
         for index in (1, 2):
             cli(hub, "todo", "check", slug, "P1", index)
+        (hub.data_dir / "phase-ready").touch()
         sid = client.post(url + "/dispatch-phase", json={"phase": "P1"}).raise_for_status().json()["session"]["session_id"]
         hook(hub, client, sid, "SessionStart").raise_for_status()
         wait_for(lambda: inputs(hub, sid))
@@ -65,6 +66,7 @@ def test_restart_and_duplicate_stop(start_workbench, agent_bin, terminal):
 def test_stop_replay_after_transcript_flush(start_workbench, agent_bin, after_tool):
     with start_workbench("flush", agent_bin=agent_bin) as hub, httpx.Client(base_url=hub.base_url) as client:
         slug = hub.spec_slug
+        (hub.data_dir / "phase-ready").touch()
         result = client.post(f"/api/specs/{slug}/dispatch-phase", json={"phase": "P1"}).raise_for_status()
         sid = result.json()["session"]["session_id"]
         hook(hub, client, sid, "SessionStart").raise_for_status()
@@ -122,6 +124,7 @@ def test_saved_phase_dispatch_once(start_workbench, agent_bin, binding):
         data = {"phase": "P1", "version": saved["workflow"]["version"]}
         assert client.post(url + "/dispatch-phase", json={**data, "phase": "P2"}).status_code == 409
         assert workflow(hub, client, slug) == before
+        (hub.data_dir / "phase-ready").touch()
         response = client.post(url + "/dispatch-phase", json=data).raise_for_status().json()
         tab = response["session"]
         sid = tab["session_id"]
@@ -153,6 +156,7 @@ def test_new_session_preserves_budget_but_requires_full_read(start_workbench, ag
         slug = hub.spec_slug
         url = "/api/specs/" + slug
         prompt = ("review", "prompt", "coding", slug, "--phase", "P1")
+        (hub.data_dir / "phase-ready").touch()
         sid = client.post(url + "/dispatch-phase", json={"phase": "P1"}).raise_for_status().json()["session"]["session_id"]
         hook(hub, client, sid, "SessionStart").raise_for_status()
         turn(hub, client, sid, "implementation", "changed", True).raise_for_status()

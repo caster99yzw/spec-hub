@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from spec_hub.core.document import parse_spec_text
@@ -52,7 +53,7 @@ class WorkflowCoordinator:
         self._auto_inject_lock = threading.Lock()
         self._pending_auto_injects: dict[str, int] = {}
 
-    def dispatch_phase(self, slug, phase, *, version, repeat, cols, rows, hook_base_url):
+    def dispatch_phase(self, slug, phase, *, version, repeat, cols, rows, hook_base_url, recover_session_id=None):
         ref = self.service.specs.get_by_ref(slug)
         if not ref:
             raise KeyError(slug)
@@ -69,13 +70,26 @@ class WorkflowCoordinator:
                 raise RuntimeError("工作流已变化，请刷新后核对派发状态")
             # A checkout can replace content while preserving the previous mtime.
             phases = parse_spec_text(doc["content"]).phases_as_dicts()
-            target = dispatch_target(state, phases, phase)
             existing = self.sessions.get_session_for_spec(slug)
             live = existing and existing.compute_live_status() != "exited"
+            if existing and (existing.spec_id != doc["id"] or existing.cwd != doc["project_root_path"]):
+                raise RuntimeError("会话与当前项目不一致，请刷新核对")
+            draft = existing and existing.mode == "create"
+            retry = existing and existing.recovery_version == state.version
+            recovering = (draft or retry) and doc["status"] == "in_progress" and state.wf.startswith("P")
+            if recover_session_id is not None and (
+                not recovering or existing.session_id != recover_session_id
+            ):
+                raise RuntimeError("主会话已切换，请重新核对实施状态")
+            if recovering and (not repeat or version is None or not recover_session_id):
+                raise RuntimeError("请核对草稿会话并确认尚未开工，再启动实施会话")
+            target = dispatch_target(replace(state, task="exec") if recovering else state, phases, phase)
+            if live and existing.pending_input:
+                raise RuntimeError("主会话有未提交输入，请先处理或按 Ctrl+U 清空")
             if state.wf == target and state.task == "exec":
                 if not repeat or version is None:
                     raise RuntimeError("已有派发记录，请核对终端后再决定是否重新执行")
-            elif repeat:
+            elif repeat and not recovering:
                 raise RuntimeError("阶段已变化，请刷新后核对")
             if live and not existing.hook_driven:
                 # A shell emits its banner before it can be distinguished from a busy terminal.
@@ -95,22 +109,31 @@ class WorkflowCoordinator:
                     raise RuntimeError("文档状态已变化，请刷新后核对")
                 dispatch_target(state, updated["phases"], target)
             session = existing
-            if not live:
+            if not live or draft:
                 saved = doc.get("claude_session_id")
-                prior = self.sessions.bindings.resolve_resumable_claude_session_id(
+                prior = None if draft else self.sessions.bindings.resolve_resumable_claude_session_id(
                     spec_id=doc["id"], saved_csid=saved, cwd=doc["project_root_path"],
                 )
                 session = self.sessions.start_session(
                     project_id=doc["project_id"], project_name=doc["project"], cwd=doc["project_root_path"],
                     mode="implement", spec_id=doc["id"], spec_slug=slug,
-                    claude_session_id=prior, resume=True, cols=cols, rows=rows,
+                    claude_session_id=prior, resume=not draft, cols=cols, rows=rows,
+                    reuse_existing=False, profile=existing.profile if draft else None,
                     hook_base_url=hook_base_url,
                 )
                 if session.resumed and session.claude_session_id and session.claude_session_id != saved:
                     self.service.specs.set_claude_session_id(slug, session.claude_session_id)
-                if session.hook_settings_file:
-                    # Keep the synchronous dispatch inside the local request timeout.
-                    session.ready_event.wait(timeout=3)
+            if recovering:
+                # A readiness timeout leaves the new terminal available for inspection.
+                # A retry may only recover the same unstarted workflow version.
+                session.recovery_version = state.version
+            if session.hook_settings_file or session.profile.agent == "codex":
+                if not session.ready_event.wait(timeout=6):
+                    raise RuntimeError("尚未开始，实施会话未就绪，请核对终端后重试")
+            if live and draft and (existing.pending_input or existing.compute_live_status() != "idle"):
+                raise RuntimeError("尚未开始，草稿会话有新输入或状态变化，请先核对草稿记录")
+            if session.mode != "implement" or session.pending_input:
+                raise RuntimeError("尚未开始，请核对实施会话及未提交输入")
             if session.compute_live_status() == "exited" or self.sessions.get_session_for_spec(slug) is not session:
                 raise RuntimeError("主会话已退出或切换，请刷新后重试")
             if session.hook_driven and session.compute_live_status() != "idle":
@@ -119,6 +142,7 @@ class WorkflowCoordinator:
                 slug, WorkflowEvent("PhaseDispatched", {"phase_id": target}),
                 status="in_progress", expected_version=state.version,
             )
+            session.recovery_version = None
             line = build_phase_dispatch_line(slug, target, file_path=doc["file_path"])
             try:
                 self.sessions.submit_line(session.session_id, line, wait_for_enter=True)
@@ -275,6 +299,8 @@ class WorkflowCoordinator:
 
         kind = str(doc.get("kind") or "spec")
         status = str(doc.get("status") or "draft")
+        if session.mode == "create" and status != "draft":
+            return {"action": "ignored", "reason": "draft_closed"}
         state, effects = self.dispatch_event(
             slug,
             WorkflowEvent("HumanPromptSubmitted", {}),
@@ -311,7 +337,16 @@ class WorkflowCoordinator:
 
         kind = str(doc.get("kind") or "spec")
         status = str(doc.get("status") or "draft")
+        if session.mode == "create" and status != "draft":
+            return {"action": "ignored", "reason": "draft_closed"}
         cur_state = self.workflow.get_state(slug, kind=kind, status=status)
+        # Older implementation prompts predate the explicit pending marker.
+        # Only accept a standalone refusal, never suppress a delivery with details.
+        if (cur_state.task == "exec" and kind == "spec" and status == "in_progress"
+                and not verdict and tail.last_assistant_text.strip().rstrip("。.!！") in {
+                    "无法开工", "尚未开工", "受草稿限制，无法开工", "当前为草稿阶段，无法开工",
+                }):
+            verdict = "pending"
         # Replayed completion can now carry a final message ID for the same prompt.
         if tail.prompt_id and tail.prompt_id == cur_state.last_turn_id:
             return {"action": "ignored", "reason": "duplicate_turn"}

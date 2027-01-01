@@ -310,11 +310,21 @@ def test_draft_to_catalog(probe_workbench, browser):
         page.locator('#btn-force-gate:visible, #btn-stage-action[data-action="implement"]').first.wait_for()
         if page.locator("#btn-force-gate").is_visible():
             page.click("#btn-force-gate")
+        (hub.data_dir / "phase-ready").touch()
+        (hub.data_dir / "allow-implementation").touch()
         with page.expect_response("**/dispatch-phase") as response:
             page.locator('#btn-stage-action[data-action="implement"]').click()
         dispatch = response.value.json()
         page.wait_for_function("() => state.selectedSpec.status === 'in_progress'")
-        assert dispatch["session"]["session_id"] == sid
+        draft_sid, sid = sid, dispatch["session"]["session_id"]
+        assert sid != draft_sid and not dispatch["session"]["resumed"]
+        assert dispatch["session"]["claude_session_id"] != created["session"]["claude_session_id"]
+        page.wait_for_function("sid => state.activeSessionId === sid", arg=sid)
+        page.locator('[data-tab-kind="draft"]').wait_for()
+        assert not any("P1 阶段" in line for line in inputs(hub, draft_sid))
+        wait_for(lambda: (hub.alpha_root / "implementation.txt").exists())
+        assert (hub.alpha_root / "implementation.txt").read_text() == sid
+        (hub.data_dir / "phase-ready").unlink()
         assert dispatch["phase"] == "P1"
         wait_for(lambda: any("P1" in line for line in inputs(hub, sid)))
         assert client.post(url + "/dispatch-phase", json={"phase": "P1"}).status_code == 409
@@ -357,7 +367,8 @@ def test_draft_to_catalog(probe_workbench, browser):
         lesson_file = Path(lesson["file_path"])
         lesson_file.write_text(lesson_file.read_text(encoding="utf-8").replace("提炼中…", "复核来源与产物"), encoding="utf-8")
         assert review("lesson", "L1", lid)["task"] == "passed"
-        assert sum("review prompt " in s for s in inputs(hub, sid)) == 3
+        assert sum("review prompt " in s for s in inputs(hub, sid)) == 2
+        assert sum("review prompt spec" in s for s in inputs(hub, draft_sid)) == 1
         assert sum("review prompt lesson" in s for s in inputs(hub, lid)) == 1
         catalog = cli(hub, "catalog", "--project", "alpha-app", "--kind", "lesson")
         assert len(catalog) == 1 and catalog[0]["source_spec_id"] == doc["id"]

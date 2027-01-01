@@ -1,11 +1,11 @@
-import { state, getSpecSessions, isSideTabSession, listen } from "../core/state.js?v=62";
-import { showBanner } from "../core/ui.js?v=62";
-import { connectTerminal } from "../core/socket.js?v=62";
-import { renderSpecGroups } from "./specs.js?v=62";
-import { renderPhasesBar, updateLocateButton } from "./workflow.js?v=62";
-import { renderTerminalTabs } from "./tabs.js?v=62";
-import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=62";
-import { scheduleSync } from "./refresh.js?v=62";
+import { state, getSpecSessions, isSideTabSession, listen } from "../core/state.js?v=63";
+import { showBanner } from "../core/ui.js?v=63";
+import { connectTerminal } from "../core/socket.js?v=63";
+import { renderSpecGroups } from "./specs.js?v=63";
+import { renderPhasesBar, updateLocateButton } from "./workflow.js?v=63";
+import { renderTerminalTabs } from "./tabs.js?v=63";
+import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=63";
+import { scheduleSync } from "./refresh.js?v=63";
 
 function ensureTerminalResizeObserver() {
   if (state.termResizeObserver) return;

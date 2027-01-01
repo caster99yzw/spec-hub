@@ -132,7 +132,7 @@ def test_cached_assets(browser, workbench_output_dir):
             upgraded = resources(page)
             assert "/static/style.css?v=41" in upgraded
             assert len(upgraded) >= len(old)
-            assert all(p.endswith("?v=62") for p in upgraded if ".js" in p)
+            assert all(p.endswith("?v=63") for p in upgraded if ".js" in p)
             expect(page.locator("html")).to_have_attribute("data-appearance", "light")
         with agent_page(app, browser) as page:
             fresh = resources(page)

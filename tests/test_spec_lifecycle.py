@@ -47,7 +47,7 @@ class TestSpecLifecycle(unittest.TestCase):
             assert code == 0
             assert checked["todo"]["checked"] is True
             assert checked["phase_just_completed"] is True
-            assert "- [x] <具体动作>" in spec_file.read_text(encoding="utf-8")
+            assert "- [x] <对应需求和可观察的结果>" in spec_file.read_text(encoding="utf-8")
 
             code, unchecked = _run_json(hub_data, "todo", "uncheck", "fast-distill", "P1", "1")
             assert code == 0
@@ -161,7 +161,7 @@ class TestSpecLifecycle(unittest.TestCase):
             assert "草稿直接归档" in text
             assert "不参与搜索检索" in text
             # Checkboxes from draft are not falsely marked completed
-            assert "- [ ] <具体动作>" in text
+            assert "- [ ] <对应需求和可观察的结果>" in text
 
             # Completely excluded from full-text search (both title and slug)
             _, hits_title = _run_json(hub_data, "search", "废弃的探索草稿唯一词")

@@ -1,12 +1,12 @@
-import { state, upsertSpecSession, isSideTabSession, listen } from "../core/state.js?v=62";
-import { escapeHtml, showBanner, reportHookResults } from "../core/ui.js?v=62";
-import { api } from "../core/http.js?v=62";
-import { attachTerminal, estimateTerminalDims, closeTerminalSockets, reconnectActiveTerminals } from "./terminal.js?v=62";
-import { applyPaneVisibility } from "./workspace.js?v=62";
-import { loadSpecs, refreshAfterWrite } from "./specs.js?v=62";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=62";
-import { archiveSelectedSpecWithGate } from "./archive.js?v=62";
-import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=62";
+import { state, upsertSpecSession, isSideTabSession, listen } from "../core/state.js?v=63";
+import { escapeHtml, showBanner, reportHookResults } from "../core/ui.js?v=63";
+import { api } from "../core/http.js?v=63";
+import { attachTerminal, estimateTerminalDims, closeTerminalSockets, reconnectActiveTerminals } from "./terminal.js?v=63";
+import { applyPaneVisibility } from "./workspace.js?v=63";
+import { loadSpecs, refreshAfterWrite } from "./specs.js?v=63";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=63";
+import { archiveSelectedSpecWithGate } from "./archive.js?v=63";
+import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=63";
 
 const gateModal = {
   onForce: null,
@@ -16,6 +16,11 @@ const blockedTasks = new Set(["review", "max_rounds", "escalated", "interrupted"
 const pendingDispatches = new Map();
 
 // Mirror dispatch_target for presentation. The server validates again under the workflow lock.
+function needsHandoff(sp) {
+  return sp.status === "in_progress" && (sp.session?.mode === "create" ||
+    (sp.session?.recovery_version != null && sp.session.recovery_version === sp.workflow?.version));
+}
+
 function phasePlan(sp) {
   const phases = sp.phases || [];
   const wf = sp.workflow || {};
@@ -47,9 +52,10 @@ function gateKey(sp) {
 }
 
 // Confirmation dialogs can outlive a selection, a document edit or a review transition.
-export function stageConfirmation(sp, action) {
+export function stageConfirmation(sp, action, recover = false) {
   const selection = state.selection;
   const key = gateKey(sp);
+  const sessionId = sp.session?.session_id;
   const matches = item => item && item.id === sp.id && gateKey(item) === key &&
     item.file_mtime_ns === sp.file_mtime_ns && item.content === sp.content &&
     item.archive_job?.state === sp.archive_job?.state;
@@ -63,7 +69,9 @@ export function stageConfirmation(sp, action) {
       return;
     }
     if (selection !== state.selection) return;
-    if (!matches(state.selectedSpec) || !matches(fresh) || blockedTasks.has(fresh.workflow?.task) ||
+    if (!matches(state.selectedSpec) || !matches(fresh) ||
+        (recover ? !needsHandoff(fresh) || fresh.session.session_id !== sessionId
+                 : blockedTasks.has(fresh.workflow?.task)) ||
         pendingDispatches.has(sp.slug)) {
       showBanner("文档或工作流已变化，请重新核对", "warn");
       // A replacement may preserve the timestamp and every field in the list summary.
@@ -83,6 +91,7 @@ export function updateLocateButton() {
   button.classList.toggle("hidden", !id);
   if (!id) return;
   const key = gateKey(sp);
+  const sessionId = sp.session?.session_id;
   const selection = state.selection;
   button.onclick = async () => {
     const foreground = state.activeSessionId;
@@ -133,7 +142,7 @@ export function renderPhasesBar(sp) {
       || (saved && !!reason);
     document.getElementById("btn-quick-archive").disabled = blocked || !!sending;
   }
-  if (saved) stage.textContent = sending ? "正在派发 " + sending + "…" : "开始执行" + (reason ? "" : " " + current);
+  if (saved) stage.textContent = sending ? "正在启动实施会话…" : "开始执行" + (reason ? "" : " " + current);
   if (running) {
     const ready = paused || (!blocked && phases.length && phases.every(p => p.total && p.completed) && wf.task !== "exec");
     stage.className = ready ? "btn btn-primary" : "btn btn-outline";
@@ -157,16 +166,17 @@ export function renderPhasesBar(sp) {
     if (!same || previousCurrent !== current) {
       track.querySelector(".current")?.scrollIntoView({block:"nearest", inline:"nearest"});
     }
-    if (running && !blocked && !sp.archive_job && (current || sending)) {
+    if (running && (!blocked || needsHandoff(sp)) && !sp.archive_job && (current || sending)) {
       const go = document.createElement("button");
       go.className = "btn btn-sm " + (wf.task === "exec" ? "btn-ghost" : "btn-primary");
-      go.textContent = sending ? "正在派发 " + sending + "…" : (wf.task === "exec" ? "重新执行 " : "执行 ") + (current || "");
+      if (needsHandoff(sp)) go.textContent = sending ? "正在启动实施会话…" : "启动实施会话";
+      else go.textContent = sending ? "正在派发 " + sending + "…" : (wf.task === "exec" ? "重新执行 " : "执行 ") + (current || "");
       go.disabled = !!reason || !!sending;
       go.onclick = () => dispatchPhaseToAgent(current);
       steps.append(go);
     }
   }
-  const task = {exec:"执行中", review:"审查中", escalated:"等待人工确认", interrupted:"已中断",
+  const task = {exec: wf.last_verdict === "pending" ? wf.last_message : "执行中", review:"审查中", escalated:"等待人工确认", interrupted:"已中断",
     max_rounds:"审查轮次已用完", passed:"审查通过"}[wf.task];
   const round = wf.review_round && wf.max_rounds ? `第 ${wf.review_round}/${wf.max_rounds} 轮审查` : "";
   const problem = sp.archive_job?.error || wf.gate_reason || (blocked && wf.task !== "review" ? wf.last_message : "");
@@ -179,7 +189,7 @@ export function renderPhasesBar(sp) {
     stage.setAttribute("aria-description", stage.title);
     archiveHint = blocked ? "暂不可归档" : stage.title;
   }
-  const message = [round, round && wf.task === "review" && problem ? "" : task, problem, waiting, hint,
+  const message = needsHandoff(sp) ? "实施尚待核对，请检查草稿记录" : [round, round && wf.task === "review" && problem ? "" : task, problem, waiting, hint,
     archiveHint]
     .filter(Boolean).join(" · ");
   if (message) {
@@ -201,6 +211,7 @@ export function renderPhasesBar(sp) {
 }
 
 const TEMPLATE_PLACEHOLDER_PATTERNS = [
+  { re: /<(谁在什么情况下|希望获得什么体验|包含、不包含、保留|触发条件、操作与反馈|用户看到什么|从起点到结果|对应需求和可观察的结果)/, label: "需求或阶段结果仍包含模板提示" },
   { re: /<3~5 句话说清/, label: "「目标」仍包含默认模板占位符" },
   { re: /<核心范围>/, label: "「边界与契约」仍包含默认模板占位符 <核心范围>" },
   { re: /<高层架构、数据流或关键取舍/, label: "「方案概览」仍包含默认模板占位符" },
@@ -374,19 +385,20 @@ async function handleStageAction() {
   }
 }
 
-async function dispatchPhaseToAgent(phaseId, repeat = false) {
+async function dispatchPhaseToAgent(phaseId, repeat = false, recoverSessionId = null) {
   const sp = state.selectedSpec;
   if (!sp || pendingDispatches.has(sp.slug)) return;
   const plan = phasePlan(sp);
-  if (plan.blocked || plan.reason || plan.current !== phaseId) return;
+  if ((plan.blocked && !needsHandoff(sp)) || plan.reason || plan.current !== phaseId) return;
   const wf = sp.workflow || {};
-  if (!repeat && wf.wf === phaseId && wf.task === "exec") {
+  const recover = needsHandoff(sp) && wf.wf === phaseId;
+  if (!repeat && (recover || (wf.wf === phaseId && wf.task === "exec"))) {
     openGateModal({
-      title: "重新执行 " + phaseId,
-      subtitle: "已有派发记录，请先核对终端，避免重复执行。",
+      title: recover ? "启动实施会话" : "重新执行 " + phaseId,
+      subtitle: recover ? "请核对草稿记录，确认尚未开工且没有其他实施会话。" : "已有派发记录，请先核对终端，避免重复执行。",
       issues: [],
-      forceLabel: "确认重新执行",
-      onForce: stageConfirmation(sp, () => dispatchPhaseToAgent(phaseId, true)),
+      forceLabel: recover ? "确认尚未开工，启动实施" : "确认重新执行",
+      onForce: stageConfirmation(sp, fresh => dispatchPhaseToAgent(phaseId, true, recover ? fresh.session.session_id : null), recover),
     });
     return;
   }
@@ -396,11 +408,17 @@ async function dispatchPhaseToAgent(phaseId, repeat = false) {
   try {
     const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/dispatch-phase`, {
       method: "POST",
-      body: JSON.stringify({ phase: phaseId, version: wf.version, repeat, ...estimateTerminalDims() }),
+      body: JSON.stringify({
+        phase: phaseId, version: wf.version, repeat,
+        recover_session_id: recoverSessionId, ...estimateTerminalDims(),
+      }),
     });
     if (state.selection !== selection) return;
     const current = state.selectedSpec;
     if (!current || current.slug !== sp.slug || current.workflow?.version > res.workflow.version) return;
+    for (const old of current.sessions || []) {
+      if (old.mode === "create" && old.session_id !== res.session.session_id) old.draft_history = true;
+    }
     upsertSpecSession(current, res.session);
     state.activeTabBySpec[sp.slug] = "main";
     if (res.session.claude_session_id) current.claude_session_id = res.session.claude_session_id;

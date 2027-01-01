@@ -1,7 +1,7 @@
-import { showBanner } from "../core/ui.js?v=62";
-import { listen } from "../core/state.js?v=62";
-import { refreshTerminalThemes } from "./terminal.js?v=62";
-import { api } from "../core/http.js?v=62";
+import { showBanner } from "../core/ui.js?v=63";
+import { listen } from "../core/state.js?v=63";
+import { refreshTerminalThemes } from "./terminal.js?v=63";
+import { api } from "../core/http.js?v=63";
 
 /* Session defaults and model selection. Persist settings on the server, not in web storage. */
 export const agentUI = (() => {

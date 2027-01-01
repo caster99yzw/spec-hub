@@ -25,7 +25,7 @@ export function getSpecSessions(sp) {
 }
 
 export function isSideTabSession(s) {
-  return !!s && (s.mode === "verify" || s.mode === "chat");
+  return !!s && (s.draft_history || s.mode === "verify" || s.mode === "chat");
 }
 
 export function getSpecMainSession(sp) {

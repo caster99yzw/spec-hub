@@ -44,10 +44,23 @@ class AgentProbe
             record.cwd, record.data, record.args, plugin = Environment.GetEnvironmentVariable("PROBE_PLUGIN")
         }));
         File.Move(prefix + ".probe.tmp", prefix + ".probe");
+        if (File.Exists(Path.Combine(record.data, "phase-ready")) && args.Length >= 2)
+        {
+            using (var client = new System.Net.WebClient())
+            {
+                client.Proxy = null;
+                client.Headers["Content-Type"] = "application/json";
+                client.UploadString(Environment.GetEnvironmentVariable("SPECHUB_HOOK_URL"),
+                    new JavaScriptSerializer().Serialize(new { hook_event_name = "SessionStart", session_id = args[1] }));
+            }
+        }
         string line;
         while ((line = Console.ReadLine()) != null)
         {
             File.AppendAllText(prefix + ".inputs", line + "\n");
+            if (File.Exists(Path.Combine(record.data, "allow-implementation")) && line.Contains("P1")
+                && Array.IndexOf(args, "--append-system-prompt") < 0 && args[0] == "--session-id")
+                File.WriteAllText(Path.Combine(record.cwd, "implementation.txt"), sid);
             if (record.output != null && line.Contains("ui-smoke.md") && line.Contains("report.md")
                 && File.Exists(Path.Combine(record.data, "verify-chain")))
             {

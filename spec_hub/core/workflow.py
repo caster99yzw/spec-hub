@@ -531,10 +531,12 @@ def reduce_workflow(
         #    a background command) and emitted no explicit review/passed verdict, stay in `exec`
         #    instead of prematurely injecting Review.
         if eff_state.task in ("exec", "pending"):
-            if domain in ("spec", "coding") and not mutated and verdict not in ("review", "passed"):
+            no_delivery = verdict == "pending" or (not mutated and verdict not in ("review", "passed"))
+            if domain in ("spec", "coding") and no_delivery:
                 wait_msg = (
                     "等待需求澄清与草稿落盘"
                     if domain == "spec"
+                    else f"{eff_state.wf} 尚未开始，请核对会话" if verdict == "pending"
                     else f"{eff_state.wf} 执行中（本轮未修改文件，未触发自动 Review）"
                 )
                 nxt = replace(
@@ -542,6 +544,7 @@ def reduce_workflow(
                     task="exec",
                     max_rounds=max_r,
                     last_turn_id=turn_id or eff_state.last_turn_id,
+                    last_verdict=verdict,
                     last_message=wait_msg,
                     version=eff_state.version + 1,
                 )

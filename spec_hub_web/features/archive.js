@@ -1,10 +1,10 @@
-import { state, getSpecSessions, listen } from "../core/state.js?v=62";
-import { showBanner, reportHookResults } from "../core/ui.js?v=62";
-import { api } from "../core/http.js?v=62";
-import { disposeTerminal } from "./terminal.js?v=62";
-import { loadSpecs, refreshAfterWrite } from "./specs.js?v=62";
-import { openGateModal, closeGateModal, stageConfirmation } from "./workflow.js?v=62";
-import { executeDiscardLesson } from "./lessons.js?v=62";
+import { state, getSpecSessions, listen } from "../core/state.js?v=63";
+import { showBanner, reportHookResults } from "../core/ui.js?v=63";
+import { api } from "../core/http.js?v=63";
+import { disposeTerminal } from "./terminal.js?v=63";
+import { loadSpecs, refreshAfterWrite } from "./specs.js?v=63";
+import { openGateModal, closeGateModal, stageConfirmation } from "./workflow.js?v=63";
+import { executeDiscardLesson } from "./lessons.js?v=63";
 
 function checkArchiveGate(sp) {
   const issues = [];

@@ -313,6 +313,9 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 injected.clear()
                 disp = client.post("/api/specs/wf-spec/dispatch-phase", json={"phase": "P1"})
                 self.assertEqual(disp.status_code, 200)
+                self.assertNotEqual(sid, disp.json()["session"]["session_id"])
+                sid = disp.json()["session"]["session_id"]
+                tp = self.tmp_path / "implementation.jsonl"
                 self.assertEqual((disp.json()["workflow"]["wf"], disp.json()["workflow"]["task"]), ("P1", "exec"))
                 injected.clear()
 

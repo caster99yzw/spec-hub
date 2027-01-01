@@ -13,9 +13,52 @@ from test_appearance_e2e import measure
 from workbench_sample.fixture import ASSETS, DETAIL, OUTPUT, TARGET
 
 
+def test_recover_guarded_draft(probe_workbench, browser):
+    from spec_hub.config import resolve_paths
+    from spec_hub.core.workflow import WorkflowEvent
+    from spec_hub.core.workflow_store import WorkflowStore
+    from spec_hub.database import SQLiteStore
+
+    hub = probe_workbench
+    (hub.data_dir / "phase-ready").touch()
+    slug = "guarded-draft"
+    url = "/api/specs/" + slug
+    with httpx.Client(base_url=hub.base_url, timeout=15) as client:
+        client.post("/api/specs", json={"slug": slug, "project": "alpha-app"}).raise_for_status()
+        old = client.post(url + "/session", json={}).raise_for_status().json()
+        client.post(url + "/status", json={"status": "in_progress"}).raise_for_status()
+        # Seed the historical false Review in the isolated workbench database.
+        store = WorkflowStore(SQLiteStore(resolve_paths(hub.data_dir)))
+        store.dispatch(slug, WorkflowEvent("PhaseDispatched", {"phase_id": "P1"}), status="in_progress")
+        state, _ = store.dispatch(slug, WorkflowEvent("AgentTurnFinished", {
+            "turn_id": "read-only", "mutated": True,
+        }), status="in_progress")
+        assert state.task == "review"
+        with workbench_page(hub, browser) as page:
+            page.click(f'[data-slug="{slug}"]')
+            page.get_by_role("button", name="启动实施会话", exact=True).click()
+            expect(page.locator("#btn-force-gate")).to_be_visible()
+            assert not inputs(hub, old["session_id"])
+            with page.expect_response("**/dispatch-phase") as response:
+                page.click("#btn-force-gate")
+            assert response.value.ok, response.value.text()
+            new = response.value.json()["session"]
+            assert new["claude_session_id"] != old["claude_session_id"]
+            sid = new["session_id"]
+            page.wait_for_function("sid => state.activeSessionId === sid", arg=sid)
+            wait_for(lambda: inputs(hub, sid))
+            assert len(inputs(hub, sid)) == 1 and "P1 阶段" in inputs(hub, sid)[0]
+            assert not inputs(hub, old["session_id"])
+            page.locator('[data-tab-kind="draft"]').click()
+            page.wait_for_function("sid => state.activeSessionId === sid", arg=old["session_id"])
+            assert workflow(hub, client, slug)["task"] == "exec"
+            page.screenshot(path=hub.screenshots_dir / "draft-history.png")
+
+
 @pytest.mark.parametrize("outcome", ["sent", "unknown", "switched"])
 def test_dispatch_feedback(probe_workbench, browser, outcome):
     hub = probe_workbench
+    (hub.data_dir / "phase-ready").touch()
     slug = hub.spec_slug
     url = "/api/specs/" + slug
     with httpx.Client(base_url=hub.base_url, timeout=15) as client:
@@ -55,7 +98,7 @@ def test_dispatch_feedback(probe_workbench, browser, outcome):
               }
             }""", outcome)
             stage.evaluate("button => { button.click(); button.click() }")
-            expect(stage).to_have_text("正在派发 P2…")
+            expect(stage).to_have_text("正在启动实施会话…")
             expect(stage).to_be_disabled()
             page.wait_for_function("!!window.resumeDispatch")
             if outcome == "switched":
@@ -175,6 +218,7 @@ def test_phase_layout(live_workbench, browser, width, height):
 @pytest.mark.parametrize("operation", ["archive", "repeat"])
 def test_replaced_document_invalidates_confirmation(probe_workbench, browser, operation):
     hub = probe_workbench
+    (hub.data_dir / "phase-ready").touch()
     slug = hub.spec_slug
     url = "/api/specs/" + slug
     with httpx.Client(base_url=hub.base_url, timeout=15) as client:

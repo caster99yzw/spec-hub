@@ -281,6 +281,7 @@ class TestWorkbenchSessions(unittest.TestCase):
             assert client.post("/api/projects", json={"name": "clear-proj", "root_path": str(proj)}).status_code == 200
             assert client.post("/api/specs", json={"slug": "clear-spec", "project": "clear-proj", "title": "Clear 会话复用"}).status_code == 200
 
+            app.state.service.set_status("clear-spec", "in_progress")
             sess = client.post("/api/specs/clear-spec/session", json={"command": _shell_cmd()}).json()
             sid = sess["session_id"]
 

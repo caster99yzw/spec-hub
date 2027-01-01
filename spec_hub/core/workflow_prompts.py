@@ -66,7 +66,7 @@ def build_phase_dispatch_line(slug: str, phase_id: str, *, file_path: str = "") 
     pid = phase_id.strip().upper()
     return (
         f"请开始实现 {slug} 的 {pid} 阶段"
-        f"（Spec 路径：{file_path}），完成后用 spechub todo check 更新进度；"
+        f"（Spec 路径：{file_path}），先通读定稿正文及确认的取舍，只实施本阶段。无法开工时末行单独写 [TASK:pending]。完成后用 spechub todo check 更新进度；"
         f"不要自动执行 git commit 或 git push，等人工 review 后再由用户发起提交。\r"
     )
 
@@ -78,6 +78,10 @@ def build_spec_draft_kickstart_line(
     return (
         f"请先运行 `spechub catalog --json` 自主检索跨项目历史 SPEC 与 LESSON（精读 0~3 篇最相关条目），"
         f"再帮我起草并完善 Spec「{code}」（文件路径：{file_path}），"
+        "先核实项目 README、现状与历史，区分事实和推断，用具体操作比较选择、推荐和后果。"
+        "先讨论时不落盘。涉及界面时先展示入口、可点动作与反馈。按模板保留原话、所有对比场景、交互稿和异常恢复，"
+        "区分确认与建议，改口同步示例和阶段。小需求可合并章节，只需一条结果型 TODO。"
+        "仅讨论、提问、待反馈或部分保存时末行单独写 [TASK:pending]，明确要求审查或完整稿讨论结束后写 [TASK:review]。"
         f"初步想法：{idea or '待讨论'}。"
         f"注意：当前为草稿阶段，不要实现正式业务代码，仅限需求澄清、完善文档与必要的临时原型验证。\r"
     )

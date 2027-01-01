@@ -15,7 +15,7 @@ from spec_hub.database import SQLiteStore
 from spec_hub.runtime import claude as claude_launch, claude_transcript as transcript
 from spec_hub.runtime import codex as codex_launch, codex_rollout as codex
 from spec_hub.runtime.bindings import AgentBindings, binding
-from spec_hub.runtime.session import AgentSession, AgentTurn, SessionOutput
+from spec_hub.runtime.session import TERMINAL_REPORTS, AgentSession, AgentTurn, SessionOutput
 from spec_hub.runtime.settings import Profile, load_settings
 from spec_hub.runtime.terminal import TerminalProcess
 
@@ -256,6 +256,7 @@ class AgentRuntime:
             if not session.is_side_tab and not self._owns_binding(session):
                 return
             session.thread_id = payload["thread_id"]
+            session.ready_event.set()
             session.transcript_path = payload["path"]
             self.bindings.bind(session)
             if session.spec_id is not None and not session.is_side_tab:
@@ -264,6 +265,9 @@ class AgentRuntime:
                     transcript_path=session.transcript_path, mode=session.mode, cwd=session.cwd,
                 )
             return
+        if event == "UserPromptSubmit":
+            # Lifecycle changes between turns are not edits by the next prompt.
+            session.document_state = self._document_state(session.document)
         # A shell command can update a central Spec outside the worktree diff.
         if event == "Stop":
             current = self._document_state(session.document)
@@ -306,6 +310,8 @@ class AgentRuntime:
         if not is_side_tab and reuse_existing and spec_slug:
             existing = self.get_session_for_spec(spec_slug)
             if existing and existing.compute_live_status() != "exited":
+                if existing.spec_id != spec_id or existing.cwd != cwd:
+                    raise RuntimeError("会话与当前项目不一致，请核对项目和文档")
                 if initial_input:
                     self.submit_line(existing.session_id, initial_input)
                 return existing
@@ -317,7 +323,11 @@ class AgentRuntime:
         ) else None
         if previous:
             profile = Profile.model_validate_json(previous["profile"])
-            thread_id = previous["thread_id"]
+            if role == "main" and previous["mode"] != mode:
+                # Never inherit a draft system prompt, even on restart.
+                resume, claude_session_id, thread_id = False, None, None
+            else:
+                thread_id = previous["thread_id"]
         elif command:
             profile = Profile(agent="codex" if Path(command).stem.lower() == "codex" else "claude")
         elif resume and claude_session_id and not profile:
@@ -346,6 +356,7 @@ class AgentRuntime:
                 resumable_sid = self.bindings.resolve_resumable_claude_session_id(
                     spec_id=spec_id,
                     saved_csid=eff_claude_sid,
+                    mode=mode if previous and role == "main" else None,
                     cwd=cwd,
                 )
             else:
@@ -440,6 +451,8 @@ class AgentRuntime:
                             session.document = Path(doc["file_path"])
                             session.document_state = self._document_state(session.document)
                 session.apply_hook_event({"event": "SessionStart"})
+                # Codex has no SessionStart hook. Wait for its interactive prompt.
+                session.ready_event.clear()
             if spec_id is not None and eff_claude_sid:
                 try:
                     self.bindings.record_spec_claude_session(
@@ -464,6 +477,11 @@ class AgentRuntime:
                 if is_side_tab:
                     self._spec_side_sessions.setdefault(spec_slug, []).append(session_id)
                 else:
+                    old = self._sessions.get(self._spec_session_index.get(spec_slug))
+                    if (mode == "implement" and old and old.mode == "create"
+                            and old.spec_id == spec_id and old.cwd == cwd and old.status != "exited"):
+                        old.draft_history = True
+                        self._spec_side_sessions.setdefault(spec_slug, []).append(old.session_id)
                     self._spec_session_index[spec_slug] = session_id
         terminal.start(session.observe_output, lambda: self._on_exit(session))
 
@@ -559,13 +577,24 @@ class AgentRuntime:
                 self.sync_session_from_pid_file(s)
         return [s.to_summary() for s in sessions]
 
-    def write_input(self, session_id: str, data: str) -> None:
+    def write_input(
+        self, session_id: str, data: str, *, human: bool = True,
+        expected_input: int | None = None,
+    ) -> None:
         session = self.get_session(session_id)
         if not session:
             raise KeyError(f"Session '{session_id}' not found")
-        if session.compute_live_status() == "exited":
-            raise RuntimeError(f"Session '{session_id}' has already exited")
-        session.terminal.write(data)
+        # Serialize the check and PTY write, but never block typing during a paste delay.
+        with session.input_lock:
+            if session.compute_live_status() == "exited":
+                raise RuntimeError(f"Session '{session_id}' has already exited")
+            if expected_input is not None and session.input_revision != expected_input:
+                raise RuntimeError("终端输入已变化，已取消自动提交")
+            if human and data and not TERMINAL_REPORTS.fullmatch(data):
+                with session.lock:
+                    session.pending_input = data not in ("\x03", "\x15")
+                    session.input_revision += 1
+            session.terminal.write(data)
         with session.lock:
             session.last_output_ts = time.monotonic()
             if session.status != "exited" and not session.hook_driven:
@@ -591,11 +620,14 @@ class AgentRuntime:
         if session is None:
             raise KeyError(f"Session not found: {session_id}")
         with session.lock:
+            if wait_for_enter and session.pending_input:
+                raise RuntimeError("主会话有未提交输入")
+            input_revision = session.input_revision
             baseline_submits = session.prompt_submit_count
             track_hook_ack = session.profile.agent == "claude" and bool(session.hook_driven or session.hook_settings_file)
 
         if body:
-            self.write_input(session_id, body)
+            self.write_input(session_id, body, human=False, expected_input=input_revision)
         if text.endswith(("\r", "\n")):
             eff_delay = (
                 enter_delay
@@ -609,14 +641,14 @@ class AgentRuntime:
             if wait_for_enter:
                 if session.terminal.stop_event.wait(eff_delay):
                     raise RuntimeError("Session stopped before submission")
-                self.write_input(session_id, "\r")
+                self.write_input(session_id, "\r", human=False, expected_input=input_revision)
                 return
 
             def _press_enter_with_ack() -> None:
                 if eff_delay > 0 and session.terminal.stop_event.wait(eff_delay):
                     return
                 try:
-                    self.write_input(session_id, "\r")
+                    self.write_input(session_id, "\r", human=False, expected_input=input_revision)
                 except Exception:
                     return
 
@@ -636,7 +668,7 @@ class AgentRuntime:
                         if session.status != "idle":
                             return
                     try:
-                        self.write_input(session_id, "\r")
+                        self.write_input(session_id, "\r", human=False, expected_input=input_revision)
                     except Exception:
                         return
 
@@ -662,7 +694,7 @@ class AgentRuntime:
             session.watcher.join(timeout=2)
         if session.compute_live_status() != "exited":
             session.notify_exit()
-        if session.is_side_tab and session.spec_slug:
+        if (session.is_side_tab or session.draft_history) and session.spec_slug:
             with self._lock:
                 slist = self._spec_side_sessions.get(session.spec_slug)
                 if slist:
