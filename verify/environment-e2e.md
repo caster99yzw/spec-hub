@@ -8,6 +8,13 @@
 
 运行下方 agents 用例。空 PATH 覆盖缺失诊断，其他用例需要本机 Codex CLI，终端链还需要浏览器。使用 Git 仓外临时项目、独立 CODEX_HOME 和回环服务，不传入个人凭据。检查 native.jsonl 中的版本、两次 app-server 目录结果、模拟 400 错误、线程 ID、回合和 Lesson 来源，并核对 terminal.png。终端链使用替代目录和本地 SSE 响应，检查三轮对话后恢复同一线程并新增一个回合。
 
+原生审批用例只检查提示与输入，不批准工具执行。Claude Code 需在 PATH 中提供 Windows 原生 claude.exe。使用仓外临时项目、独立用户目录和本机模拟响应。抽查两套截图，留意 CLI 自带底色与工作台前景色组合。
+
+```powershell
+python -m pytest verify/e2e/test_agents_e2e.py::test_codex_approval_themes -v -ra
+python -m pytest verify/e2e/check_claude.py::test_claude_approval -v -ra
+```
+
 ## B24 Windows 桌面人工验收
 
 本项目的 B24 默认在当前 Windows 桌面直接执行，无需逐次请求授权。隔离测试数据、偏好、WebView2 用户目录和进程，只操作本次创建的窗口、标签页和合成文件。快捷方式写入临时目录，保留真实桌面原件。系统可能保留最近打开记录。也可使用一次性 Windows 用户，先确认桌面未重定向到真实用户。
@@ -77,6 +84,10 @@ if ($LASTEXITCODE -ne 0) { throw '快捷方式验收失败' }
 }
 if ($existing) { '原快捷方式哈希一致' } else { '桌面没有新增快捷方式' }
 ```
+
+### 原生窗口自动检查
+
+在有交互桌面的 Windows 环境单独执行 `python -m pytest verify/e2e/check_desktop_window.py -v -ra`。使用隔离工作区和 WebView2 用户目录，子进程只运行 cmd 测试终端。测试在独立进程中设置 1 与 1.25 的渲染倍率，不修改系统 DPI。抽检 window.json 中的窗口和视口尺寸、截图、window.log、关闭后的 PID 与监听。覆盖本进程原生目录选择与取消、关窗取消和确认、两套外观、分屏、拖拽复位、快捷键与断线续接。保留下面的系统缩放与原生文件操作人工检查。
 
 ### 原生窗口
 

@@ -251,7 +251,7 @@ def test_draft_review_budget_ui(live_workbench, browser):
         draft_spec_card.wait_for(state="visible", timeout=5_000)
         draft_spec_card.click()
         page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="S1"][data-task="exec"]',
+            '#phases-stepper .feedback-banner[data-wf="S1"][data-task="exec"]',
             timeout=6_000,
         )
         page.locator('#terminal-tabs .term-tab[data-tab-kind="main"]').wait_for(
@@ -330,6 +330,6 @@ def test_draft_review_budget_ui(live_workbench, browser):
             d_wf3 = client.get("/api/specs/e2e-draft-state/workflow").json()
             assert (d_wf3["wf"], d_wf3["task"]) == ("S1", "max_rounds")
         page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="S1"][data-task="max_rounds"]',
+            '#phases-stepper .feedback-banner[data-wf="S1"][data-task="max_rounds"]',
             timeout=6_000,
         )

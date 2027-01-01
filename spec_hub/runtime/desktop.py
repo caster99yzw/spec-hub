@@ -189,7 +189,7 @@ def launch_desktop(paths: HubPaths | None = None, *, port: int = 8770) -> int:
             width=1440,
             height=900,
             min_size=(1020, 660),
-            background_color="#0a0b0f",
+            background_color="#b8bec7",
             text_select=True,
         )
 

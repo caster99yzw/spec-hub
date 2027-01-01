@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spec-hub"
-version = "0.10.0"
+version = "0.11.0"
 description = "CLI-First vertical Spec lifecycle manager, Claude Code and Codex workbench, and lifecycle plugin system"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -1,11 +1,11 @@
-import { state, listen } from "../core/state.js?v=54";
-import { escapeHtml, showBanner } from "../core/ui.js?v=54";
-import { api, readLatest, restoreOnce } from "../core/http.js?v=54";
-import { estimateTerminalDims, detachTerminal, attachTerminal } from "./terminal.js?v=54";
-import { applyPaneVisibility } from "./workspace.js?v=54";
-import { renderSpecGroups } from "./specs.js?v=54";
-import { renderMarkdown } from "./document.js?v=54";
-import { formatSessionHint } from "./tabs.js?v=54";
+import { state, listen } from "../core/state.js?v=62";
+import { escapeHtml, showBanner } from "../core/ui.js?v=62";
+import { api, readLatest, restoreOnce } from "../core/http.js?v=62";
+import { estimateTerminalDims, detachTerminal, attachTerminal } from "./terminal.js?v=62";
+import { applyPaneVisibility } from "./workspace.js?v=62";
+import { renderSpecGroups } from "./specs.js?v=62";
+import { renderMarkdown } from "./document.js?v=62";
+import { formatSessionHint, renderSessionProfile } from "./tabs.js?v=62";
 
 export const reviewerProfile = {
   repoRoot: "",
@@ -68,6 +68,7 @@ export function renderReviewerTerminalTabs() {
   if (verifyBtn) verifyBtn.classList.add("hidden");
 
   const sess = reviewerProfile.session;
+  renderSessionProfile(sess);
   const alive = !!(sess && sess.status !== "exited");
   const dotStatus = alive ? sess.status : "none";
   const hint = formatSessionHint(sess, "in_progress");
@@ -132,7 +133,11 @@ async function openReviewerWorkspace() {
   state.workspaceMode = "reviewer";
   state.selectedSlug = null;
   state.selectedSpec = null;
-  state.selectedPhaseId = null;
+  document.getElementById("feedback-banner").classList.add("hidden");
+  for (const id of ["ws-project", "ws-title"]) {
+    document.getElementById(id).textContent = "";
+    document.getElementById(id).title = "";
+  }
 
   renderSpecGroups();
   const reviewerBtn = document.getElementById("btn-reviewer-profile");

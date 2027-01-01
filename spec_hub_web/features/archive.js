@@ -1,10 +1,10 @@
-import { state, getSpecSessions, listen } from "../core/state.js?v=54";
-import { showBanner, reportHookResults } from "../core/ui.js?v=54";
-import { api } from "../core/http.js?v=54";
-import { disposeTerminal } from "./terminal.js?v=54";
-import { loadSpecs, refreshAfterWrite } from "./specs.js?v=54";
-import { openGateModal, closeGateModal } from "./workflow.js?v=54";
-import { executeDiscardLesson } from "./lessons.js?v=54";
+import { state, getSpecSessions, listen } from "../core/state.js?v=62";
+import { showBanner, reportHookResults } from "../core/ui.js?v=62";
+import { api } from "../core/http.js?v=62";
+import { disposeTerminal } from "./terminal.js?v=62";
+import { loadSpecs, refreshAfterWrite } from "./specs.js?v=62";
+import { openGateModal, closeGateModal, stageConfirmation } from "./workflow.js?v=62";
+import { executeDiscardLesson } from "./lessons.js?v=62";
 
 function checkArchiveGate(sp) {
   const issues = [];
@@ -26,25 +26,27 @@ function checkArchiveGate(sp) {
 }
 
 async function executeArchiveSpec(sp, { excludeFromSearch = false } = {}) {
+  const selection = state.selection;
   try {
     const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/archive`, {
       method: "POST",
       body: JSON.stringify({ exclude_from_search: excludeFromSearch }),
     });
-    reportHookResults(res.hook_results);
+    if (selection === state.selection) reportHookResults(res.hook_results);
     const sidsToClose = new Set(getSpecSessions(sp).map((s) => s.session_id).filter(Boolean));
     for (const sid of sidsToClose) {
       await api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" }).catch(() => {});
       disposeTerminal(sid);
     }
     delete state.activeTabBySpec[sp.slug];
+    if (selection !== state.selection) return loadSpecs();
     showBanner(
       excludeFromSearch ? `${sp.code} 已强制归档（不纳入检索）` : `${sp.code} 已归档`,
       "info"
     );
     await refreshAfterWrite(sp.slug);
   } catch (err) {
-    showBanner(err.message, "error");
+    if (selection === state.selection) showBanner(err.message, "error");
   }
 }
 
@@ -59,10 +61,9 @@ async function forceArchiveSelectedSpec() {
       : `确定强制归档 ${sp.code}「${sp.title}」？归档后不会纳入检索与语义召回。`,
     issues: [],
     forceLabel: isLesson ? "确认丢弃" : "强制归档",
-    onForce: () =>
-      isLesson
-        ? executeDiscardLesson(sp)
-        : executeArchiveSpec(sp, { excludeFromSearch: true }),
+    onForce: stageConfirmation(sp, fresh => isLesson
+      ? executeDiscardLesson(fresh)
+      : executeArchiveSpec(fresh, { excludeFromSearch: true })),
   });
 }
 
@@ -71,14 +72,16 @@ export function archiveLabel(sp) {
 }
 
 async function startPublication(sp, target, policy) {
+  const selection = state.selection;
   try {
     const job = await api(`/api/specs/${encodeURIComponent(sp.slug)}/publication`, {
       method: "POST", body: JSON.stringify({target, policy}),
     });
+    if (selection !== state.selection) return loadSpecs();
     if (job.session_id) state.activeTabBySpec[sp.slug] = job.session_id;
     await refreshAfterWrite(sp.slug);
   } catch (err) {
-    showBanner(err.message, "error");
+    if (selection === state.selection) showBanner(err.message, "error");
     await loadSpecs({syncSelected:true});
   }
 }
@@ -93,31 +96,34 @@ export async function archiveSelectedSpecWithGate() {
       subtitle: `${sp.code}「${sp.title}」存在未满足项，确认是否强制归档？`,
       issues,
       forceLabel: "强制归档",
-      onForce: () => executeArchiveSpec(sp),
+      onForce: stageConfirmation(sp, fresh => executeArchiveSpec(fresh)),
     });
     return;
   }
+  const selection = state.selection;
   let preview;
   try {
     preview = await api(`/api/specs/${encodeURIComponent(sp.slug)}/publication`);
   } catch (err) {
-    if (state.selectedSlug !== sp.slug) return;
+    if (state.selection !== selection || state.selectedSlug !== sp.slug) return;
     openGateModal({
       title: "仅归档", subtitle: err.message, forceLabel: "仅归档",
-      onForce: () => executeArchiveSpec(sp),
+      onForce: stageConfirmation(sp, fresh => executeArchiveSpec(fresh)),
     });
     return;
   }
-  if (state.selectedSlug !== sp.slug) return;
+  if (state.selection !== selection || state.selectedSlug !== sp.slug) return;
   const {target} = preview;
   const policy = document.getElementById("archive-policy");
+  const publish = stageConfirmation(sp, (fresh, value) => startPublication(fresh, target, value));
+  const archiveOnly = stageConfirmation(sp, fresh => executeArchiveSpec(fresh));
   openGateModal({
     title: sp.archive_job ? "继续归档" : "归档 " + sp.code,
     subtitle: target.remote + " · " + target.branch,
     issues: sp.archive_job?.error ? [sp.archive_job.error] : [],
     forceLabel: sp.archive_job ? "继续并归档" : "发布并归档",
     forceVariant: "primary",
-    onForce: () => startPublication(sp, target, policy.value),
+    onForce: () => publish(policy.value),
   });
   document.querySelector("#gate-modal .modal-body").classList.remove("hidden");
   policy.value = sp.archive_job?.policy || preview.policy;
@@ -125,7 +131,7 @@ export async function archiveSelectedSpecWithGate() {
   policy.classList.remove("hidden");
   const only = document.getElementById("btn-archive-only");
   only.classList.remove("hidden");
-  only.onclick = () => { closeGateModal(); executeArchiveSpec(sp); };
+  only.onclick = () => { closeGateModal(); archiveOnly(); };
 }
 
 export function wireArchive() {

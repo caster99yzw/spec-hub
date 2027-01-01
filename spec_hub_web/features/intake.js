@@ -1,8 +1,8 @@
-import { listen } from "../core/state.js?v=54";
-import { showBanner } from "../core/ui.js?v=54";
-import { api, readLatest } from "../core/http.js?v=54";
-import { selectSpec } from "./workspace.js?v=54";
-import { loadSpecs } from "./specs.js?v=54";
+import { listen } from "../core/state.js?v=62";
+import { showBanner } from "../core/ui.js?v=62";
+import { api, readLatest } from "../core/http.js?v=62";
+import { selectSpec } from "./workspace.js?v=62";
+import { loadSpecs } from "./specs.js?v=62";
 
 const intake = {
   orders: [],

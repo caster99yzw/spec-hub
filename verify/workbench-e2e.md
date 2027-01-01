@@ -4,6 +4,17 @@
 
 从仓根使用 Windows、Python 3.11+、dev 依赖和 Git。页面用例另需 Playwright Chromium、Edge 或 Chrome。按 [覆盖索引](e2e/coverage.md) 创建独立输出目录。每行可单选，参数化节点默认覆盖所有参数，可按收集清单追加 `[参数]`。同文件全部相关时用文件路径去掉双冒号及其后节点名，多选合并路径且去重。
 
+## 阶段与会话定位
+
+阶段项只读，不进入键盘焦点顺序。点击其他阶段不会更改执行目标，勾完当前阶段后刷新进度不自动派发。归档和重新执行确认框打开后，在隔离工作区修改正文并恢复原修改时间。旧确认应被拦截，页面显示新正文且不发送写请求。重新核对后再次确认执行，只派发一次。
+
+```powershell
+python -m pytest verify/e2e/test_phase_controls_e2e.py verify/e2e/test_ui_e2e.py::test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors -v -ra
+python -m pytest verify/e2e/test_workflow_replay_e2e.py::test_saved_phase_dispatch_once -v -ra
+```
+
+用受控终端逐一核对已创建对象的无绑定、恢复绑定与活动绑定。保存和归档确认框打开后模拟工作流进入审查，检查旧确认被拒绝、无写请求、原状态不变且阶段操作禁用。双击、丢失响应与切换对象各检查一次派发请求、一次 PhaseDispatched 和一条终端指令。对照 dispatch.json 和 locate.json，定位仅允许查询，主会话获得焦点时源码阅读位置不变。目标退出时保留仍有效的反馈。布局检查使用 workbench_sample 的合成数据与模拟终端，核对 1440×900 和 1020×660 下两种外观、快捷键、拖拽复位、对比度与归档暂停文案。
+
 ## workbench
 
 ```powershell
@@ -14,6 +25,23 @@ python -m pytest verify/e2e/test_workbench_e2e.py::test_versions_home_and_local_
 # B09 聊天与增强不改主绑定
 python -m pytest verify/e2e/test_workbench_e2e.py::test_chat_and_enhance_leave_main_untouched -v -ra
 ```
+
+## appearance
+
+使用真实浏览器和独立数据目录。文档用例从本地仓克隆已跟踪的 Markdown 文件，在副本中制造两个变更块。终端用例使用受控 cmd.exe，原生 Agent 另见 [环境专项](environment-e2e.md)。
+
+```powershell
+# B01 同源预热旧资源和全新浏览器
+python -m pytest verify/e2e/test_appearance_e2e.py::test_cached_assets -v -ra
+# B07 偏好、关闭重开、加载失败及编辑隔离
+python -m pytest verify/e2e/test_appearance_e2e.py::test_appearance_settings -v -ra
+# B05 单文档增删、行号、未跟踪、干净和缺损差异
+python -m pytest verify/e2e/test_appearance_e2e.py::test_document_changes -v -ra
+# B08 前后台 ConPTY、项目切换、分隔比例、输入、对比度和 ANSI
+python -m pytest verify/e2e/test_appearance_e2e.py::test_live_appearance -v -ra
+```
+
+核对 assets.json、writes.json、multi.diff、events.json、terminal.log 和两套 *-contrast.json。对照截图检查反显、选区、光标与真彩色。手工确认使用者的误判、额外点击和压迫感，未收集时保留待验。
 
 ## refresh
 

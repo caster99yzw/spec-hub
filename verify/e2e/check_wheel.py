@@ -81,6 +81,12 @@ def check_browser(hub, browser, client):
         card = page.locator(f'.spec-card[data-slug="{hub.spec_slug}"]')
         card.wait_for()
         page.screenshot(path=str(hub.screenshots_dir / "home.png"))
+        page.click("#btn-agent-settings")
+        page.check('#appearance [value="dark"]')
+        page.keyboard.press("Escape")
+        page.reload(wait_until="networkidle")
+        assert page.locator("html").get_attribute("data-appearance") == "dark"
+        page.screenshot(path=hub.screenshots_dir / "dark.png")
         urls = page.evaluate("performance.getEntriesByType('resource').map(e => e.name)")
         assets = [u for u in urls if u.startswith(hub.base_url + "/static/")]
         (hub.output_dir / "static.json").write_text(json.dumps(assets, indent=2))

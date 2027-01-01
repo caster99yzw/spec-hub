@@ -88,6 +88,14 @@ class Handler(BaseHTTPRequestHandler):
             "type": "message", "id": "msg_demo", "role": "assistant", "status": "completed",
             "content": [{"type": "output_text", "text": answer, "annotations": []}],
         }
+        tools = {t.get("name") for t in json.loads(body).get("tools", [])}
+        if getattr(self.server, "approval", False) and tools.intersection({"exec_command", "shell_command"}):
+            self.server.approval = False
+            name = "exec_command" if "exec_command" in tools else "shell_command"
+            args = {"cmd" if name == "exec_command" else "command": "echo DISPLAY-CHECK",
+                    "sandbox_permissions": "require_escalated", "justification": "Display approval check?"}
+            item = dict(type="function_call", id="fc_demo", call_id="call_demo", name=name,
+                        arguments=json.dumps(args), status="completed")
         response = {
             "id": "resp_demo", "object": "response", "status": "completed",
             "output": [item], "created_at": 1, "model": "gpt-5.2",
@@ -95,11 +103,12 @@ class Handler(BaseHTTPRequestHandler):
         events = [
             ("response.created", {"response": {**response, "output": [], "status": "in_progress"}}),
             ("response.output_item.added", {"item": {**item, "content": []}, "output_index": 0}),
-            ("response.output_text.delta", {"delta": answer, "item_id": item["id"],
-                                            "output_index": 0, "content_index": 0}),
             ("response.output_item.done", {"item": item, "output_index": 0}),
             ("response.completed", {"response": response}),
         ]
+        if item["type"] == "message":
+            events.insert(2, ("response.output_text.delta", {"delta": answer, "item_id": item["id"],
+                                                             "output_index": 0, "content_index": 0}))
         for kind, data in events:
             payload = json.dumps({"type": kind, **data})
             self.wfile.write(f"event: {kind}\ndata: {payload}\n\n".encode())
@@ -167,6 +176,44 @@ def test_unavailable_model(native_project, workbench_output_dir, monkeypatch, lo
         turns = _completed_turns(workbench_output_dir, live)
         _record(workbench_output_dir, diagnostic="ModelUnavailable", completed=turns)
         assert len(turns) == 1
+
+
+def test_codex_approval_themes(native_project, browser, workbench_output_dir, local_provider, monkeypatch):
+    monkeypatch.setattr(codex, "Rpc", FakeRpc)
+    local_provider.approval = True
+    app = create_app(resolve_paths(workbench_output_dir / "data"))
+    app.state.service.projects.register("demo", str(native_project))
+    with agent_page(app, browser) as page:
+        assert page.request.put(page.url + "api/agents",
+                                data={"default": {"agent": "codex", "model": "gpt-5.2"}}).ok
+        page.click("#btn-create-spec")
+        page.get_by_label("本次会话 Agent", exact=True).select_option("codex")
+        page.select_option("#create-project", "demo")
+        page.fill("#create-idea", "审批显示检查")
+        page.click("#btn-launch-create")
+        page.wait_for_selector(".xterm-screen")
+        try:
+            page.wait_for_function("""() => {
+                const buf = state.termPool[state.activeSessionId].term.buffer.active
+                window.screenText = Array.from({length:buf.length}, (_,i) =>
+                    buf.getLine(i).translateToString(true)).join('\\n')
+                return screenText.includes('DISPLAY-CHECK') && screenText.includes('Yes')
+            }""", timeout=15000)
+        finally:
+            page.screenshot(path=workbench_output_dir / "approval-light.png")
+        session = page.evaluate("state.activeSessionId")
+        # Codex also sends title-generation requests independently of the active turn.
+        submissions = app.state.sessions.get_session(session).prompt_submit_count
+        assert submissions == 1
+        page.click("#btn-agent-settings")
+        page.check('#appearance [value="dark"]')
+        page.keyboard.press("Escape")
+        page.screenshot(path=workbench_output_dir / "approval-dark.png")
+        assert page.evaluate("state.activeSessionId") == session
+        assert app.state.sessions.get_session(session).prompt_submit_count == submissions
+        screen = page.locator(".slot-active .xterm-rows").inner_text()
+        assert "DISPLAY-CHECK" in screen and "Yes" in screen
+        app.state.sessions.stop_session(session)
 
 
 def test_agent_settings_and_codex_terminal(native_project, browser, workbench_output_dir, monkeypatch, local_provider):

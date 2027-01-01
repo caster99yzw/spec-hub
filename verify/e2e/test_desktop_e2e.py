@@ -29,6 +29,7 @@ def test_desktop_close_callbacks(workbench_output_dir, isolate_environment):
     root.mkdir()
 
     def create_window(**options):
+        assert options["background_color"] == "#b8bec7"
         window.url = options["url"]
         return window
 

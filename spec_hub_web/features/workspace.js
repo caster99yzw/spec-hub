@@ -1,3 +1,4 @@
+import { updateLocateButton } from "./workflow.js?v=62";
 import {
   state,
   getSpecSessions,
@@ -6,21 +7,21 @@ import {
   upsertSpecSession,
   getActiveTabForSpec,
   listen,
-} from "../core/state.js?v=54";
-import { showBanner } from "../core/ui.js?v=54";
-import { api, readLatest, restoreOnce } from "../core/http.js?v=54";
+} from "../core/state.js?v=62";
+import { showBanner } from "../core/ui.js?v=62";
+import { api, readLatest, restoreOnce } from "../core/http.js?v=62";
 import {
   estimateTerminalDims,
   scheduleFitTerminal,
   fitTerminal,
   detachTerminal,
   attachTerminal,
-} from "./terminal.js?v=54";
-import { loadSpecs, renderSpecGroups } from "./specs.js?v=54";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=54";
-import { renderTerminalTabs } from "./tabs.js?v=54";
-import { closeVerifyModal, restoreVerifySessionsForSpec } from "./verify.js?v=54";
-import { reviewerProfile, renderReviewerTerminalTabs, ensureReviewerSession } from "./reviewer.js?v=54";
+} from "./terminal.js?v=62";
+import { loadSpecs, renderSpecGroups } from "./specs.js?v=62";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=62";
+import { renderTerminalTabs } from "./tabs.js?v=62";
+import { closeVerifyModal, restoreVerifySessionsForSpec } from "./verify.js?v=62";
+import { reviewerProfile, renderReviewerTerminalTabs, ensureReviewerSession } from "./reviewer.js?v=62";
 
 export function applyPaneVisibility({ showAgent, showDoc }) {
   // Always keep at least one pane visible
@@ -28,6 +29,7 @@ export function applyPaneVisibility({ showAgent, showDoc }) {
     showDoc = true;
   }
   state.showAgent = !!showAgent;
+  updateLocateButton();
   state.showDoc = !!showDoc;
 
   const mode =
@@ -135,6 +137,7 @@ export async function selectSpec(slug, createdSession = null) {
   const current = () => selection === state.selection && slug === state.selectedSlug;
   detachTerminal();
   state.selectedSpec = null;
+  document.getElementById("feedback-banner").classList.add("hidden");
   renderWorkspace();
   state.workspaceMode = "spec";
   const reviewerBtn = document.getElementById("btn-reviewer-profile");
@@ -143,7 +146,6 @@ export async function selectSpec(slug, createdSession = null) {
   if (assetSelect) assetSelect.classList.add("hidden");
 
   state.selectedSlug = slug;
-  state.selectedPhaseId = null;
   let sp;
   try {
     sp = await readLatest(`/api/specs/${encodeURIComponent(slug)}`);

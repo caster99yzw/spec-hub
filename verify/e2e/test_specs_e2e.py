@@ -147,7 +147,7 @@ def test_todo_status_and_archive(live_workbench, browser):
         stage.click()
         assert len(pending) == 1
         pending.pop().continue_()
-        expect(stage).to_have_text("开始执行")
+        expect(stage).to_have_text("开始执行 P1")
         assert page.evaluate("state.selection") == selection
         assert writes == [hub.base_url + "/api/specs/gates/status"]
         check_status("saved")

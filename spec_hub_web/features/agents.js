@@ -1,6 +1,7 @@
-import { showBanner } from "../core/ui.js?v=54";
-import { listen } from "../core/state.js?v=54";
-import { api, readLatest } from "../core/http.js?v=54";
+import { showBanner } from "../core/ui.js?v=62";
+import { listen } from "../core/state.js?v=62";
+import { refreshTerminalThemes } from "./terminal.js?v=62";
+import { api } from "../core/http.js?v=62";
 
 /* Session defaults and model selection. Persist settings on the server, not in web storage. */
 export const agentUI = (() => {
@@ -9,9 +10,13 @@ export const agentUI = (() => {
     chat:"Chat 聊天", reviewer:"Reviewer 人设", enhance:"语义增强"};
   const dialog = byId("agent-settings");
   const claudeModels = ["sonnet", "opus", "haiku"].map(model => ({model, name:model}));
-  let info, catalog = [], rows = [], pendingCreate = null;
+  const submit = dialog.querySelector('[type="submit"]');
+  const refreshButton = byId("agent-refresh");
+  const status = byId("agent-status");
+  let current, pendingCreate, creation = 0;
 
-  function selector(label, value, temporary = false) {
+  function selector(form, label, value, temporary = false) {
+    const {info, rows} = form;
     const row = document.createElement("div");
     row.className = "agent-row";
     const title = document.createElement("span");
@@ -39,21 +44,24 @@ export const agentUI = (() => {
     model.placeholder = "输入模型 ID";
     model.pattern = "[a-zA-Z0-9_][a-zA-Z0-9_.\\/:@+\\-]*";
     let last = agent.value;
-    function populateModels() {
+    let editingCustom = false;
+    function populateModels(preserveDraft = false) {
+      if (!preserveDraft) editingCustom = false;
       const current = agent.value || rows[0].agent.value;
-      const choices = current === "codex" ? catalog : claudeModels;
+      const choices = current === "codex" ? form.catalog : claudeModels;
       const group = document.createElement("optgroup");
       group.label = current === "codex" ? "Codex" : "Claude Code";
       for (const item of choices) group.append(new Option(item.name || item.model, item.model));
       const fallback = inherit && !agent.value ? "继承" : "跟随 CLI";
       picker.replaceChildren(new Option(fallback, ""), group, new Option("自定义模型…", "@custom"));
-      picker.value = model.value && !choices.some(m => m.model === model.value) ? "@custom" : model.value;
+      picker.value = editingCustom || (model.value && !choices.some(m => m.model === model.value))
+        ? "@custom" : model.value;
       model.hidden = picker.value !== "@custom";
     }
     function refresh(selected = effort.value) {
       const current = agent.value || rows[0].agent.value;
       const chosenModel = model.value.trim() || (inherit && !agent.value ? rows[0].model.value.trim() : "");
-      const match = current === "codex" && catalog.find(m => m.model === chosenModel);
+      const match = current === "codex" && form.catalog.find(m => m.model === chosenModel);
       const levels = match ? match.efforts : info.efforts[current];
       effort.replaceChildren(new Option(inherit && !agent.value && !model.value.trim() ? "继承" : "默认", ""));
       for (const level of levels) effort.add(new Option(level, level));
@@ -89,6 +97,7 @@ export const agentUI = (() => {
       }
     };
     model.oninput = () => {
+      editingCustom = picker.value === "@custom";
       refresh();
       if (!inherit && !temporary) rows.slice(1).forEach(child => child.refresh());
     };
@@ -102,43 +111,66 @@ export const agentUI = (() => {
     return {agent, row, read, model, refresh, populateModels};
   }
 
-  async function discover() {
-    const status = byId("agent-status");
-    if (!info.installed.codex) {
-      status.textContent = "未检测到 Codex CLI";
+  function active(form) {
+    return current === form && dialog.open;
+  }
+
+  async function discover(form) {
+    const request = ++form.request;
+    const valid = () => request === form.request && (form.temporary
+      ? form.temporary === creation : active(form));
+    if (!form.info.installed.codex) {
+      if (!form.temporary) status.textContent = "未检测到 Codex CLI";
       return;
     }
-    status.textContent = "正在读取 Codex 模型…";
+    if (!form.temporary) status.textContent = "正在读取 Codex 模型…";
     try {
-      catalog = await readLatest("/api/agents/codex/models");
-      status.textContent = catalog.length + " 个 Codex 模型";
-      for (const row of [...rows, pendingCreate]) {
-        if (!row) continue;
-        row.populateModels();
+      const models = await api("/api/agents/codex/models");
+      if (!valid()) return;
+      form.catalog = models;
+      if (!form.temporary) status.textContent = models.length + " 个 Codex 模型";
+      for (const row of form.rows) {
+        row.populateModels(true);
         row.refresh();
       }
-    } catch (err) {
-      status.textContent = "模型列表不可用，可手动输入。";
+    } catch {
+      if (valid() && !form.temporary) status.textContent = "模型列表不可用，可手动输入。";
     }
   }
 
   async function open() {
+    const form = current = {rows: [], catalog: [], request: 0};
+    submit.disabled = refreshButton.disabled = true;
+    byId("agent-default").replaceChildren();
+    byId("agent-overrides").replaceChildren();
+    dialog.querySelector("details").open = false;
+    status.textContent = "正在加载 Agent 设置…";
+    const selected = document.documentElement.dataset.appearance;
+    byId("appearance").querySelector('[value="' + selected + '"]').checked = true;
+    dialog.showModal();
     try {
-      info = await readLatest("/api/agents");
-      const settings = info.settings;
-      rows = [selector("全局默认", settings.default)];
+      // Each opening needs a fresh read, even when a previous GET is pending.
+      form.info = await api("/api/agents");
+      if (!active(form)) return;
+      const {settings} = form.info;
+      form.rows.push(selector(form, "全局默认", settings.default));
       for (const [key, label] of Object.entries(roles)) {
-        rows.push(selector(label, settings.overrides[key] || {}));
+        form.rows.push(selector(form, label, settings.overrides[key] || {}));
       }
-      byId("agent-default").replaceChildren(rows[0].row);
-      byId("agent-overrides").replaceChildren(...rows.slice(1).map(r => r.row));
-      dialog.showModal();
-      discover();
-    } catch (err) { showBanner(err.message, "error"); }
+      byId("agent-default").replaceChildren(form.rows[0].row);
+      byId("agent-overrides").replaceChildren(...form.rows.slice(1).map(r => r.row));
+      submit.disabled = refreshButton.disabled = false;
+      discover(form);
+    } catch (err) {
+      if (active(form)) status.textContent = "Agent 设置加载失败：" + err.message;
+    }
   }
 
   async function save(e) {
     e.preventDefault();
+    const form = current;
+    if (!active(form) || submit.disabled) return;
+    const {rows, info} = form;
     const settings = info.settings;
     settings.default = rows[0].read();
     settings.presets[settings.default.agent] = settings.default;
@@ -147,32 +179,55 @@ export const agentUI = (() => {
       const profile = rows[index+1].read();
       if (Object.keys(profile).length) settings.overrides[key] = profile;
     });
+    submit.disabled = refreshButton.disabled = true;
+    form.request++;
     try {
       await api("/api/agents", {method:"PUT", body:JSON.stringify(settings)});
+      if (!active(form)) return;
       dialog.close();
       showBanner("Agent 设置已保存，仅影响新会话", "info");
-    } catch (err) { byId("agent-status").textContent = err.message; }
+    } catch (err) {
+      if (!active(form)) return;
+      submit.disabled = refreshButton.disabled = false;
+      status.textContent = err.message;
+    }
   }
 
   function wire() {
     listen(byId("btn-agent-settings"), "click", open);
-    listen(byId("agent-refresh"), "click", discover);
+    listen(dialog, "close", () => {
+      if (dialog.open) return;
+      current = null;
+      byId("btn-agent-settings").focus();
+    });
+    listen(byId("appearance"), "change", event => {
+      const value = event.target.value;
+      if (value !== "light" && value !== "dark") return;
+      document.documentElement.dataset.appearance = value;
+      refreshTerminalThemes();
+      try { localStorage.setItem("spechub.appearance", value); } catch { /* Page only. */ }
+    });
+    listen(refreshButton, "click", () => discover(current));
     listen(byId("agent-form"), "submit", save);
   }
 
   async function createOptions() {
     const panel = byId("create-agent");
+    const id = ++creation;
     pendingCreate = null;
     panel.replaceChildren();
     try {
-      info = await readLatest("/api/agents");
+      const info = await api("/api/agents");
+      if (id !== creation) return;
+      const form = {info, rows: [], catalog: [], request: 0, temporary: id};
       const {default:base, overrides, presets} = info.settings;
       const main = overrides.main || {};
       const profile = main.agent && main.agent !== base.agent ? presets[main.agent] : base;
-      pendingCreate = selector("本次会话", {...profile, ...main}, true);
+      pendingCreate = selector(form, "本次会话", {...profile, ...main}, true);
       panel.replaceChildren(pendingCreate.row);
-      if (info.installed.codex && !catalog.length) discover();
-    } catch (err) { showBanner(err.message, "warn"); }
+      form.rows.push(pendingCreate);
+      discover(form);
+    } catch (err) { if (id === creation) showBanner(err.message, "warn"); }
   }
 
   return {wire, createOptions, createProfile: () => pendingCreate?.read()};

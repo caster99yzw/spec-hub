@@ -1,120 +1,203 @@
-import { state, upsertSpecSession, aggregateSpecStatus, listen } from "../core/state.js?v=54";
-import { escapeHtml, showBanner, reportHookResults } from "../core/ui.js?v=54";
-import { api } from "../core/http.js?v=54";
-import { attachTerminal, estimateTerminalDims } from "./terminal.js?v=54";
-import { applyPaneVisibility } from "./workspace.js?v=54";
-import { loadSpecs, refreshAfterWrite } from "./specs.js?v=54";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=54";
-import { archiveSelectedSpecWithGate } from "./archive.js?v=54";
-import { renderTerminalTabs } from "./tabs.js?v=54";
+import { state, upsertSpecSession, isSideTabSession, listen } from "../core/state.js?v=62";
+import { escapeHtml, showBanner, reportHookResults } from "../core/ui.js?v=62";
+import { api } from "../core/http.js?v=62";
+import { attachTerminal, estimateTerminalDims, closeTerminalSockets, reconnectActiveTerminals } from "./terminal.js?v=62";
+import { applyPaneVisibility } from "./workspace.js?v=62";
+import { loadSpecs, refreshAfterWrite } from "./specs.js?v=62";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=62";
+import { archiveSelectedSpecWithGate } from "./archive.js?v=62";
+import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=62";
 
 const gateModal = {
   onForce: null,
 };
 
-export function renderPhasesBar(sp) {
-  const barEl = document.getElementById("phases-bar");
-  const stepperEl = document.getElementById("phases-stepper");
-  stepperEl.innerHTML = "";
-  if (!sp) {
-    barEl.classList.add("hidden");
-    return;
-  }
-  barEl.classList.remove("hidden");
+const blockedTasks = new Set(["review", "max_rounds", "escalated", "interrupted"]);
+const pendingDispatches = new Map();
 
+// Mirror dispatch_target for presentation. The server validates again under the workflow lock.
+function phasePlan(sp) {
+  const phases = sp.phases || [];
   const wf = sp.workflow || {};
-  const kindVal = sp.kind || wf.kind || "spec";
-  const statusVal = sp.status || wf.status || "draft";
-  const wfVal = wf.wf || (kindVal === "lesson" ? "L1" : statusVal === "draft" ? "S1" : "-");
-  const taskBase = wf.task || "pending";
-  const taskVal =
-    taskBase === "review" && (wf.max_rounds || 0) > 0
-      ? `review ${wf.review_round || 1}/${wf.max_rounds}`
-      : taskBase;
-  const sessVal = aggregateSpecStatus(sp) || "none";
+  const active = wf.task !== "passed" && wf.wf?.startsWith("P") ? wf.wf : null;
+  const pending = phases.find(p => !p.completed);
+  const current = active || pending?.id;
+  let reason = "";
+  if (current && phases.filter(p => p.id === current).length !== 1) reason = "当前阶段缺失或重复，请检查文档";
+  else if (!phases.length) reason = "没有可执行的阶段";
+  else if (!current) reason = "所有阶段均已完成";
+  return {current, reason, blocked: blockedTasks.has(wf.task)};
+}
 
-  const left = document.createElement("div");
-  left.className = "wf-status-pills";
-  left.dataset.wf = wfVal;
-  left.dataset.task = taskBase;
+function reviewTarget(sp) {
+  const wf = sp.workflow || {};
+  const main = sp.session;
+  if (!blockedTasks.has(wf.task) || (wf.task === "review" && !wf.gate_reason && main?.status !== "waiting")) return;
+  if (!main?.session_id || main.spec_slug !== sp.slug || main.status === "exited" ||
+      state.termPool[main.session_id]?.exited || sp.archive_job || ["archived", "done"].includes(sp.status)) return;
+  const live = (sp.sessions || []).filter(s => !isSideTabSession(s) && s.status !== "exited");
+  if (live.length !== 1 || live[0].session_id !== main.session_id || live[0].spec_slug !== sp.slug) return;
+  if (state.showAgent && state.activeSessionId === main.session_id) return;
+  return main.session_id;
+}
 
-  const pills = [
-    { key: "kind", val: kindVal },
-    { key: "status", val: statusVal },
-    { key: "wf", val: wfVal },
-    { key: "task", val: taskVal, cls: `wf-pill-task-${taskBase}` },
-    { key: "session", val: sessVal, cls: `wf-pill-sess-${sessVal}` },
-  ];
-  for (const item of pills) {
-    const el = document.createElement("span");
-    el.className = "wf-pill" + (item.cls ? ` ${item.cls}` : "");
-    el.dataset.field = item.key;
-    el.dataset.value = item.val;
-    el.textContent = `${item.key}:${item.val}`;
-    if (item.key === "task" && (wf.gate_reason || wf.last_message)) {
-      el.title = wf.gate_reason || wf.last_message;
+function gateKey(sp) {
+  const w = sp.workflow || {};
+  return JSON.stringify([sp.slug, sp.status, w.version, w.wf, w.task, w.review_round, w.gate_reason]);
+}
+
+// Confirmation dialogs can outlive a selection, a document edit or a review transition.
+export function stageConfirmation(sp, action) {
+  const selection = state.selection;
+  const key = gateKey(sp);
+  const matches = item => item && item.id === sp.id && gateKey(item) === key &&
+    item.file_mtime_ns === sp.file_mtime_ns && item.content === sp.content &&
+    item.archive_job?.state === sp.archive_job?.state;
+  return async (...args) => {
+    if (selection !== state.selection) return;
+    let fresh;
+    try {
+      fresh = await api("/api/specs/" + encodeURIComponent(sp.slug));
+    } catch (error) {
+      if (selection === state.selection) showBanner(error.message, "error");
+      return;
     }
-    left.appendChild(el);
+    if (selection !== state.selection) return;
+    if (!matches(state.selectedSpec) || !matches(fresh) || blockedTasks.has(fresh.workflow?.task) ||
+        pendingDispatches.has(sp.slug)) {
+      showBanner("文档或工作流已变化，请重新核对", "warn");
+      // A replacement may preserve the timestamp and every field in the list summary.
+      if (fresh.content !== sp.content) await refreshAfterWrite(sp.slug);
+      else await loadSpecs({syncSelected:true});
+      return;
+    }
+    return action(fresh, ...args);
+  };
+}
+
+export function updateLocateButton() {
+  const button = document.getElementById("locate-session");
+  if (!button) return;
+  const sp = state.selectedSpec;
+  const id = sp && reviewTarget(sp);
+  button.classList.toggle("hidden", !id);
+  if (!id) return;
+  const key = gateKey(sp);
+  const selection = state.selection;
+  button.onclick = async () => {
+    const foreground = state.activeSessionId;
+    const visible = state.showAgent;
+    button.disabled = true;
+    const valid = item => item && gateKey(item) === key && reviewTarget(item) === id;
+    try {
+      const fresh = await api("/api/specs/" + encodeURIComponent(sp.slug));
+      if (state.selection !== selection || foreground !== state.activeSessionId || visible !== state.showAgent) return;
+      if (!valid(state.selectedSpec) || !valid(fresh)) {
+        button.classList.add("hidden");
+        await loadSpecs({syncSelected:true});
+        return;
+      }
+      applyPaneVisibility({showAgent:true, showDoc:state.showDoc});
+      switchTerminalTab("main");
+    } catch {
+      button.classList.add("hidden");
+      if (state.selection === selection) showBanner("无法核实关联会话，请刷新后重试", "warn");
+    } finally {
+      button.disabled = false;
+    }
+  };
+}
+
+export function renderPhasesBar(sp) {
+  const bar = document.getElementById("phases-bar");
+  const steps = document.getElementById("phases-stepper");
+  bar.classList.remove("hidden");
+  const previous = steps.querySelector(".stepper-track");
+  const same = previous?.dataset.slug === sp?.slug;
+  const offset = same ? previous.scrollLeft : 0;
+  const previousCurrent = previous?.querySelector(".current")?.dataset.phaseId;
+  steps.replaceChildren();
+  if (!sp) return bar.classList.add("hidden");
+  const wf = sp.workflow || {};
+  const phases = sp.kind === "lesson" ? [] : sp.phases || [];
+  const {current, reason, blocked} = phasePlan(sp);
+  const sending = pendingDispatches.get(sp.slug);
+  const stage = document.getElementById("btn-stage-action");
+  const saved = sp.status === "saved" && sp.kind !== "lesson";
+  const running = sp.status === "in_progress" && sp.kind !== "lesson";
+  const paused = sp.archive_job?.state === "paused";
+  stage.removeAttribute("title");
+  stage.removeAttribute("aria-description");
+  if (saved || running || sp.status === "draft") {
+    stage.disabled = !!sending || blocked || ["reviewing", "publishing"].includes(sp.archive_job?.state)
+      || (saved && !!reason);
+    document.getElementById("btn-quick-archive").disabled = blocked || !!sending;
   }
-  const gateFailed =
-    taskBase === "escalated" || taskBase === "max_rounds" || taskBase === "interrupted";
-  const gateHint = sp.archive_job?.error || wf.gate_reason || (gateFailed ? wf.last_message : "");
-  if (gateHint) {
-    const note = document.createElement("span");
-    note.className = gateFailed ? "wf-gate-note wf-gate-note-warn" : "wf-gate-note";
-    note.textContent = gateHint;
-    note.title = wf.last_next_cmd ? `${gateHint}\nNEXT_CMD: ${wf.last_next_cmd}` : gateHint;
-    left.appendChild(note);
+  if (saved) stage.textContent = sending ? "正在派发 " + sending + "…" : "开始执行" + (reason ? "" : " " + current);
+  if (running) {
+    const ready = paused || (!blocked && phases.length && phases.every(p => p.total && p.completed) && wf.task !== "exec");
+    stage.className = ready ? "btn btn-primary" : "btn btn-outline";
   }
-  stepperEl.appendChild(left);
-
-  // When a Spec has phases, keep phase selector + "执行 Pk" action on the right
-  if (kindVal === "spec" && Array.isArray(sp.phases) && sp.phases.length > 0) {
-    const right = document.createElement("div");
-    right.className = "stepper-track";
-
-    const activePhaseObj =
-      wf.wf && wf.task !== "passed" ? sp.phases.find((p) => p.id === wf.wf) : null;
-    const autoCurrent =
-      activePhaseObj ||
-      sp.phases.find((p) => !p.completed) ||
-      sp.phases[sp.phases.length - 1];
-    const currentId = state.selectedPhaseId || autoCurrent.id;
-    const currentPhase = sp.phases.find((p) => p.id === currentId) || autoCurrent;
-
-    for (const ph of sp.phases) {
-      const node = document.createElement("button");
-      node.type = "button";
-      const isActiveWf = wf.wf === ph.id;
-      const isSelected = ph.id === currentPhase.id;
-      node.className =
-        "step-node" +
-        (ph.completed ? " done" : "") +
-        (isSelected ? " current" : "");
+  if (phases.length) {
+    const track = document.createElement("div");
+    track.className = "stepper-track";
+    track.dataset.slug = sp.slug;
+    for (const ph of phases) {
+      const node = document.createElement("div");
+      node.className = "step-node" + (ph.id === current ? " current" : "");
       node.dataset.phaseId = ph.id;
-      if (isActiveWf) node.dataset.wfTask = taskBase;
-      node.title = `${ph.id}${ph.title ? "：" + ph.title : ""} (${ph.done}/${ph.total})`;
-      node.innerHTML = `<span class="step-dot"></span><span>${escapeHtml(ph.id)}</span>`;
-      node.addEventListener("click", () => {
-        state.selectedPhaseId = ph.id;
-        renderPhasesBar(state.selectedSpec);
-      });
-      right.appendChild(node);
+      if (ph.id === current) node.setAttribute("aria-current", "step");
+      node.title = ph.id + " " + (ph.title || "") + " " + ph.done + "/" + ph.total;
+      node.innerHTML = `<strong>${ph.id === current ? "当前 " : ""}${escapeHtml(ph.id)}</strong>
+        <span>${escapeHtml(ph.title)}</span> ${ph.done}/${ph.total}`;
+      track.append(node);
     }
-
-    if (statusVal === "in_progress") {
-      const goBtn = document.createElement("button");
-      goBtn.type = "button";
-      goBtn.className = "btn btn-ghost btn-sm";
-      goBtn.textContent = `执行 ${currentPhase.id}`;
-      goBtn.addEventListener("click", () => {
-        goBtn.blur();
-        dispatchPhaseToAgent(currentPhase.id);
-      });
-      right.appendChild(goBtn);
+    steps.append(track);
+    track.scrollLeft = offset;
+    if (!same || previousCurrent !== current) {
+      track.querySelector(".current")?.scrollIntoView({block:"nearest", inline:"nearest"});
     }
-    stepperEl.appendChild(right);
+    if (running && !blocked && !sp.archive_job && (current || sending)) {
+      const go = document.createElement("button");
+      go.className = "btn btn-sm " + (wf.task === "exec" ? "btn-ghost" : "btn-primary");
+      go.textContent = sending ? "正在派发 " + sending + "…" : (wf.task === "exec" ? "重新执行 " : "执行 ") + (current || "");
+      go.disabled = !!reason || !!sending;
+      go.onclick = () => dispatchPhaseToAgent(current);
+      steps.append(go);
+    }
   }
+  const task = {exec:"执行中", review:"审查中", escalated:"等待人工确认", interrupted:"已中断",
+    max_rounds:"审查轮次已用完", passed:"审查通过"}[wf.task];
+  const round = wf.review_round && wf.max_rounds ? `第 ${wf.review_round}/${wf.max_rounds} 轮审查` : "";
+  const problem = sp.archive_job?.error || wf.gate_reason || (blocked && wf.task !== "review" ? wf.last_message : "");
+  const hint = !blocked && (saved || (running && (current || !phases.length))) ? reason : "";
+  const waiting = sp.session?.status === "waiting" && !problem ? "主会话等待确认" : "";
+  let archiveHint = "";
+  if (running && stage.disabled) {
+    const cause = sending ? "正在派发 " + sending : blocked ? problem || task : stage.textContent;
+    stage.title = "暂不可归档：" + cause;
+    stage.setAttribute("aria-description", stage.title);
+    archiveHint = blocked ? "暂不可归档" : stage.title;
+  }
+  const message = [round, round && wf.task === "review" && problem ? "" : task, problem, waiting, hint,
+    archiveHint]
+    .filter(Boolean).join(" · ");
+  if (message) {
+    const note = document.createElement("div");
+    note.className = "feedback-banner " + (problem || hint || (blocked && wf.task !== "review") ? "warn" : "info");
+    note.dataset.wf = wf.wf || "";
+    note.dataset.task = wf.task;
+    note.textContent = message;
+    if (wf.last_next_cmd) note.title = wf.last_next_cmd;
+    const button = document.createElement("button");
+    button.id = "locate-session";
+    button.className = "btn btn-ghost btn-sm";
+    button.textContent = "定位到会话";
+    note.append(button);
+    steps.append(note);
+    updateLocateButton();
+  }
+  bar.classList.toggle("hidden", !steps.childElementCount);
 }
 
 const TEMPLATE_PLACEHOLDER_PATTERNS = [
@@ -220,7 +303,15 @@ window.__showCloseConfirmModal = function showCloseConfirmModal(activeItems) {
     forceLabel: "确认关闭",
     forceVariant: "danger",
     onForce: async () => {
-      await api("/api/app/confirm-close", { method: "POST" });
+      // Finish the WebSocket close handshake before WebView2 tears down the transport.
+      await closeTerminalSockets();
+      try {
+        const result = await api("/api/app/confirm-close", {method:"POST"});
+        if (!result.ok) throw new Error("未能关闭窗口");
+      } catch (error) {
+        reconnectActiveTerminals();
+        showBanner(error.message, "error");
+      }
     },
   });
 };
@@ -230,11 +321,13 @@ const pendingSaves = new Set();
 async function executeSaveSpec(sp) {
   if (pendingSaves.has(sp.slug)) return;
   pendingSaves.add(sp.slug);
+  const selection = state.selection;
   try {
     const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/status`, {
       method: "POST",
       body: JSON.stringify({ status: "saved" }),
     });
+    if (selection !== state.selection) return;
     reportHookResults(res.hook_results);
     showBanner(
       sp.kind === "lesson" ? `${sp.code} 已保存进入「教训」` : `${sp.code} 已保存进入「创建」`,
@@ -242,7 +335,7 @@ async function executeSaveSpec(sp) {
     );
     await refreshAfterWrite(sp.slug, res);
   } catch (err) {
-    showBanner(err.message, "error");
+    if (selection === state.selection) showBanner(err.message, "error");
   } finally {
     pendingSaves.delete(sp.slug);
   }
@@ -266,14 +359,14 @@ async function handleStageAction() {
         subtitle: `${sp.code}「${sp.title}」存在未完善项，确认是否强制保存？`,
         issues,
         forceLabel: "强制保存",
-        onForce: () => executeSaveSpec(sp),
+        onForce: stageConfirmation(sp, executeSaveSpec),
       });
       return;
     }
     await executeSaveSpec(sp);
   } else if (action === "implement") {
     if (sp.status !== "saved") return;
-    const phaseId = state.selectedPhaseId || sp.phases?.find(p => !p.completed)?.id;
+    const phaseId = phasePlan(sp).current;
     if (!phaseId) return showBanner("没有可执行的阶段", "error");
     await dispatchPhaseToAgent(phaseId);
   } else if (action === "archive") {
@@ -281,11 +374,11 @@ async function handleStageAction() {
   }
 }
 
-const pendingDispatches = new Set();
-
 async function dispatchPhaseToAgent(phaseId, repeat = false) {
   const sp = state.selectedSpec;
   if (!sp || pendingDispatches.has(sp.slug)) return;
+  const plan = phasePlan(sp);
+  if (plan.blocked || plan.reason || plan.current !== phaseId) return;
   const wf = sp.workflow || {};
   if (!repeat && wf.wf === phaseId && wf.task === "exec") {
     openGateModal({
@@ -293,17 +386,13 @@ async function dispatchPhaseToAgent(phaseId, repeat = false) {
       subtitle: "已有派发记录，请先核对终端，避免重复执行。",
       issues: [],
       forceLabel: "确认重新执行",
-      onForce: () => {
-        if (state.selectedSpec?.slug === sp.slug && state.selectedSpec.workflow?.version === wf.version) {
-          return dispatchPhaseToAgent(phaseId, true);
-        }
-        showBanner("工作流已变化，请重新核对", "error");
-      },
+      onForce: stageConfirmation(sp, () => dispatchPhaseToAgent(phaseId, true)),
     });
     return;
   }
   const selection = state.selection;
-  pendingDispatches.add(sp.slug);
+  pendingDispatches.set(sp.slug, phaseId);
+  renderPhasesBar(sp);
   try {
     const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/dispatch-phase`, {
       method: "POST",
@@ -311,6 +400,7 @@ async function dispatchPhaseToAgent(phaseId, repeat = false) {
     });
     if (state.selection !== selection) return;
     const current = state.selectedSpec;
+    if (!current || current.slug !== sp.slug || current.workflow?.version > res.workflow.version) return;
     upsertSpecSession(current, res.session);
     state.activeTabBySpec[sp.slug] = "main";
     if (res.session.claude_session_id) current.claude_session_id = res.session.claude_session_id;
@@ -321,12 +411,18 @@ async function dispatchPhaseToAgent(phaseId, repeat = false) {
     renderTerminalTabs();
     applyPaneVisibility({ showAgent: true, showDoc: state.showDoc });
     attachTerminal(res.session.session_id);
-    showBanner(`已派发 ${phaseId} 给当前 Agent 执行`, "info");
+    showBanner(`已发送 ${phaseId}`, "info");
     reportHookResults(res.hook_results);
   } catch (err) {
-    showBanner(err.message, "error");
+    if (selection !== state.selection) return;
+    if (!err.status || err.status >= 500 || err.message.includes("送达未知")) {
+      showBanner(`请在主会话核实 ${phaseId} 是否已收到`, "warn");
+    } else {
+      showBanner(err.message, "error");
+    }
   } finally {
     pendingDispatches.delete(sp.slug);
+    if (state.selectedSpec?.slug === sp.slug) renderPhasesBar(state.selectedSpec);
     await loadSpecs({ syncSelected: true });
   }
 }

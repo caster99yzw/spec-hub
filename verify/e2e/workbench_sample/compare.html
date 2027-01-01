@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>SPEC-003 · P1 画面对照</title>
+<style>
+  body { margin: 0; background: #e8ecf1; font: 14px system-ui; color: #202938; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+           background: white; padding: 10px 20px; border-bottom: 1px solid #c9d1db; }
+  select,button { padding: 6px 12px; border: 1px solid #abb8ca; background: white;
+                  color: inherit; border-radius: 6px; font: inherit; cursor: pointer; }
+  [aria-pressed=true] { background: #2856ba; color: white; }
+  img { display: block; margin: auto; max-width: 100%; max-height: calc(100vh - 106px); }
+  p { text-align: center; margin: 10px; }
+</style>
+<header>
+  <strong>SPEC-003 · P1</strong>
+  <select aria-label="视口"><option>1440x900</option><option>1020x660</option></select>
+  <button id="flip">切换版本</button>
+  <nav></nav>
+  <span>空格切换版本，点击图片查看原尺寸</span>
+</header>
+<p></p>
+<a target="_blank"><img alt="工作台截图"></a>
+<script>
+  const size = document.querySelector("select");
+  const flip = document.querySelector("#flip");
+  let version = "baseline", current = "search";
+  const tasks = {
+    search: ["检索", "找出远行项目里处理换乘提醒的 Spec，记下编号。"],
+    terminal: ["单终端", "指出当前阶段和下一阶段，现在可以推进吗？"],
+    read: ["单文档", "阅读提醒时机，说明晚点时按哪个时间计算。"],
+    diff: ["审阅", "指出一处删除的原文。"],
+    split: ["分屏", "说出正在等待确认的事项。请分别给读稿和分屏打分，1 无压迫感，5 非常压抑。"]
+  };
+  function render() {
+    flip.textContent = version === "B" ? "B 样稿 ⇄" : "002 基线 ⇄";
+    document.querySelector("p").textContent = tasks[current][1];
+    const path = size.value + "/" + version + "/" + current + ".png";
+    document.querySelector("img").src = document.querySelector("a").href = path;
+    for (const btn of document.querySelectorAll("nav button"))
+      btn.setAttribute("aria-pressed", btn.value === current);
+  }
+  for (const [key, [title]] of Object.entries(tasks)) {
+    const btn = document.createElement("button");
+    btn.textContent = title;
+    btn.value = key;
+    btn.onclick = () => { current = key; render(); };
+    document.querySelector("nav").append(btn);
+  }
+  size.onchange = render;
+  flip.onclick = () => { version = version === "B" ? "baseline" : "B"; render(); };
+  document.onkeydown = event => {
+    if (event.code === "Space" && event.target !== size) {
+      event.preventDefault();
+      flip.click();
+    }
+  };
+  render();
+</script>
+</html>

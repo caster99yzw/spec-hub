@@ -31,6 +31,8 @@ python -m pytest @files -v -ra
 | 场景 | 目标 Verify 文件（verify/ 下） | CLI 入口与分支 | 独跑脚本或人工步骤 |
 |---|---|---|---|
 | B01 | `workbench-e2e.md` | version、--version、ui | workbench，隔离自检 isolation |
+| B01、B05、B07、B08 | `workbench-e2e.md` | ui、show、agent、sessions | appearance，首绘与缓存、外观偏好、配置迟到与恢复、单文档差异、前后台终端与对比度 |
+| B23 | `environment-e2e.md` | codex、claude | agents 的原生输入与审批，Claude Code 另显式运行 check_claude.py |
 | B02 | `assets-e2e.md` | project add/list/remove | projects |
 | B03 | `assets-e2e.md` | project import-specs、register | projects，登记期间 Hook 改写见 specs 的 test_register_after_hook_edit |
 | B04 | `assets-e2e.md` | new、move、create-session 预览 | specs、agent_settings |
@@ -42,6 +44,8 @@ python -m pytest @files -v -ra
 | B09 | `workflow-e2e.md` | pref list、review prompt、人设 | reviewer |
 | B10 | `workflow-e2e.md` | 起草审查 | workflow_spec、ui |
 | B11 | `workflow-e2e.md` | 派发与阶段审查 | workflow_coding、ui |
+| B01、B05、B08、B11 | `workbench-e2e.md` | 选阶段、派发反馈、审查定位和分屏 | phase_controls、ui，核对工作流事件、命令、焦点和请求 |
+| B24 | `environment-e2e.md` | Windows 原生双主题窗口、缩放、关闭确认 | 显式运行 check_desktop_window.py，保留桌面人工验收 |
 | B12 | `workflow-e2e.md` | 重启和重复事件 | workflow_replay |
 | B13 | `workbench-e2e.md` | verify list、弹窗 | verify、workbench |
 | B14 | `workbench-e2e.md` | verify run 预览、并行页签 | verify、session、workbench，使用本地探针启动 |

@@ -2,7 +2,7 @@
 
 CLI-First 垂直 Spec 生命周期管理、支持 Claude Code 和 OpenAI Codex 的多会话桌面工作台与声明式生命周期插件系统。
 
-> 仓库版本 **v0.10.0** · 对应工具版本 **v0.10.0** · 版本日期 **2027-01-01**
+> 仓库版本 **v0.11.0** · 对应工具版本 **v0.11.0** · 版本日期 **2027-01-01**
 
 ## 查看仓库与工具版本
 
@@ -15,7 +15,7 @@ CLI-First 垂直 Spec 生命周期管理、支持 Claude Code 和 OpenAI Codex �
 在仓库根目录运行 `spechub version --json` 可供脚本比较两个版本。以下是版本一致时的输出。
 
 ```json
-{"tool_version": "0.10.0", "release_date": "2027-01-01", "repo_version": "0.10.0"}
+{"tool_version": "0.11.0", "release_date": "2027-01-01", "repo_version": "0.11.0"}
 ```
 
 命令只检查当前目录的 `pyproject.toml`。目录中没有该文件或项目名不是 `spec-hub` 时，仓库版本显示为 `N/A`，JSON 中为 `null`。版本不同仍返回成功，脚本应自行比较两个字段。要定位具体源码提交，另用 `git rev-parse --short HEAD`。
@@ -41,10 +41,16 @@ spechub install-shortcut  # 可选，生成桌面快捷方式
 - **发布包用户**可用 `python -m pip install --upgrade <wheel文件路径>` 安装固定版本。请使用独立环境，避免覆盖开发机的 editable 安装。
 - **命令找不到或版本不一致时**，用 `Get-Command spechub -All` 核对 PATH。激活目标环境或将其 Scripts 目录加入 PATH 后，可在任意目录启动 `spechub` 和 Windows 桌面入口 `spechub-desktop`。
 
+## 工作台外观与阶段操作
+
+左下角 **设置 → 外观** 可切换全浅色（默认）与柔和深色，即时生效，无需保存 Agent 配置。浏览器按同源在本机保存 `spechub.appearance`。禁用存储时选择仅在当前页面生效。桌面端更换端口或临时用户目录后可能恢复默认值。
+
+阶段栏只读，标记当前阶段和 TODO 进度。执行按钮显示工作流确定的目标阶段。送达不明时先核对主会话。审查受阻时可用“定位到会话”返回已关联的后台主会话，定位不会重新派发。
+
 ## 选择 Agent、模型和 Effort
 
 1. 在运行工作台的环境中安装并登录所需 CLI，用 `codex --version` 或 `claude --version` 检查 PATH。两者都通过 ConPTY 嵌入原生交互终端。Codex 已在 CLI 0.180.0 验证。
-2. 打开工作台左下角的滑杆按钮 **Agent 设置**。选择全局默认 Agent、模型和推理强度（Effort）。模型留空、Effort 选“默认”时跟随 CLI 配置。Codex 可刷新模型目录，选中具体模型后按它支持的档位选择。目录可见不保证账号有调用权限。Claude 可输入自定义模型名，模型及档位需由本机 CLI 支持。
+2. 打开工作台左下角的 **设置**，进入 **Agent 设置**。选择全局默认 Agent、模型和推理强度（Effort）。模型留空、Effort 选“默认”时跟随 CLI 配置。Codex 可刷新模型目录，选中具体模型后按它支持的档位选择。目录可见不保证账号有调用权限。Claude 可输入自定义模型名，模型及档位需由本机 CLI 支持。
 3. 展开 **按会话类型覆盖默认设置**，只调整有特殊需求的行。例如全局选 Codex 和 High，Verify 只改为 Low，Lesson 单独选 Claude Code、Sonnet 和 Medium。点击 **保存设置**。新建草稿时可在“本次会话”临时覆盖，不改变默认值。
 
 | 配置行 | 使用这套配置的操作 |

@@ -4,7 +4,6 @@ export const state = {
   specs: [],
   selectedSlug: null,
   selectedSpec: null,
-  selectedPhaseId: null,
   showAgent: false,
   showDoc: true,
   docMode: "rendered",

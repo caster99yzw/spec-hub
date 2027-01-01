@@ -240,11 +240,11 @@ def test_lesson_groups_and_promotion_ui(live_workbench, browser):
             timeout=5_000,
         )
         page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="exec"]',
+            '#phases-stepper .feedback-banner[data-wf="L1"][data-task="exec"]',
             timeout=6_000,
         )
-        assert page.locator('#phases-stepper .wf-pill[data-field="kind"]').inner_text() == "kind:lesson"
-        assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:draft"
+        assert page.evaluate("state.selectedSpec.kind") == "lesson"
+        assert page.evaluate("state.selectedSpec.status") == "draft"
         assert page.locator("#btn-toggle-agent").is_visible()
         page.locator('#terminal-tabs .term-tab[data-tab-kind="main"]').wait_for(
             state="visible", timeout=10_000
@@ -265,10 +265,10 @@ def test_lesson_groups_and_promotion_ui(live_workbench, browser):
             les_wf = client.get(f"/api/specs/{draft_lesson['slug']}/workflow").json()
             assert (les_wf["wf"], les_wf["task"], les_wf["review_round"], les_wf["max_rounds"]) == ("L1", "review", 1, 2)
         page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="review"]',
+            '#phases-stepper .feedback-banner[data-wf="L1"][data-task="review"]',
             timeout=6_000,
         )
-        assert page.locator('#phases-stepper .wf-pill[data-field="task"]').inner_text() == "task:review 1/2"
+        assert "第 1/2 轮审查" in page.locator("#phases-stepper .feedback-banner").inner_text()
         page.wait_for_function(
             """(sid) => {
                 const entry = typeof state !== 'undefined' && state.termPool && state.termPool[sid];
@@ -298,10 +298,10 @@ def test_lesson_groups_and_promotion_ui(live_workbench, browser):
             )
             assert client.get(f"/api/specs/{draft_lesson['slug']}").json()["status"] == "saved"
         page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="L1"][data-task="passed"]',
+            '#phases-stepper .feedback-banner[data-wf="L1"][data-task="passed"]',
             timeout=6_000,
         )
-        assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:saved"
+        assert page.evaluate("state.selectedSpec.status") == "saved"
 
 
 @pytest.mark.parametrize("action", ["status", "archive"])

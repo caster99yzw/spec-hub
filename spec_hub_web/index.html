@@ -3,10 +3,20 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <script>
+    // Apply before any stylesheet or module can paint.
+    {
+      let appearance = "light";
+      try {
+        if (localStorage.getItem("spechub.appearance") === "dark") appearance = "dark";
+      } catch { /* Storage may be disabled in an embedded browser. */ }
+      document.documentElement.dataset.appearance = appearance;
+    }
+  </script>
   <title>Spec Hub</title>
   <link rel="icon" type="image/x-icon" href="/static/spechub.ico" />
   <link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
-  <link rel="stylesheet" href="/static/style.css?v=36" />
+  <link rel="stylesheet" href="/static/style.css?v=41" />
 </head>
 <body>
   <div id="app" class="shell">
@@ -100,8 +110,8 @@
               </div>
             </div>
           </div>
-          <button id="btn-agent-settings" class="icon-btn" title="Agent 设置 · 模型与推理强度" aria-label="Agent 设置">
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 4h3m4 0h7M1 12h7m4 0h3"/><circle cx="6" cy="4" r="2"/><circle cx="10" cy="12" r="2"/></svg>
+          <button id="btn-agent-settings" class="icon-btn" title="设置 · 外观与 Agent">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1 4h3m4 0h7M1 12h7m4 0h3"/><circle cx="6" cy="4" r="2"/><circle cx="10" cy="12" r="2"/></svg> 设置
           </button>
           <button id="btn-reviewer-profile" class="icon-btn" title="Reviewer 人设与 Skill 迭代工作区">
             <svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="5.2" r="2.6" stroke="currentColor" stroke-width="1.3"/><path d="M3 13.2c.6-2.5 2.5-3.8 5-3.8s4.4 1.3 5 3.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
@@ -149,7 +159,9 @@
             <button id="btn-open-dir" class="icon-btn icon-btn-lg" title="打开项目目录">
               <svg viewBox="0 0 16 16" fill="none"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.4 1.5h4.8A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
             </button>
+            <span id="ws-project"></span>
             <span id="ws-code" class="ws-code"></span>
+            <strong id="ws-title"></strong>
             <div id="ws-ext-links" class="ext-links"></div>
           </div>
 
@@ -176,9 +188,10 @@
         <!-- Adaptive Body: Agent (left) + Doc (right), toggled independently -->
         <section id="workspace-body" class="workspace-body view-doc">
           <div id="terminal-pane" class="pane terminal-pane">
-            <div class="pane-header terminal-tabs-header">
+            <div class="terminal-tabs-header">
               <div id="terminal-tabs" class="terminal-tabs" role="tablist" aria-label="终端会话页签"></div>
               <div class="pane-tools">
+                <span id="session-profile"></span>
                 <button id="btn-open-chat" type="button" class="btn btn-ghost btn-sm" title="为当前 Spec 新开一个独立对话/修复会话页签">+ 会话</button>
                 <button id="btn-open-verify" type="button" class="btn btn-ghost btn-sm" title="为当前 Spec 开启独立 Verify 验证页签">+ 验证</button>
                 <button id="btn-fresh-session" class="btn btn-ghost btn-sm hidden" title="使用最新 Agent 设置另开主会话，保留原会话记录">新主会话</button>
@@ -377,12 +390,18 @@
   <script src="/static/vendor/xterm/xterm.js"></script>
   <script src="/static/vendor/xterm/addon-fit.js"></script>
   <dialog id="agent-settings" aria-labelledby="agent-title">
-    <form id="agent-form">
       <header class="modal-header">
-        <h3 id="agent-title">Agent 设置</h3>
+        <h3 id="agent-title">设置</h3>
         <button type="button" class="icon-btn" onclick="this.closest('dialog').close()" aria-label="关闭">✕</button>
       </header>
+      <fieldset id="appearance">
+        <legend>外观</legend>
+        <label><input type="radio" name="appearance" value="light"> 全浅色</label>
+        <label><input type="radio" name="appearance" value="dark"> 柔和深色</label>
+      </fieldset>
+    <form id="agent-form">
       <section class="modal-body">
+        <h3>Agent 设置</h3>
         <div class="agent-row agent-caption"><span>会话</span><span>Agent</span><span>模型</span><span>Effort</span></div>
         <div id="agent-default"></div>
         <details><summary>按会话类型覆盖默认设置</summary>
@@ -391,11 +410,11 @@
         <div class="agent-caption" id="agent-status" role="status"></div>
       </section>
       <footer class="modal-footer">
-        <button type="button" id="agent-refresh" class="btn btn-ghost">刷新模型</button>
-        <button type="submit" class="btn btn-primary">保存设置</button>
+        <button type="button" id="agent-refresh" disabled class="btn btn-ghost">刷新模型</button>
+        <button type="submit" disabled class="btn btn-primary">保存 Agent 设置</button>
       </footer>
     </form>
   </dialog>
-  <script type="module" src="/static/app.js?v=54"></script>
+  <script type="module" src="/static/app.js?v=62"></script>
 </body>
 </html>

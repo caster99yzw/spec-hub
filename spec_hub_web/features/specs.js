@@ -1,12 +1,13 @@
-import { state, getSpecSessions, getSpecSideSessions, aggregateSpecStatus, lifetime, listen } from "../core/state.js?v=54";
-import { escapeHtml, showBanner } from "../core/ui.js?v=54";
-import { api, readLatest } from "../core/http.js?v=54";
-import { selectSpec, renderWorkspace } from "./workspace.js?v=54";
-import { loadProjects } from "./projects.js?v=54";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=54";
-import { archiveLabel } from "./archive.js?v=54";
-import { renderTerminalTabs } from "./tabs.js?v=54";
-import { agentUI } from "./agents.js?v=54";
+import { state, getSpecSessions, getSpecSideSessions, aggregateSpecStatus, lifetime, listen } from "../core/state.js?v=62";
+import { escapeHtml, showBanner } from "../core/ui.js?v=62";
+import { api, readLatest } from "../core/http.js?v=62";
+import { selectSpec, renderWorkspace } from "./workspace.js?v=62";
+import { loadProjects } from "./projects.js?v=62";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=62";
+import { archiveLabel } from "./archive.js?v=62";
+import { renderPhasesBar } from "./workflow.js?v=62";
+import { renderTerminalTabs } from "./tabs.js?v=62";
+import { agentUI } from "./agents.js?v=62";
 
 const STATUS_GROUPS = [
   { key: "draft", label: "草稿" },
@@ -199,6 +200,7 @@ async function refreshSelectedSpec(forceDetail = false) {
     ) {
       cur.session = nextSess;
       cur.sessions = nextList;
+      renderPhasesBar(cur);
       renderTerminalTabs();
     }
     return;
@@ -207,17 +209,6 @@ async function refreshSelectedSpec(forceDetail = false) {
   const request = ++detailRequest;
   const fresh = await readLatest(`/api/specs/${encodeURIComponent(slug)}`);
   if (state.selectedSpec !== cur || request !== detailRequest) return;
-
-  // Auto-advance the marked phase once the previously marked phase completes
-  const prevPhases = cur.phases || [];
-  const nextPhases = fresh.phases || [];
-  if (state.selectedPhaseId) {
-    const prevTarget = prevPhases.find((p) => p.id === state.selectedPhaseId);
-    const nextTarget = nextPhases.find((p) => p.id === state.selectedPhaseId);
-    if (!nextTarget || (nextTarget.completed && (!prevTarget || !prevTarget.completed))) {
-      state.selectedPhaseId = null;
-    }
-  }
 
   state.selectedSpec = fresh;
   if (cur.archive_job && fresh.status === "archived") {

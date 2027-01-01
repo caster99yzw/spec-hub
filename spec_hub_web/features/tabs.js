@@ -1,3 +1,4 @@
+import { updateLocateButton } from "./workflow.js?v=62";
 import {
   state,
   getSpecMainSession,
@@ -5,13 +6,13 @@ import {
   upsertSpecSession,
   getActiveTabForSpec,
   listen,
-} from "../core/state.js?v=54";
-import { escapeHtml, showBanner } from "../core/ui.js?v=54";
-import { api } from "../core/http.js?v=54";
-import { estimateTerminalDims, disposeTerminal, detachTerminal, attachTerminal } from "./terminal.js?v=54";
-import { applyPaneVisibility } from "./workspace.js?v=54";
-import { loadSpecs } from "./specs.js?v=54";
-import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=54";
+} from "../core/state.js?v=62";
+import { escapeHtml, showBanner } from "../core/ui.js?v=62";
+import { api } from "../core/http.js?v=62";
+import { estimateTerminalDims, disposeTerminal, detachTerminal, attachTerminal } from "./terminal.js?v=62";
+import { applyPaneVisibility } from "./workspace.js?v=62";
+import { loadSpecs } from "./specs.js?v=62";
+import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=62";
 
 export function formatSessionHint(session, specStatus) {
   if (!session || session.status === "exited") return "未启动";
@@ -25,7 +26,15 @@ export function formatSessionHint(session, specStatus) {
   return specStatus === "draft" ? "起草中" : session.resumed ? "已恢复" : "运行中";
 }
 
+export function renderSessionProfile(session) {
+  const label = document.getElementById("session-profile");
+  label.textContent = session && session.status !== "exited"
+    ? [session.agent, session.model, session.effort].filter(Boolean).join(" · ") : "";
+  label.title = label.textContent;
+}
+
 export function renderTerminalTabs() {
+  updateLocateButton();
   const tabsEl = document.getElementById("terminal-tabs");
   const chatBtn = document.getElementById("btn-open-chat");
   const verifyBtn = document.getElementById("btn-open-verify");
@@ -41,6 +50,7 @@ export function renderTerminalTabs() {
   const isArchived = specStatus === "archived" || specStatus === "done";
 
   if (!sp || isArchived) {
+    renderSessionProfile(null);
     const mainTab = document.createElement("button");
     mainTab.type = "button";
     mainTab.className = "term-tab active";
@@ -60,6 +70,7 @@ export function renderTerminalTabs() {
   const activeTab = getActiveTabForSpec(sp);
   state.activeTabBySpec[sp.slug] = activeTab;
   const mainSess = getSpecMainSession(sp);
+  renderSessionProfile(activeTab === "main" ? mainSess : getSpecSideSessions(sp).find(s => s.session_id === activeTab));
   const mainAlive = !!(mainSess && mainSess.status !== "exited");
   const mainDotStatus = mainAlive ? mainSess.status : "none";
   const mainHint = formatSessionHint(mainSess, specStatus);
@@ -77,7 +88,7 @@ export function renderTerminalTabs() {
     : "主开发会话（未启动）";
   mainTab.innerHTML = `
     <span class="status-dot dot-${mainDotStatus}"></span>
-    <span class="term-tab-label">开发</span>
+    <span class="term-tab-label">主会话</span>
     <span class="term-tab-meta">${escapeHtml(mainHint)}</span>
   `;
   mainTab.addEventListener("click", () => switchTerminalTab("main"));
@@ -117,6 +128,7 @@ export function renderTerminalTabs() {
     tab.appendChild(closeBtn);
     tab.addEventListener("click", () => switchTerminalTab(vs.session_id));
     tab.addEventListener("keydown", (e) => {
+      if (e.target !== tab) return;
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         switchTerminalTab(vs.session_id);
@@ -125,7 +137,7 @@ export function renderTerminalTabs() {
     tabsEl.appendChild(tab);
   }
 
-  // Right-side main-session lifecycle buttons (only relevant on "开发" tab)
+  // Main-session lifecycle actions
   const canResume = !!(sp.codex_thread_id || sp.claude_session_id);
   freshBtn.classList.toggle("hidden", mainAlive || !canResume || activeTab !== "main");
   startBtn.textContent = canResume ? "恢复会话" : "启动会话";

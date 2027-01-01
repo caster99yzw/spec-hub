@@ -1,11 +1,11 @@
-import { state, getSpecSessions, isSideTabSession, listen } from "../core/state.js?v=54";
-import { showBanner } from "../core/ui.js?v=54";
-import { connectTerminal } from "../core/socket.js?v=54";
-import { renderSpecGroups } from "./specs.js?v=54";
-import { renderPhasesBar } from "./workflow.js?v=54";
-import { renderTerminalTabs } from "./tabs.js?v=54";
-import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=54";
-import { scheduleSync } from "./refresh.js?v=54";
+import { state, getSpecSessions, isSideTabSession, listen } from "../core/state.js?v=62";
+import { showBanner } from "../core/ui.js?v=62";
+import { connectTerminal } from "../core/socket.js?v=62";
+import { renderSpecGroups } from "./specs.js?v=62";
+import { renderPhasesBar, updateLocateButton } from "./workflow.js?v=62";
+import { renderTerminalTabs } from "./tabs.js?v=62";
+import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=62";
+import { scheduleSync } from "./refresh.js?v=62";
 
 function ensureTerminalResizeObserver() {
   if (state.termResizeObserver) return;
@@ -50,6 +50,31 @@ function resetHorizontalScroll(slot) {
   }
 }
 
+function terminalTheme() {
+  const colors = getComputedStyle(document.documentElement);
+  const read = key => colors.getPropertyValue("--" + key).trim();
+  const theme = {
+    background: read("terminal"),
+    foreground: read("text-1"),
+    cursor: read("accent"),
+    cursorAccent: read("terminal"),
+    selectionBackground: read("selection"),
+    selectionForeground: read("text-1"),
+  };
+  const names = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+  const palette = read("ansi").split(/\s+/);
+  names.forEach((name, i) => {
+    theme[name] = palette[i];
+    theme["bright" + name[0].toUpperCase() + name.slice(1)] = palette[i + 8];
+  });
+  return theme;
+}
+
+export function refreshTerminalThemes() {
+  const theme = terminalTheme();
+  for (const {term} of Object.values(state.termPool)) term.options.theme = theme;
+}
+
 function createTerminalEntry(sessionId) {
   ensureTerminalResizeObserver();
   const container = document.getElementById("xterm-container");
@@ -68,31 +93,10 @@ function createTerminalEntry(sessionId) {
     fontWeightBold: "600",
     fontFamily: '"Cascadia Mono", "Cascadia Code", Consolas, "Microsoft YaHei UI", monospace',
     customGlyphs: true,
+    // Native approval panels may retain an explicit light background after a theme change.
+    minimumContrastRatio: 4.5,
     drawBoldTextInBrightColors: false,
-    theme: {
-      // Exact Windows Terminal / Win11 cmd Campbell 16-color palette
-      background: "#0c0c0c",
-      foreground: "#cccccc",
-      cursor: "#ffffff",
-      cursorAccent: "#0c0c0c",
-      selectionBackground: "rgba(255, 255, 255, 0.25)",
-      black: "#0c0c0c",
-      red: "#c50f1f",
-      green: "#13a10e",
-      yellow: "#c19c00",
-      blue: "#0037da",
-      magenta: "#881798",
-      cyan: "#3a96dd",
-      white: "#cccccc",
-      brightBlack: "#767676",
-      brightRed: "#e74856",
-      brightGreen: "#16c60c",
-      brightYellow: "#f9f1a5",
-      brightBlue: "#3b78ff",
-      brightMagenta: "#b4009e",
-      brightCyan: "#61d6d6",
-      brightWhite: "#f2f2f2",
-    },
+    theme: terminalTheme(),
   };
   if (state.hostPlatform === "win32" || navigator.platform.toLowerCase().includes("win")) {
     termOptions.windowsPty = {
@@ -424,6 +428,7 @@ export function attachTerminal(sessionId) {
     item.slot.classList.toggle("slot-active", sid === sessionId);
   }
   state.activeSessionId = sessionId;
+  updateLocateButton();
   requestAnimationFrame(() => {
     if (state.activeSessionId !== sessionId) return;
     fitTerminal();
@@ -432,6 +437,19 @@ export function attachTerminal(sessionId) {
       entry.term.focus();
     } catch {}
   });
+}
+
+export async function closeTerminalSockets() {
+  const closures = [];
+  for (const entry of Object.values(state.termPool)) {
+    entry.clearTimers();
+    const ws = entry.ws;
+    if (!ws || ws.readyState === WebSocket.CLOSED) continue;
+    entry.ws = null;
+    closures.push(new Promise(resolve => ws.addEventListener("close", resolve, {once:true})));
+    ws.close();
+  }
+  await Promise.race([Promise.all(closures), new Promise(resolve => setTimeout(resolve, 1500))]);
 }
 
 export function reconnectActiveTerminals() {

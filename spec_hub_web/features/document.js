@@ -1,36 +1,80 @@
-import { state, listen } from "../core/state.js?v=54";
-import { isAgentDisabledForSpec } from "./workspace.js?v=54";
-import { renderPhasesBar } from "./workflow.js?v=54";
-import { archiveLabel } from "./archive.js?v=54";
+import { state, listen } from "../core/state.js?v=62";
+import { isAgentDisabledForSpec } from "./workspace.js?v=62";
+import { renderPhasesBar } from "./workflow.js?v=62";
+import { archiveLabel } from "./archive.js?v=62";
 
 let lastRenderedDocSlug = null;
 let lastRenderedDocContent = null;
 let lastRenderedDocDiff = null;
 
-function renderDocDiff(diffText) {
-  const diffEl = document.getElementById("doc-diff");
-  if (!diffEl) return;
-  diffEl.innerHTML = "";
-  const text = (diffText || "").trimEnd();
-  if (!text) return;
-  const frag = document.createDocumentFragment();
-  for (const line of text.split("\n")) {
-    const div = document.createElement("div");
-    let cls = "doc-diff-line";
-    if (line.startsWith("@@")) {
-      cls += " hunk";
-    } else if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ")) {
-      cls += " meta";
-    } else if (line.startsWith("+")) {
-      cls += " add";
-    } else if (line.startsWith("-")) {
-      cls += " del";
+// Trust line numbers only when both sides of every unified hunk balance.
+function parseDiff(lines) {
+  let oldLine = 1, newLine = 1, oldEnd = 1, newEnd = 1;
+  let inHunk = false, added = 0, removed = 0;
+  const rows = [];
+  for (const line of lines) {
+    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/.exec(line);
+    if (header) {
+      if (oldLine !== oldEnd || newLine !== newEnd) return null;
+      const oldCount = Number(header[2] ?? 1), newCount = Number(header[4] ?? 1);
+      if (!oldCount && !newCount) return null;
+      // Empty ranges point to the preceding line. Both sides skip the same unchanged lines.
+      oldLine = Number(header[1]) + (oldCount ? 0 : 1);
+      newLine = Number(header[3]) + (newCount ? 0 : 1);
+      if (oldLine < oldEnd || oldLine - oldEnd !== newLine - newEnd) return null;
+      oldEnd = oldLine + oldCount;
+      newEnd = newLine + newCount;
+      if (![oldEnd, newEnd].every(Number.isSafeInteger)) return null;
+      inHunk = true;
+      rows.push({kind: "hunk"});
+    } else if (!inHunk) {
+      if (!/^(diff --git |index |--- |\+\+\+ |(?:new file|deleted file|old|new) mode )/.test(line)) return null;
+      rows.push({kind: "meta"});
+    } else if (line === "\\ No newline at end of file") {
+      rows.push({kind: "meta"});
+    } else {
+      const prefix = line[0];
+      if (!["+", "-", " "].includes(prefix)) return null;
+      const number = prefix === "-" ? oldLine : newLine;
+      if (prefix !== "+") oldLine++;
+      if (prefix !== "-") newLine++;
+      if (oldLine > oldEnd || newLine > newEnd) return null;
+      if (prefix === "+") added++;
+      if (prefix === "-") removed++;
+      rows.push({kind: prefix === "+" ? "add" : prefix === "-" ? "del" : "context", number});
     }
-    div.className = cls;
-    div.textContent = line || " ";
-    frag.appendChild(div);
   }
-  diffEl.appendChild(frag);
+  if (!inHunk || oldLine !== oldEnd || newLine !== newEnd) return null;
+  return {rows, added, removed};
+}
+
+function renderDocDiff(text) {
+  const view = document.getElementById("doc-diff");
+  const button = document.getElementById("btn-doc-diff");
+  button.textContent = "修改";
+  view.replaceChildren();
+  if (!text) return;
+  const lines = text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+  const diff = parseDiff(lines);
+  if (!diff) {
+    view.textContent = text;
+    return;
+  }
+  for (const [kind, count] of [["add", "+" + diff.added], ["del", "−" + diff.removed]]) {
+    const stat = document.createElement("span");
+    stat.className = kind;
+    stat.textContent = count;
+    button.append(stat);
+  }
+  const frag = document.createDocumentFragment();
+  diff.rows.forEach(({kind, number}, index) => {
+    const row = document.createElement("div");
+    row.className = "doc-diff-line " + kind;
+    if (number != null) row.dataset.line = number;
+    row.textContent = lines[index];
+    frag.append(row);
+  });
+  view.append(frag);
 }
 
 export function renderMarkdown(mdText, { preserveScroll = false, slug = null, diff = "" } = {}) {
@@ -38,7 +82,7 @@ export function renderMarkdown(mdText, { preserveScroll = false, slug = null, di
   const rawEl = document.getElementById("doc-raw");
   const diffEl = document.getElementById("doc-diff");
   const text = mdText || "";
-  const diffText = (diff || "").trim();
+  const diffText = diff?.trim() ? diff : "";
   const hasDiff = diffText.length > 0;
   const diffBtn = document.getElementById("btn-doc-diff");
   if (diffBtn) diffBtn.classList.toggle("hidden", !hasDiff);
@@ -99,6 +143,10 @@ function applyDocMode() {
 
 export function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {}) {
   document.getElementById("ws-code").textContent = sp.code;
+  for (const [id, value] of [["ws-project", sp.project], ["ws-title", sp.title]]) {
+    const label = document.getElementById(id);
+    label.title = label.textContent = value || "";
+  }
   document.getElementById("btn-open-dir").title = `打开项目目录：${sp.project_root_path}`;
 
   // Stage-specific primary button in topbar:

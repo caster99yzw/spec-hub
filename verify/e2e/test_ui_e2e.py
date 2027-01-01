@@ -111,13 +111,13 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
             timeout=5_000,
         )
         page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="P2"][data-task="exec"]',
+            '#phases-stepper .feedback-banner[data-wf="P2"][data-task="exec"]',
             timeout=6_000,
         )
-        assert page.locator('#phases-stepper .wf-pill[data-field="kind"]').inner_text() == "kind:spec"
-        assert page.locator('#phases-stepper .wf-pill[data-field="status"]').inner_text() == "status:in_progress"
-        assert page.locator('#phases-stepper .wf-pill[data-field="wf"]').inner_text() == "wf:P2"
-        assert page.locator('#phases-stepper .wf-pill[data-field="task"]').inner_text() == "task:exec"
+        assert page.evaluate("state.selectedSpec.kind") == "spec"
+        assert page.evaluate("state.selectedSpec.status") == "in_progress"
+        assert "当前 P2" in page.locator(".step-node.current").inner_text()
+        assert "执行中" in page.locator("#phases-stepper .feedback-banner").inner_text()
 
         # 8b. Checking off ALL TODOs across every phase during P2 MUST still enter P2 review 1/3,
         #     then [TASK:escalated] marks task:escalated, stays silent on follow-up Stop,
@@ -162,10 +162,10 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
             assert (wf_p2_rev["wf"], wf_p2_rev["task"], wf_p2_rev["review_round"]) == ("P2", "review", 1)
 
         page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="P2"][data-task="review"]',
+            '#phases-stepper .feedback-banner[data-wf="P2"][data-task="review"]',
             timeout=6_000,
         )
-        assert page.locator('#phases-stepper .wf-pill[data-field="task"]').inner_text() == "task:review 1/3"
+        assert "第 1/3 轮审查" in page.locator("#phases-stepper .feedback-banner").inner_text()
 
         # Escalate P2 -> task:escalated, casual follow-up stays silent, survives full reload
         with httpx.Client(base_url=live_workbench.base_url, timeout=10.0) as client:
@@ -209,12 +209,59 @@ def test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors(live_workbench, b
             assert len(wf_after_followup["events"]) == ev_count_before
             assert len(wf_persisted["events"]) >= 4
 
+        from pathlib import Path
+        detail = httpx.get(live_workbench.base_url + "/api/specs/" + live_workbench.spec_slug).json()
+        with Path(detail["file_path"]).open("a", encoding="utf-8") as file:
+            file.write("\n阅读位置\n" * 60)
         page.reload(wait_until="networkidle")
         page.locator(f'.spec-card[data-slug="{live_workbench.spec_slug}"]').click()
         page.wait_for_selector(
-            '#phases-stepper .wf-status-pills[data-wf="P2"][data-task="escalated"]',
+            '#phases-stepper .feedback-banner[data-wf="P2"][data-task="escalated"]',
             timeout=6_000,
         )
+        from playwright.sync_api import expect
+
+        locate = page.locator("#locate-session")
+        expect(locate).to_be_hidden()
+        expect(page.locator("#btn-stage-action")).to_be_disabled()
+        expect(page.locator(".step-node.current")).to_contain_text("当前 P2")
+        expect(page.locator("#phases-stepper")).to_contain_text(wf_persisted["gate_reason"])
+        page.click("#btn-toggle-doc")
+        page.click("#btn-doc-raw")
+        page.click("#btn-open-chat")
+        page.wait_for_selector('[data-tab-kind="chat"].active')
+        expect(locate).to_be_visible()
+        page.evaluate("document.querySelector('#doc-raw').scrollTop = 90")
+        position = page.locator("#doc-raw").evaluate("el => el.scrollTop")
+        assert position == 90
+        writes = []
+        page.on("request", lambda r: writes.append(r.url) if r.method != "GET" else None)
+        url = live_workbench.base_url + "/api/specs/" + live_workbench.spec_slug
+        events = url + "/workflow?include_events=true"
+        before = page.request.get(events).json()
+        page.screenshot(path=live_workbench.screenshots_dir / "blocked.png")
+        locate.click()
+        expect(page.locator(".slot-active textarea")).to_be_focused()
+        assert page.evaluate("state.activeSessionId") == main_sid
+        expect(locate).to_be_hidden()
+        assert page.evaluate("state.docMode") == "raw"
+        assert page.locator("#doc-raw").evaluate("el => el.scrollTop") == position
+        assert not writes and page.request.get(events).json() == before
+        page.click('[data-tab-kind="chat"]')
+        chat = page.evaluate("state.activeSessionId")
+        expect(locate).to_be_visible()
+        # Simulate the exit between the rendered snapshot and the fresh GET.
+        stale = page.request.get(url).json()
+        stale["session"]["status"] = "exited"
+        page.route(url, lambda route: route.fulfill(json=stale), times=1)
+        with page.expect_response(url):
+            locate.click()
+        expect(locate).to_be_hidden()
+        assert page.evaluate("state.activeSessionId") == chat
+        assert not writes and page.request.get(events).json() == before
+        (live_workbench.output_dir / "locate.json").write_text(json.dumps(
+            dict(main=main_sid, chat=chat, writes=writes, scroll=position, events=len(before["events"])), indent=2
+        ), encoding="utf-8")
 
 
 def test_draft_to_catalog(probe_workbench, browser):
