@@ -16,7 +16,7 @@
   <title>Spec Hub</title>
   <link rel="icon" type="image/x-icon" href="/static/spechub.ico" />
   <link rel="stylesheet" href="/static/vendor/xterm/xterm.css" />
-  <link rel="stylesheet" href="/static/style.css?v=41" />
+  <link rel="stylesheet" href="/static/style.css?v=44" />
 </head>
 <body>
   <div id="app" class="shell">
@@ -166,6 +166,7 @@
           </div>
 
           <div class="topbar-right">
+            <button type="button" class="btn btn-sm btn-outline hidden" id="review-decisions" aria-haspopup="dialog">偏好建议</button>
             <button id="btn-stage-action" class="btn btn-primary hidden"></button>
             <button id="btn-quick-archive" class="btn btn-ghost hidden" title="跳过归档门禁直接归档此 Spec">强制归档</button>
             <span class="topbar-divider" aria-hidden="true"></span>
@@ -389,6 +390,25 @@
   <script src="/static/vendor/marked/marked.min.js"></script>
   <script src="/static/vendor/xterm/xterm.js"></script>
   <script src="/static/vendor/xterm/addon-fit.js"></script>
+  <dialog id="preference-decisions" aria-labelledby="preference-title">
+    <header class="modal-header">
+      <h3 id="preference-title">Reviewer · 偏好建议</h3>
+      <button class="icon-btn" type="button" aria-label="关闭建议" onclick="this.closest('dialog').close()">✕</button>
+    </header>
+    <div class="decision-filters" role="group" aria-label="建议状态">
+      <div class="mini-seg">
+        <button type="button" class="mini-seg-btn" id="decisions-pending">待处理</button>
+        <button type="button" class="mini-seg-btn" id="decisions-history">已处理</button>
+      </div>
+      <span>所有项目</span>
+    </div>
+    <div id="suggestion-list"></div>
+    <footer class="modal-footer">
+      <span role="status"></span>
+      <button class="btn btn-ghost" id="reload-decisions">重新核对</button>
+      <button class="btn btn-primary hidden" id="accept-selected">确认选中项</button>
+    </footer>
+  </dialog>
   <dialog id="agent-settings" aria-labelledby="agent-title">
       <header class="modal-header">
         <h3 id="agent-title">设置</h3>
@@ -415,6 +435,6 @@
       </footer>
     </form>
   </dialog>
-  <script type="module" src="/static/app.js?v=62"></script>
+  <script type="module" src="/static/app.js?v=72"></script>
 </body>
 </html>

@@ -4,6 +4,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from spec_hub.api import _request_hook_base
+from spec_hub.core import standards
 from spec_hub.api.diff import _compute_file_git_diff
 from spec_hub.core.workflow import initial_workflow_state
 from spec_hub.core.workflow_prompts import render_implement_phase_prompt
@@ -38,10 +39,19 @@ class TodoUpdateReq(BaseModel):
     no_hooks: bool = False
 
 
+class ControlReq(BaseModel):
+    name: str = ""
+    content: str | None = None
+    action: str
+    version: int
+    session_id: str
+
+
 class DispatchPhaseReq(BaseModel):
     phase: str
     version: int | None = None
     repeat: bool = False
+    recover_session_id: str | None = None
     cols: int = 120
     rows: int = 32
 
@@ -52,6 +62,10 @@ class PublishReq(BaseModel):
 
 
 class ArchiveReq(BaseModel):
+    target: dict[str, str] | None = None
+    force: bool = False
+    content: str | None = None
+    version: int | None = None
     no_hooks: bool = False
     exclude_from_search: bool = False
 
@@ -124,6 +138,7 @@ def register(app: FastAPI, services: "Services") -> None:
         threads = latest_threads(service.store, [r["id"] for r in rows])
         verifies = verify_recovery.resumable_verify_by_spec([r["id"] for r in rows])
         jobs = archives.jobs()
+        standards.preference_versions(service.store, rows)
         return [_with_session(services, r, wf_map=wf_map, threads=threads, verifies=verifies, jobs=jobs) for r in rows]
 
     @app.post("/api/specs")
@@ -163,6 +178,14 @@ def register(app: FastAPI, services: "Services") -> None:
     def show_spec(slug: str):
         try:
             doc = _with_session(services, service.show_spec(slug, include_content=True))
+            standards.preference_versions(service.store, [doc])
+            doc["suggestion_ids"] = standards.pending_ids(service.store, doc)
+            scope = standards.document_scope(doc)
+            doc["applied_defaults"] = [
+                f"当前适用 · Reviewer #{row['id']} · {'本项目' if row['local'] else '全局'} · {scope} · "
+                f"{row['rule']}（例外：{row['exception']}）"
+                for row in standards.active(service.store, doc["project"], scope)
+            ] if doc["status"] != "archived" else []
             doc["diff"] = _compute_file_git_diff(doc.get("file_path"), doc["content"])
             return doc
         except KeyError as exc:
@@ -222,7 +245,7 @@ def register(app: FastAPI, services: "Services") -> None:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except OSError as exc:
-            raise HTTPException(status_code=400, detail=f"启动失败，请核对状态后重试：{exc}")
+            raise HTTPException(status_code=400, detail=f"尚未开始，启动失败，请核对状态后重试：{exc}")
         return {
             "session": session.to_summary(),
             "phase": state.wf,
@@ -231,6 +254,13 @@ def register(app: FastAPI, services: "Services") -> None:
             "hook_results": hooks,
             "prompt_preview": render_implement_phase_prompt(spec=spec, phase_id=state.wf),
         }
+
+    @app.post("/api/specs/{slug}/workflow/control")
+    def control_workflow(slug: str, req: ControlReq):
+        try:
+            return coordinator.control(slug, **req.model_dump()).to_dict()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     @app.get("/api/specs/{slug}/workflow")
     def get_spec_workflow(slug: str, include_events: bool = Query(default=False)):
@@ -246,9 +276,9 @@ def register(app: FastAPI, services: "Services") -> None:
         return wf
 
     @app.get("/api/specs/{slug}/publication")
-    def preview_publication(slug: str):
+    def preview_publication(slug: str, include_local: bool = False):
         try:
-            return archives.preview(slug)
+            return archives.preview(slug, include_local=include_local)
         except (KeyError, OSError) as exc:
             raise HTTPException(400, str(exc))
 
@@ -263,10 +293,19 @@ def register(app: FastAPI, services: "Services") -> None:
     @app.post("/api/specs/{slug}/archive")
     def archive_spec(slug: str, request: Request, req: ArchiveReq | None = None):
         try:
+            if req and req.content is not None:
+                current = service.show_spec(slug)
+                if (current["content"] != req.content or
+                        workflow.get_state(current["slug"]).version != req.version):
+                    raise RuntimeError("文档或审查结果已变化，请重新确认")
+                if current["status"] == "in_progress" and not (req.force or req.exclude_from_search):
+                    if archives.preview(slug, include_local=True)["target"] != req.target:
+                        raise RuntimeError("归档目标已变化，请重新确认")
             archived = service.archive_spec(
                 slug,
                 no_hooks=req.no_hooks if req else False,
                 exclude_from_search=req.exclude_from_search if req else False,
+                force=req.force if req else False,
             )
         except (KeyError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc))

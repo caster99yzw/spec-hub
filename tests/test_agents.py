@@ -167,6 +167,176 @@ class TestAgentSessions(unittest.TestCase):
         info = self.client.post("/api/specs/one/session", json={}).raise_for_status().json()
         return self.state.sessions.get_session(info["session_id"])
 
+    def test_draft_handoff_and_late_turn(self):
+        draft = self.main_session()
+        self.record(draft, "task_started", turn_id="partial")
+        self.record(draft, "patch_apply_end", success=True)
+        self.record(draft, "task_complete", turn_id="partial", last_agent_message="待确认\n[TASK:pending]")
+        assert not draft.terminal.pty.writes
+        self.state.service.set_status("one", "saved")
+        runtime = self.state.sessions
+        url = "/api/specs/one/dispatch-phase"
+        runtime.write_input(draft.session_id, "尚未发送")
+        assert self.client.post(url, json={"phase": "P1"}).status_code == 409
+        runtime.write_input(draft.session_id, "\x15")
+        self.client.put("/api/agents", json={"default": {"agent": "claude"}}).raise_for_status()
+        self.client.post(url, json={"phase": "P1"}).raise_for_status()
+        main = runtime.get_session_for_spec("one")
+        assert main.profile == draft.profile and main.mode == "implement"
+        assert not main.resumed and "developer_instructions" not in str(main.terminal.pty.spawn_cmd)
+        assert draft.draft_history and len(main.terminal.pty.writes) == 2
+        before = self.state.workflow.list_events("one")
+        self.record(draft, "task_started", turn_id="late")
+        self.record(draft, "patch_apply_end", success=True)
+        self.record(draft, "task_complete", turn_id="late")
+        assert self.state.workflow.list_events("one") == before
+        self.record(main, "task_started", turn_id="blocked")
+        assert main.thread_id and main.thread_id != draft.thread_id
+        self.record(main, "patch_apply_end", success=True)
+        self.record(main, "task_complete", turn_id="blocked", last_agent_message="无法开工\n[TASK:pending]")
+        assert self.state.workflow.get_state("one").task == "exec"
+        assert self.main_session() is main
+        assert len(main.terminal.pty.writes) == 2
+
+    def test_restart_preserves_guard_until_dispatch(self):
+        draft = self.main_session()
+        self.record(draft, "task_started", turn_id="draft")
+        self.record(draft, "task_complete", turn_id="draft")
+        self.state.service.set_status("one", "in_progress")
+        self.client.delete("/api/sessions/" + draft.session_id).raise_for_status()
+        reopened = self.main_session()
+        assert reopened.mode == "create" and reopened.thread_id == draft.thread_id
+        assert "developer_instructions" in str(reopened.terminal.pty.spawn_cmd)
+        self.client.post("/api/specs/one/dispatch-phase", json={"phase": "P1"}).raise_for_status()
+        main = self.main_session()
+        assert main.mode == "implement" and not main.resumed
+        self.record(main, "task_started", turn_id="refusal")
+        self.record(main, "patch_apply_end", success=True)
+        self.record(main, "task_complete", turn_id="refusal", last_agent_message="无法开工。")
+        assert self.state.workflow.get_state("one").task == "exec"
+
+    def test_typing_during_phase_paste_cancels_automatic_enter(self):
+        self.state.service.set_status("one", "in_progress")
+        main = self.main_session()
+        runtime = self.state.sessions
+        url = "/api/specs/one/dispatch-phase"
+
+        def type_before_enter(delay):
+            runtime.write_input(main.session_id, "未发送的补充")
+            return False
+
+        with patch.object(main.terminal.stop_event, "wait", side_effect=type_before_enter):
+            result = self.client.post(url, json={"phase": "P1"})
+        assert result.status_code == 409 and "送达未知" in result.text
+        assert main.pending_input and main.terminal.pty.writes[-1] == "未发送的补充"
+        assert "\r" not in main.terminal.pty.writes
+        assert self.client.post(url, json={"phase": "P1"}).status_code == 409
+        assert len(main.terminal.pty.writes) == 2
+
+    def test_history_key_cancels_enter_but_terminal_reports_do_not(self):
+        main = self.main_session()
+        runtime = self.state.sessions
+        sid = main.session_id
+        reports = "\x1b[?2004;1$y\x1b[?9001;0$y\x1b[12;40R\x1b[?1;2c\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
+
+        def report_before_enter(delay):
+            runtime.write_input(sid, reports)
+            return False
+
+        with patch.object(main.terminal.stop_event, "wait", side_effect=report_before_enter):
+            runtime.submit_line(sid, "first\r", wait_for_enter=True)
+        assert main.terminal.pty.writes == ["first", reports, "\r"]
+        assert not main.pending_input
+
+        def recall_before_enter(delay):
+            runtime.write_input(sid, "\x1b[A")
+            return False
+
+        with patch.object(main.terminal.stop_event, "wait", side_effect=recall_before_enter):
+            with self.assertRaisesRegex(RuntimeError, "取消自动提交"):
+                runtime.submit_line(sid, "next\r", wait_for_enter=True)
+        assert main.terminal.pty.writes[-2:] == ["next", "\x1b[A"]
+        assert main.pending_input
+
+    def test_clearing_during_paste_also_cancels_enter(self):
+        main = self.main_session()
+        runtime = self.state.sessions
+
+        def clear_before_enter(delay):
+            runtime.write_input(main.session_id, "\x15")
+            return False
+
+        with patch.object(main.terminal.stop_event, "wait", side_effect=clear_before_enter):
+            with self.assertRaisesRegex(RuntimeError, "取消自动提交"):
+                runtime.submit_line(main.session_id, "phase\r", wait_for_enter=True)
+        assert not main.pending_input
+        assert main.terminal.pty.writes == ["phase", "\x15"]
+
+    def test_cold_start_does_not_dispatch_until_ready(self):
+        self.state.service.set_status("one", "saved")
+        main = self.main_session()
+        assert main.ready_event.wait(1)
+        main.ready_event.clear()
+        url = "/api/specs/one/dispatch-phase"
+        with patch.object(main.ready_event, "wait", return_value=False):
+            response = self.client.post(url, json={"phase": "P1"})
+        assert response.status_code == 409 and "尚未开始" in response.text
+        assert not main.terminal.pty.writes
+        main.observe_output("› ")
+        self.client.post(url, json={"phase": "P1"}).raise_for_status()
+        assert len(main.terminal.pty.writes) == 2
+
+    def test_recover_misrouted_phase_after_confirmation(self):
+        from spec_hub.core.workflow import WorkflowEvent
+        draft = self.main_session()
+        self.state.service.set_status("one", "in_progress")
+        wf = self.state.workflow
+        wf.dispatch("one", WorkflowEvent("PhaseDispatched", {"phase_id": "P1"}), status="in_progress")
+        state, _ = wf.dispatch("one", WorkflowEvent("AgentTurnFinished", {
+            "turn_id": "misreported", "mutated": True}), status="in_progress")
+        assert state.task == "review"
+        url = "/api/specs/one/dispatch-phase"
+        body = {"phase": "P1", "version": state.version}
+        assert self.client.post(url, json=body).status_code == 409
+        body["repeat"] = True
+        assert self.client.post(url, json=body).status_code == 409
+        body["recover_session_id"] = draft.session_id
+        runtime = self.state.sessions
+        start = runtime.start_session
+
+        def delayed(**args):
+            session = start(**args)
+            assert session.ready_event.wait(1)
+            session.ready_event.clear()
+            self.enterContext(patch.object(session.ready_event, "wait", side_effect=lambda timeout: session.ready_event.is_set()))
+            return session
+
+        with patch.object(runtime, "start_session", side_effect=delayed):
+            response = self.client.post(url, json=body)
+        assert response.status_code == 409 and "尚未开始" in response.text
+        new = runtime.get_session_for_spec("one")
+        assert not new.terminal.pty.writes and new.recovery_version == state.version
+        new.observe_output("› ")
+        assert self.client.post(url, json=body).status_code == 409
+        assert not new.terminal.pty.writes
+        body["recover_session_id"] = new.session_id
+        self.client.post(url, json=body).raise_for_status()
+        assert runtime.get_session_for_spec("one") is new
+        assert self.client.post(url, json=body).status_code == 409
+        assert not draft.terminal.pty.writes
+        assert self.main_session().mode == "implement"
+
+    def test_between_turn_document_change_is_not_coding(self):
+        self.state.service.set_status("one", "in_progress")
+        session = self.main_session()
+        self.client.post("/api/specs/one/dispatch-phase", json={"phase": "P1"}).raise_for_status()
+        with session.document.open("a", encoding="utf8") as f:
+            f.write("\n外部保存\n")
+        self.record(session, "task_started", turn_id="read")
+        self.record(session, "task_complete", turn_id="read")
+        assert self.state.workflow.get_state("one").task == "exec"
+        assert len(session.terminal.pty.writes) == 2
+
     def test_dispatch_once_across_slug_code_and_concurrent_clicks(self):
         doc = self.state.service.set_status("one", "saved")
         runtime = self.state.sessions
@@ -189,6 +359,34 @@ class TestAgentSessions(unittest.TestCase):
         stale = self.client.post(url, json={"phase": "P1", "version": version - 1, "repeat": True})
         self.assertEqual(stale.status_code, 409)
         self.assertEqual(self.state.workflow.list_events("one"), events)
+
+    def test_changed_goal_before_delayed_advance_requires_new_dispatch(self):
+        from spec_hub.core.workflow import WorkflowEvent
+
+        self.state.service.set_status("one", "in_progress")
+        session = self.main_session()
+        workflow = self.state.workflow
+        coordinator = self.state.coordinator
+        doc = self.state.service.show_spec("one")
+        path = Path(doc["file_path"])
+        path.write_text("# 工作\n### P1：开发\n- [x] 开发\n### P2：检查\n- [ ] 验收\n", encoding="utf-8")
+        plan = coordinator._plan(self.state.service.show_spec("one"), "P1", session)
+        assert plan["phase"] == "P2"
+        for event in (
+            WorkflowEvent("PhaseDispatched", {"phase_id": "P1"}),
+            WorkflowEvent("PhaseScheduled", {"plan": plan}),
+            WorkflowEvent("AgentTurnFinished", {"verdict": "review", "turn_id": "first"}),
+            WorkflowEvent("AgentTurnFinished", {"verdict": "passed", "turn_id": "second",
+                "explicit_delivery": True, "next_phase_id": "P2", "authorization": plan}),
+        ):
+            state, effects = workflow.dispatch("one", event)
+        assert state.wf == "P2"
+        path.write_text(path.read_text(encoding="utf-8") + "\n目标已改变\n", encoding="utf-8")
+        coordinator._execute_effects(session, effects, state.version)
+        stopped = workflow.get_state("one")
+        assert (stopped.wf, stopped.task, stopped.review_round) == ("P1", "passed", 1)
+        assert not stopped.scheduled
+        assert workflow.dispatch("one", WorkflowEvent("WorkflowResumed", {"action": "resume"})) == (stopped, [])
 
     def test_failed_phase_start_and_uncertain_input(self):
         service, runtime = self.state.service, self.state.sessions
@@ -229,8 +427,8 @@ class TestAgentSessions(unittest.TestCase):
         self.client.put("/api/agents", json={"default": {"agent": "claude"}}).raise_for_status()
         assert self.main_session() is session
         self.record(session, "patch_apply_end", success=True)
-        self.record(session, "task_complete", turn_id="first")
-        self.record(session, "task_complete", turn_id="first")
+        self.record(session, "task_complete", turn_id="first", last_agent_message="[TASK:review]")
+        self.record(session, "task_complete", turn_id="first", last_agent_message="[TASK:review]")
         assert sum("review" in x.lower() for x in session.terminal.pty.writes) == 1
         self.record(session, "task_started", turn_id="review")
         with Path(session.transcript_path).open("a") as f:
@@ -387,6 +585,176 @@ class TestAgentSessions(unittest.TestCase):
             self.assertIn(output.report_path, submit.call_args.args[1])
         self.assertEqual(session.compute_live_status(), "idle")
 
+    def test_completed_file_changes_cannot_self_pass(self):
+        from spec_hub.core.workflow import WorkflowEvent, initial_workflow_state, reduce_workflow
+
+        # Preserve event order, item kinds and outcomes without user content or identifiers.
+        turns = json.loads((Path(__file__).parent / "fixtures/missed_turns.json").read_text("utf8"))
+        assert len(turns) == 12 and sum(map(len, turns)) == 748
+        main = self.main_session()
+        for i, events in enumerate(turns):
+            with self.subTest(case=i):
+                turn_id = f"change-{i}"
+                assert events[0] == "task_started"
+                for record in events:
+                    kind, *fields = record.split(":")
+                    data = {}
+                    if fields:
+                        data["item"] = dict(zip(("type", "status"), fields))
+                    elif kind in {"task_started", "task_complete", "turn_aborted"}:
+                        data["turn_id"] = turn_id
+                    self.record(main, kind, **data)
+                event = self.state.workflow.list_events("one")[-1]["payload"]
+                assert event["turn_id"] == turn_id and event["mutated"]
+                assert not main.terminal.pty.writes
+                state = initial_workflow_state("one", kind="spec", status="in_progress")
+                state, _ = reduce_workflow(state, WorkflowEvent("PhaseDispatched", {"phase_id": "P1"}))
+                state, _ = reduce_workflow(state, WorkflowEvent("AgentTurnFinished", {"verdict": "review"}))
+                state, _ = reduce_workflow(state, WorkflowEvent("AgentTurnFinished", dict(event, verdict="passed")))
+                if events[-1] == "turn_aborted":
+                    assert event["interrupted"] and state.task == "interrupted"
+                    # The next historical sample is independent of this interrupted turn.
+                    self.state.coordinator.handle_user_prompt(main, {"prompt": "继续"})
+                    assert self.state.workflow.get_state("one").task == "exec"
+                else:
+                    assert (state.task, state.review_round) == ("review", 2)
+        self.record(main, "task_started", turn_id="failed")
+        self.record(main, "item_completed", item={"type": "FileChange", "status": "failed"})
+        self.record(main, "task_complete", turn_id="failed")
+        assert not self.state.workflow.list_events("one")[-1]["payload"]["mutated"]
+
+    def test_review_question_pause_and_explicit_resume(self):
+        session = self.main_session()
+        def turn(name, text="", answer=""):
+            self.record(session, "task_started", turn_id=name)
+            self.record(session, "user_message", message=text)
+            self.record(session, "task_complete", turn_id=name, last_agent_message=answer)
+
+        turn("deliver", answer="[TASK:review]")
+        turn("review", answer="[TASK:review]\n[NEXT_CMD] 复核交接")
+        wf = self.state.workflow
+        before = wf.get_state("one")
+        assert before.review_round == 2
+        writes = list(session.terminal.pty.writes)
+        turn("question", "为什么又跑这个？", "需要验证边界")
+        assert wf.get_state("one").review_round == 2
+        turn("stop", "今天先到这里")
+        paused = wf.get_state("one")
+        assert paused.task == "interrupted"
+        turn("status", "刚才改了什么？")
+        assert wf.get_state("one") == paused and session.terminal.pty.writes == writes
+        turn("continue", "继续")
+        resumed = wf.get_state("one")
+        assert resumed.task == "review" and resumed.review_round == 2
+        assert resumed.review_cycle == before.review_cycle
+        assert wf.replay("one") == resumed
+
+    def test_typed_resume_reconciles_changed_workspace_without_extra_enter(self):
+        from spec_hub.cli import main
+        session = self.main_session()
+        coordinator = self.state.coordinator
+        with patch.object(coordinator, "_checkpoint", side_effect=["before", "after"]):
+            self.record(session, "task_started", turn_id="pause")
+            self.record(session, "item_completed", item={"type": "UserMessage",
+                        "content": [{"type": "text", "text": "暂停"}]})
+            assert self.state.workflow.get_state("one").checkpoint == "before"
+            self.record(session, "task_complete", turn_id="pause")
+            self.record(session, "task_started", turn_id="resume")
+            self.record(session, "item_completed", item={"type": "UserMessage",
+                        "content": [{"type": "text", "text": "继续"}]})
+        state = self.state.workflow.get_state("one")
+        assert state.task == "exec" and "暂停期间工作区已变化" in state.gate_reason
+        assert self.state.workflow.replay("one") == state
+        with redirect_stdout(io.StringIO()) as out:
+            assert main(["--data-dir", str(self.state.paths.data_dir), "pref", "context",
+                         "one", "--scope", "spec"]) == 0
+        assert "暂停期间工作区已变化" in out.getvalue() and "保留用户修改" in out.getvalue()
+        assert not session.terminal.pty.writes
+
+    def test_resume_hook_supplies_context_without_terminal_input(self):
+        self.client.put("/api/agents", json={"default": {"agent": "claude"}}).raise_for_status()
+        session = self.main_session()
+        runtime = self.state.sessions
+        with patch.object(self.state.coordinator, "_checkpoint", side_effect=["before", "after"]):
+            for prompt in ("暂停", "继续"):
+                result = runtime.handle_claude_hook(session.session_id, {
+                    "hook_event_name": "UserPromptSubmit", "prompt": prompt})
+        context = result["hook_output"]["hookSpecificOutput"]["additionalContext"]
+        assert "暂停期间工作区已变化" in context and "保留用户修改" in context
+        assert "pref context" in context and not session.terminal.pty.writes
+
+    def test_late_prompt_ack_preserves_new_draft(self):
+        main = self.main_session()
+        runtime = self.state.sessions
+        runtime.write_input(main.session_id, "上一条\r")
+        runtime.write_input(main.session_id, "还在编辑")
+        self.record(main, "task_started", turn_id="previous")
+        assert main.pending_input
+        self.record(main, "task_complete", turn_id="previous", last_agent_message="[TASK:review]")
+        assert self.state.workflow.get_state("one").task == "interrupted"
+        assert main.terminal.pty.writes == ["上一条\r", "还在编辑"]
+        runtime.write_input(main.session_id, "\r")
+        self.record(main, "task_started", turn_id="current")
+        assert not main.pending_input
+
+    def test_pause_between_paste_and_enter(self):
+        main = self.main_session()
+        self.record(main, "task_started", turn_id="delivery")
+
+        def pause(delay):
+            state = self.state.workflow.get_state("one")
+            def checkpoint(doc):
+                assert self.state.workflow.get_state("one").task == "interrupted"
+                return "paused-files"
+
+            with patch.object(self.state.coordinator, "_checkpoint", side_effect=checkpoint):
+                self.state.coordinator.control("one", "pause", state.version, main.session_id)
+            return False
+
+        with patch.object(main.terminal.stop_event, "wait", side_effect=pause):
+            self.record(main, "task_complete", turn_id="delivery", last_agent_message="[TASK:review]")
+        assert self.state.workflow.get_state("one").task == "interrupted"
+        assert "review prompt" in main.terminal.pty.writes[0]
+        assert "\r" not in main.terminal.pty.writes
+
+        paused = self.state.workflow.get_state("one")
+        assert paused.checkpoint == "paused-files" and self.state.workflow.replay("one") == paused
+        assert main.pending_input
+        with self.assertRaisesRegex(RuntimeError, "未发输入"):
+            self.state.coordinator.control("one", "resume", paused.version, main.session_id)
+        assert len(main.terminal.pty.writes) == 1
+
+    def test_input_changes_during_resume_snapshot(self):
+        main = self.main_session()
+        coordinator = self.state.coordinator
+        self.record(main, "task_started", turn_id="edit")
+        self.record(main, "turn_aborted", turn_id="edit")
+        paused = self.state.workflow.get_state("one")
+
+        def checkpoint(doc):
+            self.state.sessions.write_input(main.session_id, "\x15")
+            return "new"
+
+        with patch.object(coordinator, "_checkpoint", side_effect=checkpoint):
+            with self.assertRaisesRegex(RuntimeError, "输入已变化"):
+                coordinator.control("one", "resume", paused.version, main.session_id)
+        assert main.terminal.pty.writes == ["\x15"]
+        assert self.state.workflow.get_state("one") == paused
+
+    def test_unsent_text_defers_review_without_automatic_enter(self):
+        main = self.main_session()
+        self.record(main, "task_started", turn_id="delivery")
+        self.state.sessions.write_input(main.session_id, "尚未发送")
+        self.record(main, "task_complete", turn_id="delivery", last_agent_message="[TASK:review]")
+        assert main.terminal.pty.writes == ["尚未发送"]
+        state = self.state.workflow.get_state("one")
+        assert state.task == "interrupted" and state.review_round == 1
+        response = self.client.post("/api/specs/one/workflow/control", json={
+            "action": "resume", "version": state.version, "session_id": main.session_id,
+        })
+        assert response.status_code == 409
+        assert self.state.workflow.get_state("one") == state
+
     def test_codex_interruption_does_not_inject_review(self):
         session = self.main_session()
         self.record(session, "task_started", turn_id="edit")
@@ -395,12 +763,16 @@ class TestAgentSessions(unittest.TestCase):
         assert self.client.get("/api/specs/one").json()["workflow"]["task"] == "interrupted"
         assert not session.terminal.pty.writes
 
-    def test_shell_edit_to_central_spec_triggers_same_thread_review(self):
+    def test_shell_edit_to_central_spec_waits_for_delivery(self):
         session = self.main_session()
         self.record(session, "task_started", turn_id="shell")
         with session.document.open("a", encoding="utf-8") as file:
             file.write("Edited by shell")
         self.record(session, "task_complete", turn_id="shell")
+        assert not session.terminal.pty.writes
+        assert self.state.workflow.list_events("one")[-1]["payload"]["mutated"]
+        self.record(session, "task_started", turn_id="deliver")
+        self.record(session, "task_complete", turn_id="deliver", last_agent_message="[TASK:review]")
         assert "review" in session.terminal.pty.writes[0].lower()
 
     def test_batch_listing_separates_main_threads_from_verify(self):

@@ -50,6 +50,7 @@ class Rollout:
         self.offset = 0
         self.path = None
         self.turn = None
+        self.user_text = ""
         self.mutated = False
         if thread_id:
             key = str(uuid.UUID(thread_id))
@@ -100,15 +101,32 @@ class Rollout:
                 kind = data.get("type")
                 if kind == "task_started":
                     self.turn = data.get("turn_id")
+                    self.user_text = ""
                     self.mutated = False
                     yield "UserPromptSubmit", {}
+                elif kind == "user_message" and self.turn:
+                    text = str(data.get("message") or "")
+                    if text and text != self.user_text:
+                        self.user_text = text
+                        yield "PromptText", {"prompt": text}
+                elif kind == "item_completed" and self.turn:
+                    item = data.get("item") or {}
+                    if item.get("type") == "UserMessage":
+                        parts = item.get("content") or []
+                        if parts and all(isinstance(p, dict) and p.get("type") == "text" for p in parts):
+                            text = "\n".join(str(p.get("text") or "") for p in parts)
+                            if text and text != self.user_text:
+                                self.user_text = text
+                                yield "PromptText", {"prompt": text}
+                    if item.get("type") == "FileChange" and item.get("status") == "completed":
+                        self.mutated = True
                 elif kind == "patch_apply_end" and data.get("success"):
                     self.mutated = True
                 elif kind in ("task_complete", "turn_aborted") and self.turn:
                     if data.get("turn_id") and data["turn_id"] != self.turn:
                         continue
                     turn, self.turn = self.turn, None
-                    yield "Stop", {"turn_id": turn, "mutated": self.mutated,
+                    yield "Stop", {"turn_id": turn, "user_text": self.user_text, "mutated": self.mutated,
                                    "interrupted": kind == "turn_aborted",
                                    "last_assistant_message": data.get("last_agent_message") or ""}
 
@@ -116,6 +134,7 @@ class Rollout:
 def read_turn(payload: dict) -> AgentTurn:
     return AgentTurn(
         turn_id=payload["turn_id"],
+        last_user_text=payload.get("user_text", ""),
         last_assistant_text=str(payload.get("last_assistant_message") or ""),
         mutated_in_turn=bool(payload.get("mutated")),
         user_interrupted=bool(payload.get("interrupted")),

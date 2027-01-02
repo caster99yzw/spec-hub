@@ -23,6 +23,9 @@ def test_plugin_controls_and_lifecycle(probe_workbench):
         cli(hub, "new", "outside", "--project", "unrelated-proj")
         cli(hub, "new", "silent", "--project", "alpha-app", "--no-hooks")
         cli(hub, "status", "silent", "saved", "--no-hooks")
+        blocked = cli(hub, "archive", "silent", "--no-hooks", error=True)
+        assert "请完成全部阶段 TODO 后归档" in blocked["error"]
+        cli(hub, "todo", "check", "silent", "P1", 1, "--no-hooks")
         cli(hub, "archive", "silent", "--no-hooks")
         client.post("/api/plugins/observe/disable").raise_for_status()
         assert not cli(hub, "plugin", "list")[0]["enabled"]

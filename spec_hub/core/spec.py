@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 from spec_hub.config import HubPaths, resolve_paths
+from spec_hub.core.delivery import archive_blocker
 from spec_hub.core.document import (
     ParsedSpec,
     apply_todo,
@@ -28,6 +33,34 @@ from spec_hub.core.records import VALID_KINDS, VALID_STATUSES, SpecRepository, n
 from spec_hub.core.workflow import WorkflowEvent
 from spec_hub.core.workflow_store import WorkflowStore
 from spec_hub.database import SQLiteStore, utc_now_iso
+
+
+@contextmanager
+def _install_archive(source: Path, destination: Path, staged: Path, original: bytes):
+    """Keep the original on its own volume until the archive record commits."""
+    backup = source.with_name(f".{uuid4().hex}.bak")
+    source.rename(backup)
+    installed = False
+    try:
+        if backup.read_bytes() != original:
+            raise RuntimeError("归档期间文档已变化，请先核对")
+        if destination.exists():
+            raise FileExistsError("归档目标已变化，请重新核对")
+        shutil.move(str(staged), str(destination))
+        installed = True
+        yield
+    except BaseException:
+        try:
+            if installed:
+                destination.rename(staged)
+        finally:
+            if not source.exists():
+                backup.rename(source)
+        raise
+    try:
+        backup.unlink()
+    except OSError:
+        logging.getLogger(__name__).warning("归档已保存，原件备份未能清理：%s", backup.name)
 
 
 class SpecService:
@@ -533,8 +566,10 @@ class SpecService:
             raise ValueError(
                 "status must be one of draft | saved | in_progress | done (use archive for archived)"
             )
-        rec = self.sync_spec(slug)
+        rec = self.sync_spec(slug, force=new_status == "done")
         old_status = rec["status"]
+        if new_status == "done":
+            self._check_completion(rec, WorkflowStore(self.store).get_state(rec["slug"]))
         project = self.projects.require(rec["project"])
 
         before = self._dispatch_hooks(
@@ -667,6 +702,16 @@ class SpecService:
         updated["hook_results"] = before + after
         return updated
 
+    @staticmethod
+    def _check_completion(rec, workflow):
+        blocker = archive_blocker(workflow)
+        if blocker:
+            raise RuntimeError(blocker)
+        phases = rec["phases"]
+        if rec["kind"] == "spec" and (workflow.wf.startswith("P") or phases) and (
+                not phases or any(not phase["completed"] for phase in phases)):
+            raise RuntimeError("请完成全部阶段 TODO 后归档")
+
     def archive_spec(
         self,
         slug: str,
@@ -674,16 +719,23 @@ class SpecService:
         no_hooks: bool = False,
         exclude_from_search: bool = False,
         publish: Callable[[], dict[str, Any]] | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
-        rec = self.sync_spec(slug)
+        rec = self.sync_spec(slug, force=True)
+        workflow = WorkflowStore(self.store).get_state(rec["slug"])
+        check_completion = rec["status"] in {"saved", "done", "in_progress"} and not (force or exclude_from_search)
+        if check_completion:
+            self._check_completion(rec, workflow)
         if not publish:
             with self.store.connect() as conn:
                 active = conn.execute(
-                    "SELECT 1 FROM archive_jobs WHERE spec_id=? AND state IN ('reviewing','publishing')",
+                    """SELECT 1 FROM archive_jobs WHERE spec_id=? AND (
+                        state IN ('reviewing','publishing') OR
+                        (state='paused' AND json_extract(data, '$.commit') IS NOT NULL))""",
                     (rec["id"],),
                 ).fetchone()
             if active:
-                raise RuntimeError("归档任务正在运行")
+                raise RuntimeError("归档任务正在运行或已有审核提交，请先核对发布结果并继续原任务")
         project = self.projects.require(rec["project"])
         old_status = rec["status"]
         src_path = Path(rec["file_path"])
@@ -723,51 +775,62 @@ class SpecService:
         # Run blocking hooks and check the document before making any remote changes.
         if not src_path.is_file():
             raise FileNotFoundError(f"归档源文档不存在：{rec['slug']}")
+        original = src_path.read_bytes()
+        if check_completion:
+            # Check the bytes being archived, including moved files and same-mtime edits.
+            parsed = parse_spec_text(original.decode("utf-8"), fallback_title=src_path.stem)
+            self._check_completion({**rec, "phases": parsed.phases_as_dicts()}, workflow)
         release = publish() if publish else None
-        if src_path.resolve() != dest_path.resolve():
-            shutil.move(str(src_path), str(dest_path))
-
         from_draft = old_status == "draft"
-        normalize_archived_spec_header(
-            dest_path,
-            code=rec["code"],
-            project_name=project["name"],
-            project_root=project["root_path"],
-            date_str=date_str,
-            from_draft=from_draft,
-        )
-        content = dest_path.read_text(encoding="utf-8")
-        parsed = parse_spec_text(content, fallback_title=dest_path.stem)
-        mtime_ns = dest_path.stat().st_mtime_ns
+        # Prepare and parse the archived document before moving the only source.
+        with tempfile.TemporaryDirectory(dir=archive_dir) as work:
+            staged = Path(work) / dest_path.name
+            staged.write_bytes(original)
+            normalize_archived_spec_header(
+                staged,
+                code=rec["code"],
+                project_name=project["name"],
+                project_root=project["root_path"],
+                date_str=date_str,
+                from_draft=from_draft,
+                forced=force or exclude_from_search,
+            )
+            content = staged.read_text(encoding="utf-8")
+            parsed = parse_spec_text(content, fallback_title=dest_path.stem)
+            mtime_ns = staged.stat().st_mtime_ns
+            latest = self.specs.get(rec["slug"]) or rec
+            ext_data = dict(latest.get("ext_data") or {})
+            if workflow.checks:
+                ext_data["checks"] = workflow.checks
+            if force or exclude_from_search:
+                ext_data["forced_archive"] = True
+            if release:
+                ext_data["release"] = release
+            if from_draft:
+                ext_data["archived_from"] = "draft"
+                ext_data["exclude_from_search"] = True
+            if exclude_from_search:
+                ext_data["exclude_from_search"] = True
 
-        latest = self.specs.get(rec["slug"]) or rec
-        ext_data = dict(latest.get("ext_data") or {})
-        if release:
-            ext_data["release"] = release
-        if from_draft:
-            ext_data["archived_from"] = "draft"
-            ext_data["exclude_from_search"] = True
-        if exclude_from_search:
-            ext_data["exclude_from_search"] = True
-
-        updated = self.specs.save(
-            slug=rec["slug"],
-            code=rec["code"],
-            kind=rec["kind"],
-            title=parsed.title,
-            project_id=rec["project_id"],
-            project_name=rec["project"],
-            status="archived",
-            storage_mode="central",
-            file_path=str(dest_path.resolve()),
-            phases=parsed.phases_as_dicts(),
-            facets=parsed.facets,
-            content=content,
-            file_mtime_ns=mtime_ns,
-            ext_data=ext_data,
-            archived_at=utc_now_iso(),
-            doc_date=date_str,
-        )
+            with _install_archive(src_path, dest_path, staged, original):
+                updated = self.specs.save(
+                    slug=rec["slug"],
+                    code=rec["code"],
+                    kind=rec["kind"],
+                    title=parsed.title,
+                    project_id=rec["project_id"],
+                    project_name=rec["project"],
+                    status="archived",
+                    storage_mode="central",
+                    file_path=str(dest_path.resolve()),
+                    phases=parsed.phases_as_dicts(),
+                    facets=parsed.facets,
+                    content=content,
+                    file_mtime_ns=mtime_ns,
+                    ext_data=ext_data,
+                    archived_at=utc_now_iso(),
+                    doc_date=date_str,
+                )
         after = self._dispatch_hooks(
             "after_archive",
             spec=updated,

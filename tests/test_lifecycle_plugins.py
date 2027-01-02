@@ -364,6 +364,7 @@ class TestLifecyclePlugins(unittest.TestCase):
             )
             plugins.install(str(blocker))
 
+            service.set_todo("s1", "P1", 1, checked=True)
             orig_path = Path(service.show_spec("s1")["file_path"])
             with self.assertRaises(HookBlockedError) as exc_ctx:
                 service.archive_spec("s1")
@@ -448,6 +449,7 @@ class TestLifecyclePlugins(unittest.TestCase):
             )
             plugins.install(str(plg))
 
+            service.set_todo("arch-ext", "P1", 1, checked=True)
             archived = service.archive_spec("arch-ext")
             assert archived["status"] == "archived"
             assert archived["ext_data"]["issue_id"] == "999"

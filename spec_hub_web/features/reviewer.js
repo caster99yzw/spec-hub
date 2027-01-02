@@ -1,11 +1,13 @@
-import { state, listen } from "../core/state.js?v=62";
-import { escapeHtml, showBanner } from "../core/ui.js?v=62";
-import { api, readLatest, restoreOnce } from "../core/http.js?v=62";
-import { estimateTerminalDims, detachTerminal, attachTerminal } from "./terminal.js?v=62";
-import { applyPaneVisibility } from "./workspace.js?v=62";
-import { renderSpecGroups } from "./specs.js?v=62";
-import { renderMarkdown } from "./document.js?v=62";
-import { formatSessionHint, renderSessionProfile } from "./tabs.js?v=62";
+import { state, listen } from "../core/state.js?v=72";
+import { escapeHtml, showBanner } from "../core/ui.js?v=72";
+import { api, readLatest, restoreOnce } from "../core/http.js?v=72";
+import { estimateTerminalDims, detachTerminal, attachTerminal } from "./terminal.js?v=72";
+import { applyPaneVisibility } from "./workspace.js?v=72";
+import { renderSpecGroups } from "./specs.js?v=72";
+import { renderMarkdown } from "./document.js?v=72";
+import { formatSessionHint, renderSessionProfile } from "./tabs.js?v=72";
+
+import { openDecisions } from "./suggestions.js?v=72";
 
 export const reviewerProfile = {
   repoRoot: "",
@@ -107,6 +109,10 @@ export async function refreshReviewerProfile({ preserveScroll = true } = {}) {
     reviewerProfile.session = null;
   }
   if (state.workspaceMode === "reviewer") {
+    const count = data.suggestions.pending;
+    const button = document.getElementById("review-decisions");
+    button.classList.remove("hidden");
+    button.textContent = "偏好建议 · " + count;
     renderReviewerDoc({ preserveScroll });
     renderReviewerTerminalTabs();
   }
@@ -174,6 +180,7 @@ async function openReviewerWorkspace() {
 }
 
 export function wireReviewer() {
+  listen(document.getElementById("review-decisions"), "click", () => openDecisions());
   listen(document.getElementById("btn-reviewer-profile"), "click", openReviewerWorkspace);
   listen(document.getElementById("reviewer-asset-select"), "change", (e) => {
     reviewerProfile.selectedAssetId = e.target.value;

@@ -434,3 +434,82 @@ class TestArchiveRelease(unittest.TestCase):
         ))
         self.assertEqual(self.current()["archive_job"]["state"], "paused")
         self.assertFalse(git(self.repo, "tag"))
+
+
+def test_verified_remote_local_archive_retry(workbench_output_dir, monkeypatch):
+    """Reuse an existing revision in two isolated repositories. No commit or push."""
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    root, remote = repository(workbench_output_dir)
+    source = Path(__file__).resolve().parents[2]
+    run(remote, "fetch", "--depth=1", "--no-tags", str(source), "HEAD:refs/heads/release-test")
+    run(root, "fetch", "--update-shallow", "origin", "release-test")
+    run(root, "checkout", "-B", "release-test", "FETCH_HEAD")
+    check_targets(workbench_output_dir, root)
+    head = run(root, "rev-parse", "HEAD")
+    assert run(remote, "rev-parse", "release-test") == head
+    assert not run(root, "status", "--porcelain")
+    app = create_app(resolve_paths(workbench_output_dir / "data"))
+    with TestClient(app) as client:
+        service = app.state.service
+        archives = app.state.archives
+        service.projects.register("local", root)
+        doc = service.new_spec("retry", project_name="local")
+        service.set_status("retry", "in_progress")
+        service.set_todo("retry", "P1", 1, checked=True)
+        url = "/api/specs/retry/publication"
+        plan = client.get(url).raise_for_status().json()
+        plan["policy"] = "push"
+        path = Path(doc["file_path"])
+        stamp = path.stat()
+        path.write_text(path.read_text(encoding="utf-8") + "\n确认后补充范围\n", encoding="utf-8")
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert client.post(url, json=plan).status_code == 409
+        assert not archives.jobs()
+        plan = client.get(url).raise_for_status().json()
+        plan["policy"] = "push"
+        info = plan["target"]
+        current = client.get("/api/specs/retry").raise_for_status().json()
+        stale = dict(target=dict(info, branch="other"), version=current["workflow"]["version"],
+                     content=current["content"])
+        assert client.post("/api/specs/retry/archive", json=stale).status_code == 409
+        assert path.exists()
+        job = dict(id=doc["id"], project_id=doc["project_id"], slug="retry", base=head, commit=head,
+                   dirty=False, tag=None, policy="push", document=info["document"], workflow=info["workflow"],
+                   target={k: info[k] for k in ("remote", "branch", "fingerprint")})
+        archives.save(job, "paused")
+        with patch("spec_hub.core.spec.shutil.move", side_effect=PermissionError("locked")):
+            client.post(url, json=plan).raise_for_status()
+            archives.close()
+        paused = archives.jobs()[doc["id"]]
+        assert paused["state"] == "paused" and paused["remote_verified"] and path.exists()
+        assert "本地归档未完成" in paused["error"]
+        assert client.post("/api/specs/retry/archive", json={}).status_code == 409
+        assert client.post("/api/specs/retry/archive", json={"force": True}).status_code == 409
+        assert path.exists()
+        original = path.read_bytes()
+        with patch("spec_hub.core.spec.normalize_archived_spec_header", side_effect=PermissionError("locked")):
+            client.post(url, json=plan).raise_for_status()
+            archives.close()
+        assert archives.jobs()[doc["id"]]["state"] == "paused"
+        assert path.read_bytes() == original
+        with service.store.connect() as conn:
+            conn.execute("""CREATE TRIGGER reject_archive BEFORE UPDATE OF status ON specs
+                            WHEN NEW.status='archived' BEGIN SELECT RAISE(ABORT, 'archive locked'); END""")
+        client.post(url, json=plan).raise_for_status()
+        archives.close()
+        paused = archives.jobs()[doc["id"]]
+        assert paused["state"] == "paused" and paused["remote_verified"]
+        assert "archive locked" in paused["error"]
+        assert path.read_bytes() == original
+        assert not list(path.parent.glob("*.bak"))
+        assert not list((service.paths.archive_dir / "local").glob("retry*.md"))
+        with service.store.connect() as conn:
+            conn.execute("DROP TRIGGER reject_archive")
+        client.post(url, json=plan).raise_for_status()
+        archives.close()
+        result = service.show_spec("retry")
+        assert result["status"] == "archived" and result["ext_data"]["release"]["commit"] == head
+        assert run(remote, "rev-parse", "release-test") == head
+        assert run(root, "rev-parse", "HEAD") == head
+        assert not path.exists() and Path(result["file_path"]).exists()
+        assert not list(path.parent.glob("*.bak"))

@@ -4,7 +4,7 @@
 
 ## 全量验收与证据
 
-在仓根启用 dev 环境。先运行 `spechub verify list --project spec-hub --json`，对照 README 中的六个直属入口。逐项核对文件、函数以及收集到的所有参数。默认输出到 `outputs/verify/<8位随机标识>/`。指定 SPECHUB_VERIFY_OUTPUT_DIR 时，每次使用新的短路径，隔离偏好、Git 与 Agent 配置。本地 Agent 集成、桌面与受控夹具各自独立判定。
+在仓根启用 dev 环境。先运行 `spechub verify list --project spec-hub --json`，对照 README 中的六个直属入口。逐项核对文件、函数以及收集到的所有参数。默认输出到 `outputs/verify/<8位随机标识>/`。指定 SPECHUB_VERIFY_OUTPUT_DIR 时，每次使用新的短路径，隔离偏好、Git 与 Agent 配置。本地 Agent 集成、桌面与受控夹具各自独立判定。Agent 仅验离线功能，不包含账号认证、在线模型对照或跨 Agent 实测，汇总时不为这些项目登记缺口。
 
 ```powershell
 python -m pytest --collect-only -q
@@ -41,8 +41,8 @@ python -m pytest @files -v -ra
 | B07 | `workbench-e2e.md` | agent、claude、codex 预览 | agent_settings，现有 agents，模型发现见 B23 |
 | B08 | `workbench-e2e.md` | sessions、终端与 Hook | session、isolation |
 | B09 | `workbench-e2e.md` | Chat、增强 | workbench |
-| B09 | `workflow-e2e.md` | pref list、review prompt、人设 | reviewer |
-| B10 | `workflow-e2e.md` | 起草审查 | workflow_spec、ui |
+| B09 | `workflow-e2e.md` | pref list/context/suggest、review prompt、人设、/api/reviewer/decisions、批量范围与冲突回滚 | reviewer |
+| B10 | `workflow-e2e.md` | 起草审查、五种恢复场景漏项修订与复审 | workflow_spec、ui |
 | B11 | `workflow-e2e.md` | 派发与阶段审查 | workflow_coding、ui |
 | B01、B05、B08、B11 | `workbench-e2e.md` | 选阶段、派发反馈、审查定位和分屏 | phase_controls、ui，核对工作流事件、命令、焦点和请求 |
 | B24 | `environment-e2e.md` | Windows 原生双主题窗口、缩放、关闭确认 | 显式运行 check_desktop_window.py，保留桌面人工验收 |
@@ -68,6 +68,8 @@ python -m pytest @files -v -ra
 
 | 业务链 | 独立节点 | 核验产物 |
 |---|---|---|
+| 批量采用与项目隔离 | `test_reviewer_e2e.py::test_batch_decisions` | `screenshots/batch-selection.png` 及 `cli.jsonl` 中两项目的生效内容 |
+| 恢复场景补齐 | `test_workflow_spec_e2e.py::test_missing_recovery_case_recheck` | `discussion.jsonl`、`chain.jsonl` 和草稿文件，核对首轮缺项及第二轮变更、复核结果 |
 | 草稿到经验回查 | `test_ui_e2e.py::test_draft_to_catalog` | `chain.jsonl` 中的阶段、会话、归档路径与来源，Verify 报告及 `cli.jsonl` 的项目隔离结果 |
 | 接单到归档 | `test_intake_e2e.py::test_intake_order_chain` | `observe/calls.jsonl` 中的拉单、游标和领取次数，订单与原 Spec 关联 |
 | 发布与恢复 | `test_archive_e2e.py::test_publish_and_resume` | `chain.jsonl` 中的分支与标签引用、提交和归档数量，`attempts` 接收次数及 `data/build.txt` |
@@ -160,6 +162,7 @@ python -m pytest verify/e2e/test_workflow_spec_e2e.py::test_spec_workflow_e2e_no
 | B09 | `POST /api/specs/{slug}/chat-sessions`、`POST /api/specs/{slug}/enhance-session`、`GET /api/reviewer/profile`、`POST /api/reviewer/session` |
 | B10、B11、B12、B22 | `GET /api/specs/{slug}/workflow` |
 | B11 | `POST /api/specs/{slug}/dispatch-phase` |
+| B10、B11、B12、B22 | `POST /api/specs/{slug}/workflow/control` |
 | B13 | `GET /api/verifies`、`GET /api/specs/{slug}/verify-context` |
 | B14 | `POST /api/specs/{slug}/verify-sessions` |
 | B15 | `POST /api/specs/{slug}/verify-sessions/restore` |
@@ -188,7 +191,7 @@ B08 终端连接携带 `since`。以原始非 JSON 文本和 `input` 分别验�
 | B08 扩展 | 两项目同时开主会话，WS 输入、缩放、断线续接，Hook 切换运行、等待、结束，执行 /clear、关闭并重启 | 输出无串流、续接无重复，清屏不误杀 PTY，sessions 历史可查。按目录及类型恢复绑定，显式新主会话保留旧历史，停服无残留 |
 | B09 扩展 | 新开 Chat、语义增强、Reviewer，切换资产和 Spec，修改隔离偏好后刷新。pref list 与 review prompt 覆盖三域 | Chat 和增强每次独立，不替换主绑定或触发主 Review。Reviewer 预览更新，同 ID 项目覆盖与 scope 生效，其他项目不泄漏 |
 | B10 扩展 | Spec 先只澄清、再写稿，分别输入通过、要求复审、升级及无有效末行的回合 | 澄清不抢跑。写稿触发 Review，修改后须复审。两轮耗尽停在 max_rounds，升级后须人工恢复，通过不自动保存或开发 |
-| B11 扩展 | 人工 dispatch-phase，勾完 P1，经历返工、无修改、L2 拦截、重新触发、通过进入 P2，末阶段通过 | 复用主 PTY，勾完仍审查，每 Phase 三轮独立计数。回合末尾用 [TASK:review] 加下一行 [NEXT_CMD] 分别请求合法返工、提交及修改偏好，合法指令只注入一次，越权指令零注入且进入 escalated 并显示原因，未通过不推进，末阶段不自行提交或归档 |
+| B11 扩展 | 人工 dispatch-phase，勾完 P1，经历返工、无修改、L2 拦截、重新触发、经明确安排后通过进入 P2，末阶段通过 | 复用主 PTY，勾完仍审查，每 Phase 三轮独立计数。回合末尾用 [TASK:review] 加下一行 [NEXT_CMD] 分别请求合法返工、提交及修改偏好，合法指令只注入一次，越权指令零注入且进入 escalated 并显示原因，未通过不推进，末阶段不自行提交或归档 |
 | B12 新增 | 在等待 Review、升级及轮次耗尽时重启，重放同一已处理回合，送入过期会话事件 | 对照前后 workflow 快照、事件与终端注入次数，阶段、轮次、阻断原因可恢复，不重复推进或把旧事件算到新会话 |
 | B13 新增 | verify list、verify-context 和弹窗扫描根仓、嵌套仓、无 verify 目录、同名案例及链接目录，制造暂存、未暂存、未跟踪改动 | 以实际仓库去重并核对归属、标题、过滤和变更推荐集合。无关项目不误选。链接能力缺失单列环境限制 |
 | B14 扩展 | verify run 预览和启动，指定项目、案例及备注，试无效引用。UI 多选并行启动、切换、关闭 | --json 或 --print-prompt 只预览，不创建产物目录或进程。实际 CLI 启动核对 cwd、提示词及输出环境变量，工作台页签另查独立目录和 terminal.log 内容。无效项不误启动。切换保留屏幕，后台 waiting 聚合，关闭回切，主会话 ID 不变 |

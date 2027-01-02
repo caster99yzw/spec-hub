@@ -53,6 +53,55 @@ def _write_pref(
 
 
 class TestPreferencesAndReviewCli(unittest.TestCase):
+    def test_decisions_are_atomic_scoped_and_change_review_baseline(self):
+        from spec_hub.core import standards
+
+        with tempfile.TemporaryDirectory() as td:
+            svc = SpecService(resolve_paths(Path(td) / "data"))
+            svc.projects.register("one", td)
+            doc = svc.new_spec("example", project_name="one", title="Example", no_hooks=True)
+            store = svc.store
+
+            def propose(topic, evidence, rule):
+                return standards.suggest(store, doc, scope="coding", topic=topic, previous="以前",
+                                         evidence=evidence, rule=rule, exception="临时讨论")["id"]
+
+            def change(items):
+                standards.decide(store, standards.review(store)["version"], items)
+
+            first = propose("布局", "第一条", "合并入口")
+            second = propose("布局", "第二条", "保留入口")
+            batch = [dict(id=first, action="accept", local=False, rule="合并入口"),
+                     dict(id=second, action="accept", local=True, rule="保留入口")]
+            with self.assertRaises(ValueError):
+                change(batch)
+            self.assertEqual(standards.active(store, "one", "coding"), [])
+            with patch("spec_hub.core.review_snapshot.snapshot", return_value={"a": "original"}):
+                review_round(store, doc, "P1", 1, "compare")
+                change(batch[:1])
+                scope = review_round(store, doc, "P1", 2, "compare")
+                self.assertTrue(scope["rules_changed"] and scope["full_read"])
+                change(batch[1:])
+                self.assertEqual(standards.active(store, "one", "coding")[0]["rule"], "保留入口")
+                self.assertEqual(standards.active(store, "elsewhere", "coding")[0]["rule"], "合并入口")
+                self.assertEqual(propose("布局", "再遇到", "保留入口"), second)
+                changed = standards.suggest(store, doc, scope="coding", topic="布局", previous="以前",
+                                             evidence="新反例", rule="保留入口", exception="限移动设备")
+                self.assertEqual(changed["state"], "pending")
+                with self.assertRaisesRegex(ValueError, "明确选择"):
+                    change([dict(id=changed["id"], action="accept", rule="保留入口")])
+                change([dict(id=second, action="revoke")])
+                self.assertEqual(standards.active(store, "one", "coding")[0]["rule"], "合并入口")
+                self.assertTrue(review_round(store, doc, "P1", 3, "compare")["rules_changed"] is False)
+            third = propose("时间", "计时", "先记录")
+            fourth = propose("成本", "成本", "先估算")
+            change([dict(id=i, action="accept", local=True, rule=r) for i, r in
+                    ((third, "先记录"), (fourth, "先估算"))])
+            self.assertEqual(len(standards.active(store, "one", "coding")), 3)
+            svc.projects.remove("one")
+            svc.projects.register("one", td)
+            self.assertEqual([r["id"] for r in standards.active(store, "one", "coding")], [first])
+
     def test_inherited_empty_package_path_uses_current_preferences(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

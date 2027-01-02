@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from spec_hub.runtime.session import AgentSession
 
 from spec_hub.runtime.git import git, publish, target
+from spec_hub.core.delivery import archive_blocker, document_key
+from spec_hub.core.workflow_store import WorkflowStore
 from spec_hub.config import ASSETS_DIR
 from spec_hub.database import utc_now_iso
 
@@ -93,10 +95,23 @@ class ArchiveService:
         except sqlite3.IntegrityError as exc:
             raise RuntimeError("该项目已有归档任务运行中") from exc
 
-    def preview(self, slug):
-        spec = self.service.show_spec(slug)
+    def _checked(self, slug):
+        spec = self.service.sync_spec(slug, force=True, include_content=True)
         check_spec(spec)
-        dest = target(spec["project_root_path"])
+        state = WorkflowStore(self.store).get_state(spec["slug"])
+        blocker = archive_blocker(state)
+        if blocker:
+            raise RuntimeError(blocker)
+        return spec, document_key(spec["content"]), str(state.version)
+
+    def preview(self, slug, *, include_local=False):
+        spec, document, version = self._checked(slug)
+        try:
+            dest = target(spec["project_root_path"])
+        except RuntimeError as exc:
+            if not include_local:
+                raise
+            return {"target": None, "local_reason": str(exc)}
         with self.store.connect() as conn:
             row = conn.execute(
                 "SELECT data FROM archive_jobs WHERE project_id=? ORDER BY updated_at DESC LIMIT 1",
@@ -104,7 +119,7 @@ class ArchiveService:
             ).fetchone()
         last = json.loads(row[0]) if row else {}
         default = last.get("policy", "release") if last.get("target") == dest else "release"
-        return {"target": dest, "policy": default}
+        return {"target": dict(dest, document=document, workflow=version, repository=spec["project_root_path"]), "policy": default}
 
     def prompt(self, spec, job):
         with self.store.connect() as conn:
@@ -136,15 +151,16 @@ class ArchiveService:
 
     def start(self, slug, authorized, policy, hook_base_url):
         with self.lock:
-            spec = self.service.show_spec(slug)
-            check_spec(spec)
+            spec, document, version = self._checked(slug)
             root = spec["project_root_path"]
             current = target(root)
-            if authorized != current or policy not in ("release", "push"):
+            if authorized != dict(current, document=document, workflow=version, repository=root) or policy not in ("release", "push"):
                 raise RuntimeError("发布目标或策略已变化，请重新确认")
             job = self.jobs(spec["id"]).get(spec["id"])
             if job and job["state"] in ("reviewing", "publishing"):
                 raise RuntimeError("归档任务正在运行")
+            if job and job.get("document") not in (None, document) and job.get("commit"):
+                raise RuntimeError("文档已变化，请先核对已审核提交和远端结果")
             if job and (job["target"] != current or job["policy"] != policy):
                 raise RuntimeError("请使用原分支、远端和策略继续任务")
             if any(s["status"] in ("running", "waiting") for s in self.sessions.list_sessions_for_spec(slug)):
@@ -153,6 +169,7 @@ class ArchiveService:
                 job = dict(id=spec["id"], project_id=spec["project_id"], slug=slug,
                            base=git(root, "rev-parse", "HEAD"), policy=policy, target=current,
                            dirty=bool(git(root, "status", "--porcelain", "--untracked-files=all")))
+            job.update(document=document, workflow=version)
             if job.get("commit"):
                 self.dispatch(job)
                 return job
@@ -202,16 +219,23 @@ class ArchiveService:
 
     def finish(self, job):
         try:
-            spec = self.service.show_spec(job["slug"])
-            check_spec(spec)
-            archived = self.service.archive_spec(
-                job["slug"], publish=lambda: publish(spec["project_root_path"], job),
-            )
+            def deliver():
+                spec, document, version = self._checked(job["slug"])
+                if (document, version) != (job["document"], job["workflow"]):
+                    raise RuntimeError("文档或审查结果已变化，已停止发布")
+                result = publish(spec["project_root_path"], job)
+                job["remote_verified"] = True
+                self.save(job, "publishing")
+                return result
+
+            archived = self.service.archive_spec(job["slug"], publish=deliver)
             self.save(job, "done")
             self.after_publish(archived)
         except Exception as exc:
             if job["state"] != "done":
-                self.save(job, "paused", str(exc))
+                step = ("远端已核验，本地归档未完成" if job.get("remote_verified") else
+                        "已记录审核提交，远端结果待核对")
+                self.save(job, "paused", f"{step}。{exc}")
             else:
                 logging.getLogger(__name__).exception("Archive post-processing failed")
         finally:

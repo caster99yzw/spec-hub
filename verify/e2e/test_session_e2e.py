@@ -37,10 +37,13 @@ def test_real_conpty_multi_session_hooks_clear_and_verify_isolation(live_workben
             },
         ).status_code == 200
 
+        # Only an implementation terminal is eligible for reuse on phase dispatch.
+        client.post(f"/api/specs/{slug}/status", json={"status": "saved"}).raise_for_status()
         # 1. Start main ConPTY session
         main_sess = client.post(f"/api/specs/{slug}/session", json={}).json()
         main_sid = main_sess["session_id"]
         assert main_sess["status"] != "exited"
+        assert main_sess["mode"] == "implement"
 
         # 2. Hook state transitions + `/clear` must NOT mark live PTY as exited
         uuid_v1 = "aaaa1111-1111-1111-1111-111111111111"
@@ -79,6 +82,27 @@ def test_real_conpty_multi_session_hooks_clear_and_verify_isolation(live_workben
         sessions = client.get("/api/sessions").raise_for_status().json()
         current = next(tab for tab in sessions if tab["session_id"] == main_sid)
         assert current["transcript_path"] is None
+
+        # A late hook for an earlier submission must leave the next draft intact.
+        ws = live_workbench.base_url.replace("http://", "ws://") + "/ws/terminal/" + main_sid
+        with connect(ws, origin=live_workbench.base_url, proxy=None) as terminal:
+            terminal.send("rem earlier\r")
+            terminal.send("rem still_editing")
+            terminal.send('{"type":"ping"}')
+            _receive(terminal, "pong")
+            for event in ("UserPromptSubmit", "Stop"):
+                client.post(f"/api/sessions/{main_sid}/hook", json={
+                    "hook_event_name": event, "session_id": uuid_v2,
+                }).raise_for_status()
+            blocked = client.post(f"/api/specs/{slug}/dispatch-phase", json={"phase": "P1"})
+            assert blocked.status_code == 409 and "未提交输入" in blocked.text
+            terminal.send("\r")
+            terminal.send('{"type":"ping"}')
+            _receive(terminal, "pong")
+            for event in ("UserPromptSubmit", "Stop"):
+                client.post(f"/api/sessions/{main_sid}/hook", json={
+                    "hook_event_name": event, "session_id": uuid_v2,
+                }).raise_for_status()
 
         # dispatch-phase must reuse the same live PTY session rather than spawning a new one
         dispatched = client.post(

@@ -64,6 +64,8 @@ def publish(root, job):
             raise RuntimeError("发布标签格式应为 vX.Y.Z")
         tag_ref = "refs/tags/" + tag
         if not git(root, "tag", "--list", tag):
+            if job.get("remote_verified"):
+                raise RuntimeError("已核验的本地标签缺失，请人工核对")
             git(root, "tag", "-a", tag, "-m", f"{job['slug']} {tag}", head)
         if (git(root, "cat-file", "-t", tag_ref) != "tag"
                 or git(root, "rev-parse", tag_ref + "^{commit}") != head):
@@ -80,6 +82,8 @@ def publish(root, job):
     if existing.get(branch_ref) not in (None, job["base"], head):
         raise RuntimeError("远端分支与归档起点不一致，请核对未推送的提交或远端更新")
     if existing != refs:
+        if job.get("remote_verified"):
+            raise RuntimeError("已核验的远端结果发生变化，请人工核对")
         validate(root, job)
         git(root, "push", "--atomic", "--no-follow-tags", "origin",
             *(f"{oid}:{name}" for name, oid in refs.items()))

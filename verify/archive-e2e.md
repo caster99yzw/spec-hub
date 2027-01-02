@@ -4,6 +4,14 @@
 
 从仓根使用 Windows、Python 3.11+、dev 依赖和 Git。页面用例另需 Playwright Chromium、Edge 或 Chrome。按 [覆盖索引](e2e/coverage.md) 创建独立输出目录。每行可单选，参数化节点默认覆盖所有参数，可按收集清单追加 `[参数]`。同文件全部相关时用文件路径去掉双冒号及其后节点名，多选合并路径且去重。
 
+## 远端已一致时恢复本地归档
+
+使用隔离工作仓与本地裸仓中同一份现有提交模拟已同步状态。分别在移动文档和写入归档头时模拟文件占用，再用 SQLite 触发器拒绝归档记录写入，核对远端已核验的记录、源文件和普通归档拦截，重试后检查本地归档。此用例不验证真实推送。
+
+```powershell
+python -m pytest verify/e2e/test_archive_e2e.py::test_verified_remote_local_archive_retry -v
+```
+
 ## archive_local
 
 ```powershell

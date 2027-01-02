@@ -19,6 +19,7 @@ from typing import Any
 from spec_hub.core.workflow_prompts import (
     DEFAULT_MAX_ROUNDS,
     LESSON_WF_ID,
+    RECHECK_PREFIX,
     SPEC_WF_ID,
     build_review_kickstart_line,
 )
@@ -89,6 +90,14 @@ class WorkflowState:
     last_next_cmd: str = ""
     gate_reason: str = ""
     version: int = 0
+    review_cycle: int | None = None
+    review_dirty: bool = False
+    review_start: str = ""
+    resume_action: str = ""
+    checkpoint: str = ""
+    checks: list[dict] = field(default_factory=list)
+    progress: str = ""
+    scheduled: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -105,26 +114,51 @@ class WorkflowState:
             "last_next_cmd": self.last_next_cmd,
             "gate_reason": self.gate_reason,
             "version": self.version,
+            "review_cycle": self.review_cycle,
+            "review_dirty": self.review_dirty,
+            "review_start": self.review_start,
+            "resume_action": self.resume_action,
+            "checkpoint": self.checkpoint,
+            "checks": self.checks,
+            "progress": self.progress,
+            "scheduled": self.scheduled,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkflowState:
         kind = str(data.get("kind") or "spec").lower()
         status = str(data.get("status") or data.get("lifecycle") or "draft").lower()
+        version = int(data.get("version") or 0)
+        number = int(data.get("review_round") or 0)
+        cycle = data.get("review_cycle")
+        if cycle is None and number and version and data.get("task") in {"review", "max_rounds", "interrupted"}:
+            # Older snapshots spent one extra event on stopping after the last active round.
+            cycle = version - number - int(data["task"] != "review")
+        action = data.get("resume_action")
+        if not action and data.get("task") == "max_rounds":
+            command = data.get("last_next_cmd") or ""
+            action = "repair" if command and not command.startswith(RECHECK_PREFIX) else "recheck"
         return cls(
             slug=str(data.get("slug") or ""),
             kind=kind,
             status=status,
             wf=str(data.get("wf") or ""),
             task=str(data.get("task") or "pending"),
-            review_round=int(data.get("review_round") or 0),
+            review_round=number,
             max_rounds=int(data.get("max_rounds") or 0),
             last_turn_id=str(data.get("last_turn_id") or ""),
             last_verdict=str(data.get("last_verdict") or ""),
             last_message=str(data.get("last_message") or ""),
             last_next_cmd=str(data.get("last_next_cmd") or ""),
             gate_reason=str(data.get("gate_reason") or ""),
-            version=int(data.get("version") or 0),
+            version=version,
+            review_cycle=cycle,
+            review_dirty=bool(data.get("review_dirty")),
+            review_start=str(data.get("review_start") or ""),
+            resume_action=str(action or ""),
+            checkpoint=str(data.get("checkpoint") or ""),
+            checks=data.get("checks") or [], progress=data.get("progress") or "",
+            scheduled=data.get("scheduled") or {},
         )
 
 
@@ -179,6 +213,25 @@ def initial_workflow_state(
     )
 
 
+def merge_checks(existing, updates):
+    results = {(item["phase"], item["name"]): item for item in existing}
+    for item in updates:
+        key = item["phase"], item["name"]
+        previous = results.get(key)
+        if previous:
+            if previous["required"] and item["status"] == "不适用" and not previous.get("waived"):
+                continue
+            # Only a user decision can remove a previously recorded requirement.
+            item = {**previous, **item, "required": previous["required"] or item["required"]}
+        results[key] = item
+    return list(results.values())
+
+
+def gaps(checks):
+    return [c for c in checks if c["required"] and not c.get("waived")
+            and c["status"] in ("未验证", "失败")]
+
+
 def reduce_workflow(
     state: WorkflowState,
     event: WorkflowEvent,
@@ -186,6 +239,9 @@ def reduce_workflow(
     """Pure reducer: `(WorkflowState, WorkflowEvent) -> (next_WorkflowState, list[WorkflowEffect])`."""
     et = event.event_type
     p = event.payload or {}
+
+    if et in {"SpecDraftStarted", "LessonDistillStarted", "PhaseDispatched"}:
+        state = replace(state, review_cycle=None, review_dirty=False, review_start="", resume_action="", checkpoint="", scheduled={})
 
     if et == "SpecDraftStarted":
         max_r = int(p.get("max_rounds") or DEFAULT_MAX_ROUNDS["spec"])
@@ -244,7 +300,7 @@ def reduce_workflow(
                 max_rounds=max_r,
                 last_turn_id="",
                 last_verdict="",
-                last_message=f"{phase_id} 执行中",
+                last_message=f"{phase_id} 执行中", progress="", scheduled={},
                 last_next_cmd="",
                 gate_reason="",
                 version=state.version + 1,
@@ -256,6 +312,7 @@ def reduce_workflow(
         new_status = str(p.get("status") or p.get("lifecycle") or "").strip().lower()
         if not new_status or new_status == state.status:
             return state, []
+        state = replace(state, review_cycle=None, review_dirty=False, review_start="", resume_action="", checkpoint="", scheduled={})
         if new_status == "draft" and state.kind == "spec":
             return (
                 replace(
@@ -309,11 +366,85 @@ def reduce_workflow(
             [],
         )
 
+    if et == "PhaseScheduled":
+        if state.status != "in_progress" or state.task not in {"exec", "review"}:
+            return state, []
+        plan = p.get("plan") or {}
+        message = f"{state.wf} 通过后将执行 {plan['phase']}" if plan else "已撤回下一阶段安排"
+        return replace(state, scheduled=plan, last_message=message, version=state.version + 1), []
+
+    if et == "CheckDecision":
+        if state.task != "interrupted" or p.get("choice") not in {"wait", "waive"}:
+            return state, []
+        item = next((c for c in gaps(state.checks)
+                     if c["phase"] == state.wf and c["name"] == p["name"]), None)
+        if not item or (p["choice"] == "wait" and item.get("waiting")):
+            return state, []
+        waive = p["choice"] == "waive"
+        checks = [dict(c, waived=waive, waiting=not waive) if c is item else c for c in state.checks]
+        reason = "仍需补验：" + "、".join(c["name"] for c in gaps(checks)) if gaps(checks) else "范围已调整，请按新要求复核"
+        return replace(state, checks=checks, gate_reason=reason, last_message=reason,
+                       version=state.version + 1), []
+
+    if et == "AdvanceCancelled":
+        if state.task != "exec" or state.wf != p["phase_id"] or state.last_verdict != "passed":
+            return state, []
+        reason = "下一阶段未派发，请核对目标和主会话后手动启动"
+        return replace(state, wf=p["from_phase"], task="passed", scheduled={},
+                       review_round=p["from_round"], max_rounds=p["from_limit"],
+                       gate_reason=reason, last_message=reason, version=state.version + 1), []
+
+    if et == "DispatchUncertain":
+        if state.task != "exec":
+            return state, []
+        reason = "送达未知，请先核对主会话，确认未执行后再重试"
+        return replace(state, scheduled={}, last_message=reason, gate_reason=reason,
+                       last_verdict="uncertain", version=state.version + 1), []
+
+    if et == "WorkflowPaused":
+        if state.task not in {"exec", "review"} or not state.wf:
+            return state, []
+        reason = str(p.get("reason") or "已暂停，外部操作结果待核对")
+        return replace(state, task="interrupted", resume_action="verify" if p.get("uncertain") else "resume", scheduled={},
+                       checkpoint=p.get("checkpoint", ""), gate_reason=reason,
+                       last_message=reason, version=state.version + 1), []
+
+    if et == "PauseCheckpointRecorded":
+        if state.task != "interrupted" or not p.get("checkpoint"):
+            return state, []
+        return replace(state, checkpoint=p["checkpoint"], version=state.version + 1), []
+
+    if et == "WorkflowResumed":
+        action = p.get("action")
+        if state.task == "escalated":
+            if action != "repair":
+                return state, []
+            return reduce_workflow(state, WorkflowEvent("HumanPromptSubmitted"))
+        if state.task not in REARMABLE_TERMINAL_TASKS or action != (state.resume_action or "resume"):
+            return state, []
+        domain = _domain_for(state.kind, state.status)
+        if not domain or not state.wf:
+            return state, []
+        number, limit, cycle = state.review_round, state.max_rounds, state.review_cycle
+        if state.task == "max_rounds":
+            if action == "recheck":
+                number = limit = state.review_round + 1
+            elif action == "repair":
+                number, limit, cycle = 1, DEFAULT_MAX_ROUNDS[domain], state.version
+            else:
+                return state, []
+        return replace(state, task="review" if number else "exec", review_round=number,
+                       review_cycle=cycle, max_rounds=limit, last_verdict="", gate_reason=p.get("notice", ""),
+                       last_message=f"{state.wf} 已接续，先核对已有结果", resume_action="",
+                       review_start=state.review_start if action in {"resume", "verify"} else p.get("review_start", ""),
+                       checkpoint="", review_dirty=state.review_dirty and action in {"resume", "verify"},
+                       version=state.version + 1), []
+
     if et == "HumanPromptSubmitted":
         domain = _domain_for(state.kind, state.status)
         if domain is None or state.task not in REARMABLE_TERMINAL_TASKS:
             return state, []
-        max_r = state.max_rounds or DEFAULT_MAX_ROUNDS.get(domain, 3)
+        max_r = DEFAULT_MAX_ROUNDS[domain]
         wf_id = state.wf or (
             SPEC_WF_ID if domain == "spec" else (LESSON_WF_ID if domain == "lesson" else "")
         )
@@ -325,6 +456,7 @@ def reduce_workflow(
             wf=wf_id,
             task="exec",
             review_round=0,
+            review_cycle=None, review_dirty=False, review_start="", resume_action="", checkpoint="", scheduled={},
             max_rounds=max_r,
             last_verdict="",
             last_message=msg,
@@ -382,16 +514,42 @@ def reduce_workflow(
         phase_arg = eff_state.wf if domain == "coding" else None
         gate_note = ""
 
-        # 1) User manually interrupted -> terminal `interrupted`.
+        if domain == "coding":
+            eff_state = replace(eff_state, checks=merge_checks(eff_state.checks, p.get("checks", [])),
+                                progress=p.get("progress") or eff_state.progress)
+            missing = gaps(eff_state.checks)
+            reason = ""
+            if missing and verdict in {"passed", "review", "pending"}:
+                reason = "必验尚未通过：" + "、".join(c["name"] for c in missing)
+            elif verdict == "passed" and eff_state.task == "review" and p.get("incomplete") and not (mutated or eff_state.review_dirty):
+                reason = f"{eff_state.wf} 还有未完成的 TODO，请核对交付结果"
+            if reason and not interrupted:
+                return replace(eff_state, task="interrupted", resume_action="resume", scheduled={},
+                               last_turn_id=turn_id, last_message=reason, gate_reason=reason,
+                               review_dirty=eff_state.review_dirty or (mutated and eff_state.task == "review"),
+                               checkpoint=p.get("review_start", ""), version=state.version + 1), []
+
+        # Historical events used a save as a delivery signal. New turns require
+        # an explicit handoff and preserve the review baseline across questions.
+        if p.get("explicit_delivery") and not interrupted and verdict in ("", "pending"):
+            if eff_state.task == "review" or (not verdict and mutated) or domain == "lesson":
+                return replace(eff_state, last_turn_id=turn_id or eff_state.last_turn_id,
+                               review_dirty=eff_state.review_dirty or (mutated and eff_state.task == "review"),
+                               version=eff_state.version + 1), []
+
+        # A disconnect alone does not establish who stopped the work.
         if interrupted:
-            reason = "检测到用户手动中断"
+            reason = p.get("reason") or "连接或执行中断，结果待核对"
             msg = f"门禁停机：{reason}，已停止自动 Review"
             nxt = replace(
                 eff_state,
-                task="interrupted",
+                task="interrupted", scheduled={},
                 max_rounds=max_r,
                 last_turn_id=turn_id or eff_state.last_turn_id,
                 last_verdict="interrupted",
+                resume_action="resume",
+                checkpoint=p.get("checkpoint", ""),
+                review_dirty=eff_state.review_dirty or (mutated and eff_state.task == "review"),
                 last_message=msg,
                 last_next_cmd="",
                 gate_reason=reason,
@@ -415,14 +573,15 @@ def reduce_workflow(
 
         # 2) Explicit escalation always stops immediately (from exec or review).
         if verdict == "escalated":
-            reason = "Review 请求人工确认（[TASK:escalated]）"
+            reason = p.get("decision") or "Review 请求人工确认（[TASK:escalated]）"
             msg = f"门禁交还：{reason}"
             nxt = replace(
                 eff_state,
-                task="escalated",
+                task="escalated", scheduled={},
                 max_rounds=max_r,
                 last_turn_id=turn_id or eff_state.last_turn_id,
                 last_verdict="escalated",
+                review_dirty=eff_state.review_dirty or (mutated and eff_state.task == "review"),
                 last_message=msg,
                 last_next_cmd="",
                 gate_reason=reason,
@@ -446,7 +605,7 @@ def reduce_workflow(
 
         # Only a zero-edit review may pass. At the limit the normal budget gate stops the loop.
         if verdict == "passed" and eff_state.task == "review":
-            if mutated:
+            if mutated or eff_state.review_dirty:
                 verdict = "review"
                 gate_note = "门禁驳回自判（本轮修改过文件，强制进入下一轮复审）"
             else:
@@ -455,7 +614,7 @@ def reduce_workflow(
                 nxt = replace(
                     eff_state,
                     status=next_status,
-                    task="passed",
+                    task="passed", scheduled={}, progress="",
                     max_rounds=max_r,
                     last_turn_id=turn_id or eff_state.last_turn_id,
                     last_verdict="passed",
@@ -485,12 +644,16 @@ def reduce_workflow(
                     )
                 elif domain == "coding":
                     next_phase_id = str(p.get("next_phase_id") or "").strip().upper()
-                    if next_phase_id and next_phase_id != eff_state.wf:
+                    # Older events retain the phase already dispatched in their history.
+                    authorized = not p.get("explicit_delivery") or (
+                        eff_state.scheduled and p.get("authorization") == eff_state.scheduled
+                        and next_phase_id == eff_state.scheduled["phase"])
+                    if authorized and next_phase_id and next_phase_id != eff_state.wf:
                         next_max = DEFAULT_MAX_ROUNDS["coding"]
                         advance_msg = f"{eff_state.wf} Review 已通过，自动推进至 {next_phase_id}"
                         nxt = replace(
                             nxt,
-                            wf=next_phase_id,
+                            wf=next_phase_id, progress="", review_cycle=None, review_start="",
                             task="exec",
                             review_round=0,
                             max_rounds=next_max,
@@ -505,6 +668,9 @@ def reduce_workflow(
                                 {
                                     "slug": state.slug,
                                     "from_phase": eff_state.wf,
+                                    "from_round": eff_state.review_round,
+                                    "from_limit": eff_state.max_rounds,
+                                    "authorization": eff_state.scheduled,
                                     "phase_id": next_phase_id,
                                     "message": advance_msg,
                                 },
@@ -531,10 +697,12 @@ def reduce_workflow(
         #    a background command) and emitted no explicit review/passed verdict, stay in `exec`
         #    instead of prematurely injecting Review.
         if eff_state.task in ("exec", "pending"):
-            if domain in ("spec", "coding") and not mutated and verdict not in ("review", "passed"):
+            no_delivery = verdict == "pending" or (not mutated and verdict not in ("review", "passed"))
+            if domain in ("spec", "coding") and no_delivery:
                 wait_msg = (
                     "等待需求澄清与草稿落盘"
                     if domain == "spec"
+                    else f"{eff_state.wf} 尚未开始，请核对会话" if verdict == "pending"
                     else f"{eff_state.wf} 执行中（本轮未修改文件，未触发自动 Review）"
                 )
                 nxt = replace(
@@ -542,6 +710,7 @@ def reduce_workflow(
                     task="exec",
                     max_rounds=max_r,
                     last_turn_id=turn_id or eff_state.last_turn_id,
+                    last_verdict=verdict,
                     last_message=wait_msg,
                     version=eff_state.version + 1,
                 )
@@ -552,6 +721,9 @@ def reduce_workflow(
                 eff_state,
                 task="review",
                 review_round=next_round,
+                review_cycle=eff_state.version if next_round == 1 else eff_state.review_cycle,
+                review_dirty=False,
+                review_start=p.get("review_start", ""),
                 max_rounds=max_r,
                 last_turn_id=turn_id or eff_state.last_turn_id,
                 last_verdict="review",
@@ -603,7 +775,7 @@ def reduce_workflow(
                 msg = f"{block_reason}，已交还人工确认"
                 nxt = replace(
                     eff_state,
-                    task="escalated",
+                    task="escalated", scheduled={},
                     max_rounds=max_r,
                     last_turn_id=turn_id or eff_state.last_turn_id,
                     last_verdict="escalated",
@@ -631,13 +803,17 @@ def reduce_workflow(
 
             if eff_state.review_round >= max_r:
                 reason = f"自动 Review 已达 {max_r} 轮上限"
+                recheck = not safe_cmd or bool(gate_note) or safe_cmd.startswith(RECHECK_PREFIX)
+                if safe_cmd:
+                    reason += " · " + (safe_cmd if len(safe_cmd) <= 100 else safe_cmd[:97] + "...")
                 msg = f"门禁停机：{reason}，请人工介入"
                 nxt = replace(
                     eff_state,
-                    task="max_rounds",
+                    task="max_rounds", scheduled={},
                     max_rounds=max_r,
                     last_turn_id=turn_id or eff_state.last_turn_id,
                     last_verdict="max_rounds",
+                    resume_action="recheck" if recheck else "repair",
                     last_message=msg,
                     last_next_cmd=safe_cmd,
                     gate_reason=reason,
@@ -672,6 +848,9 @@ def reduce_workflow(
                 eff_state,
                 task="review",
                 review_round=next_round,
+                review_cycle=eff_state.version if next_round == 1 else eff_state.review_cycle,
+                review_dirty=False,
+                review_start=p.get("review_start", ""),
                 max_rounds=max_r,
                 last_turn_id=turn_id or eff_state.last_turn_id,
                 last_verdict="review",

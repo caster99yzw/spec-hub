@@ -85,7 +85,7 @@ def test_lesson_workflow_e2e_two_round_polish_promote_and_discard_empty(live_wor
                         "role": "assistant",
                         "content": [
                             {"type": "tool_use", "name": "Write", "input": {"file_path": f"{slug_ok}.md"}},
-                            {"type": "text", "text": "已完成初版教训提炼。"},
+                            {"type": "text", "text": "已完成初版教训提炼。\n[TASK:review]"},
                         ],
                     },
                 },
@@ -259,7 +259,7 @@ def test_lesson_groups_and_promotion_ui(live_workbench, browser):
                 json={
                     "hook_event_name": "Stop",
                     "session_id": "e2e-les-1",
-                    "last_assistant_message": "教训提炼完成。",
+                    "last_assistant_message": "教训提炼完成。\n[TASK:review]",
                 },
             )
             les_wf = client.get(f"/api/specs/{draft_lesson['slug']}/workflow").json()
@@ -322,6 +322,8 @@ def test_visible_distill_first_request_after_restart(start_workbench, agent_bin,
     with start_workbench("restart", restart=True, agent_bin=agent_bin) as hub, httpx.Client(
         base_url=hub.base_url
     ) as client:
+        for phase, index in (("P1", 1), ("P1", 2), ("P2", 1)):
+            cli(hub, "todo", "check", hub.spec_slug, phase, index)
         body = {"status": "done"} if action == "status" else {}
         client.post(f"{url}/{action}", json=body).raise_for_status()
         wait_for(lambda: client.get("/api/distiller/status").raise_for_status().json()["active_count"] == 0)

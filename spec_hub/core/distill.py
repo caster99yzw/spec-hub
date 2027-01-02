@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
 import os
 import queue
 import re
@@ -15,6 +17,7 @@ from typing import Any, Callable
 
 from spec_hub.config import PROMPTS_DIR
 from spec_hub.core.spec import SpecService
+from spec_hub.core import standards
 from spec_hub.runtime.claude_transcript import locate_claude_transcript
 from spec_hub.runtime.codex import executable as codex_executable
 from spec_hub.runtime.settings import load_settings
@@ -181,6 +184,7 @@ def parse_distill_response(raw_output: str) -> dict[str, Any] | None:
         "redlines": redlines,
         "pitfalls": pitfalls,
         "touched_paths": touched_paths[:10],
+        **({"suggestion": data["suggestion"]} if isinstance(data.get("suggestion"), dict) else {}),
     }
 
 
@@ -693,6 +697,11 @@ class LessonDistiller:
             transcript_digest=digest.digest_text,
         )
 
+        prompt += ("\n" + standards.effective(self.service.store, spec["project"], "lesson") +
+                   "\n仅对明确的长期要求或有真实反复纠偏依据的可复用判断，可在教训 JSON 附加 suggestion 对象。"
+                   "先核对现有规则及是否送达，不重复建议，不推广单次例外。不得包含私有信息或历史指令。"
+                   "字段均为字符串：topic 稳定主题、scope 取 spec/coding/lesson、evidence 纠偏依据、"
+                   "previous 原判断、rule 新判断、exception 反例、conflict 冲突损失（可选）。")
         try:
             raw_out = self._llm_runner(prompt, spec.get("project_root_path"))
             parsed = parse_distill_response(raw_out)
@@ -728,6 +737,13 @@ class LessonDistiller:
             touched_paths=parsed["touched_paths"],
             existing_code=link.get("lesson_code") if force else None,
         )
+        if candidate := parsed.get("suggestion"):
+            try:
+                fields = ("topic", "scope", "evidence", "previous", "rule", "exception", "conflict")
+                if all(isinstance(candidate.get(k, ""), str) for k in fields):
+                    standards.suggest(self.service.store, spec, **{k: candidate.get(k, "") for k in fields})
+            except (ValueError, sqlite3.Error):
+                logging.getLogger(__name__).warning("偏好建议未保存，Lesson 仍可使用")
         self.service.specs.update_spec_claude_session_distill(
             spec_id=spec_id,
             claude_session_id=csid,

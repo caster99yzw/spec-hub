@@ -281,6 +281,7 @@ class TestWorkbenchSessions(unittest.TestCase):
             assert client.post("/api/projects", json={"name": "clear-proj", "root_path": str(proj)}).status_code == 200
             assert client.post("/api/specs", json={"slug": "clear-spec", "project": "clear-proj", "title": "Clear 会话复用"}).status_code == 200
 
+            app.state.service.set_status("clear-spec", "in_progress")
             sess = client.post("/api/specs/clear-spec/session", json={"command": _shell_cmd()}).json()
             sid = sess["session_id"]
 
@@ -1036,6 +1037,7 @@ class TestWorkbenchSessions(unittest.TestCase):
                 assert r3[0]["claude_session_id"] == alpha_csid
                 assert r3[0]["resumed"] is True
 
+                client3.post("/api/specs/vr-spec/todos/P1/1", json={"checked": True}).raise_for_status()
                 # Archiving the spec clears resumable verify sessions permanently
                 assert client3.post("/api/specs/vr-spec/archive", json={}).status_code == 200
                 assert client3.get("/api/specs/vr-spec").json()["resumable_verify_count"] == 0

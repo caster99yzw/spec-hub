@@ -37,6 +37,9 @@ class _FakeSession:
         self.initial_input = initial_input
         self.append_system_prompt = append_system_prompt
         self.status = "running"
+        self.input_revision = 0
+        self.prompt_submit_count = 0
+        self.pending_input = False
         self.is_side_tab = False
         self.has_active_subagents = False
         self.claude_session_id = f"cs-{session_id}"
@@ -212,17 +215,21 @@ class TestIntakeDaemon(unittest.TestCase):
             hooked_slugs = set(claimed_log.read_text(encoding="utf-8").splitlines())
             self.assertIn(a1_slug, hooked_slugs)
 
-            # Simulate S1 exec finished (draft written -> mutated=True) -> review round 1 -> passed.
+            # A completed turn has handed the terminal back before review dispatch.
+            a1_sess.status = "idle"
             # Must stay in `draft` (never auto-crossing into `in_progress` / coding).
             engine.dispatch_event(
                 a1_slug,
-                WorkflowEvent("AgentTurnFinished", {"turn_id": "t1", "verdict": "", "mutated": True}),
+                WorkflowEvent("AgentTurnFinished", {"turn_id": "t1", "verdict": "review", "mutated": True,
+                                                    "explicit_delivery": True}),
                 kind="spec",
                 status="draft",
                 session=a1_sess,
             )
             st_mid = workflow.get_state(a1_slug)
             self.assertEqual(st_mid.task, "review")
+            self.assertEqual(sessions.submitted[-1][0], a1_sess.session_id)
+            self.assertIn("review prompt spec", sessions.submitted[-1][1])
 
             engine.dispatch_event(
                 a1_slug,

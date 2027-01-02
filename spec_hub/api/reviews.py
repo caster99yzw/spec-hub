@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -7,6 +8,7 @@ from pydantic import BaseModel
 from spec_hub.api import _request_hook_base
 from spec_hub.api.diff import _compute_repo_files_git_diffs
 from spec_hub.config import PROMPTS_DIR, get_repo_root
+from spec_hub.core import standards
 from spec_hub.core.preferences import load_preferences
 from spec_hub.core.review import describe_prompt_asset, render_reviewer_profile_prompt
 from spec_hub.runtime.settings import Profile
@@ -16,6 +18,19 @@ if TYPE_CHECKING:
 
 
 REVIEWER_PROFILE_SLUG = "__reviewer_profile__"
+
+
+class Decision(BaseModel):
+    id: int
+    action: str
+    rule: str = ""
+    local: bool | None = None
+    exception: str | None = None
+
+
+class Decisions(BaseModel):
+    version: str
+    decisions: list[Decision]
 
 
 class StartReviewerSessionReq(BaseModel):
@@ -89,6 +104,23 @@ def register(app: FastAPI, services: "Services") -> None:
         assets.extend(exec_prompt_assets)
         return assets
 
+    @app.get("/api/reviewer/decisions")
+    def review_decisions():
+        try:
+            return standards.review(service.store)
+        except (ValueError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, "无法读取建议或现有偏好，请检查配置后重新加载。") from exc
+
+    @app.post("/api/reviewer/decisions")
+    def decide(req: Decisions):
+        try:
+            standards.decide(service.store, req.version, [d.model_dump(exclude_none=True) for d in req.decisions])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (sqlite3.Error, OSError) as exc:
+            raise HTTPException(503, "更新失败，原偏好未改变。检查数据目录权限后重试。") from exc
+        return {"ok": True}
+
     @app.get("/api/reviewer/profile")
     def get_reviewer_profile():
         repo_root = get_repo_root()
@@ -101,6 +133,7 @@ def register(app: FastAPI, services: "Services") -> None:
             "preferences_dir": str(cfg.preferences_dir),
             "prompts_dir": str(PROMPTS_DIR.resolve()),
             "assets": assets,
+            "suggestions": standards.counts(service.store),
             "session": sess.to_summary() if sess else None,
             "saved_claude_session_id": sessions.bindings.get_saved_reviewer_session_id(),
         }

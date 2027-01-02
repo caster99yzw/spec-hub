@@ -171,6 +171,9 @@ class TestDistiller(unittest.TestCase):
                         "redlines": "- 新增列的 CREATE INDEX 必须位于 ALTER TABLE 之后",
                         "pitfalls": "- 放在 SCHEMA_SQL 顶部会导致老库启动直接崩溃",
                         "touched_paths": ["spec_hub/database.py"],
+                        "suggestion": dict(topic="升级", scope="coding", previous="只验新库",
+                                           evidence="旧库两次启动失败", rule="同时验证升级",
+                                           exception="无持久化"),
                     },
                     ensure_ascii=False,
                 )
@@ -191,6 +194,9 @@ class TestDistiller(unittest.TestCase):
             assert links["uuid-good"]["distill_status"] == "done"
             assert links["uuid-good"]["lesson_code"] == "LESSON-001"
 
+            from spec_hub.core import standards
+            assert len(standards.pending_ids(svc.store, spec)) == 1
+            assert not standards.active(svc.store, "demo", "coding")
             # Idempotency: calling distill_session again without force does not re-run LLM
             res_again = distiller.distill_session(spec["id"], "uuid-good", force=False)
             assert res_again["idempotent"] is True

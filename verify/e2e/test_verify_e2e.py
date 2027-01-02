@@ -153,6 +153,8 @@ def test_upgrade_and_restore_once(start_workbench, browser, agent_bin):
 def test_finished_spec_skips_restore(start_workbench, archive):
     with start_workbench("f") as hub, httpx.Client(base_url=hub.base_url) as client:
         _open(hub, client, "alpha-app", "ui-smoke", "f")
+    for phase, index in (("P1", 1), ("P1", 2), ("P2", 1)):
+        cli(hub, "todo", "check", hub.spec_slug, phase, index)
     cli(hub, "status", hub.spec_slug, "done")
     if archive:
         cli(hub, "archive", hub.spec_slug)
@@ -243,7 +245,12 @@ def test_same_case_across_repos_survives_restart(start_workbench, agent_bin):
             probe = hub.data_dir / (tab["session_id"] + ".probe")
             wait_for(lambda: probe.exists() and probe.stat().st_size)
             args = json.loads(probe.read_text(encoding="utf-8-sig"))["args"]
-            assert preview["prompt"].replace(preview["output_dir"], tab["output_dir"]) in args
+            assert args.count("--append-system-prompt") == 1
+            prompt = args[args.index("--append-system-prompt") + 1]
+            lookup = f"每次相关判断前先运行 spechub pref context {hub.spec_slug} --scope coding"
+            body, context = prompt.split("\n" + lookup)
+            assert body == preview["prompt"].replace(preview["output_dir"], tab["output_dir"])
+            assert context.endswith("当前无已确认的 Reviewer 补充项，旧会话内的补充项不再适用。")
             record_transcript(hub, client, tab, tab["claude_session_id"])
             log = Path(tab["terminal_log_path"])
             wait_for(lambda: log.exists() and log.stat().st_size)

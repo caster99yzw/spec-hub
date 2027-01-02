@@ -110,7 +110,9 @@ def _apply_environment(monkeypatch, env):
 
 @pytest.fixture(autouse=True)
 def isolate_environment(workbench_output_dir, monkeypatch):
+    browser_install_root = os.environ.get("LOCALAPPDATA")
     _apply_environment(monkeypatch, isolated_env(workbench_output_dir))
+    return browser_install_root
 
 
 def _seed_repos(alpha_root, beta_root, unrelated_root):
@@ -305,14 +307,15 @@ def live_workbench(workbench_output_dir):
         yield instance
 
 
-@pytest.fixture(scope="session")
-def playwright_driver(output_root):
-    """Resolve installed browsers without passing the caller's credentials to Node."""
+@pytest.fixture
+def playwright_driver(workbench_output_dir, isolate_environment):
+    """Stop Playwright's sync loop before the next test can start its own asyncio runner."""
     from playwright.sync_api import sync_playwright
 
-    env = isolated_env(output_root)
-    if "LOCALAPPDATA" in os.environ:
-        env["LOCALAPPDATA"] = os.environ["LOCALAPPDATA"]
+    env = isolated_env(workbench_output_dir)
+    # Only the driver needs the installed browser path. Chromium keeps the isolated profile.
+    if isolate_environment:
+        env["LOCALAPPDATA"] = isolate_environment
     with pytest.MonkeyPatch.context() as patch:
         _apply_environment(patch, env)
         driver = sync_playwright().start()

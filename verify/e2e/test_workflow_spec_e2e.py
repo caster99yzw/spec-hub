@@ -3,7 +3,7 @@
 Verifies the full Spec domain (`S1`) automation contract:
 1. Clarifying turn without file mutations stays in `exec` (never prematurely triggers Spec Review).
 2. Draft mutation (`Write`/`Edit`) triggers Review round 1/2.
-3. `[TASK:escalated]` stops cleanly; a subsequent human `UserPromptSubmit` re-arms `S1/exec`.
+3. `[TASK:escalated]` stops cleanly; explicit `继续整改` re-arms `S1/exec`.
 4. L1 edit during Review round 1/2 enforces round 2/2 independent verification; zero-edit `[TASK:passed]` completes `S1/passed`.
 5. Lifecycle transition (`saved` / `in_progress`) clears stale draft-stage gate metadata.
 """
@@ -98,7 +98,7 @@ def test_spec_workflow_e2e_no_premature_review_escalation_rearm_and_pass(live_wo
                         "role": "assistant",
                         "content": [
                             {"type": "tool_use", "name": "Write", "input": {"file_path": "e2e-wf-spec.md"}},
-                            {"type": "text", "text": "已完成初稿落盘。"},
+                            {"type": "text", "text": "已完成初稿落盘。\n[TASK:review]"},
                         ],
                     },
                 },
@@ -130,22 +130,14 @@ def test_spec_workflow_e2e_no_premature_review_escalation_rearm_and_pass(live_wo
         wf = _wait_workflow(client, slug, expected_task="escalated")
         assert "escalated" in wf["gate_reason"]
 
-        # 4. Human replies in terminal -> UserPromptSubmit re-arms workflow back to S1/exec
-        #    (wait briefly so delayed auto-inject from step 2 finishes first, then send human prompt)
-        time.sleep(0.35)
-        client.post(
-            f"/api/sessions/{sid}/hook",
-            json={"hook_event_name": "UserPromptSubmit", "session_id": "csid-spec-e2e"},
-        )
-        # Send one more in case the first consumed the auto-inject counter from step 2
-        wf_cur = client.get(f"/api/specs/{slug}/workflow").json()
-        if wf_cur["task"] == "escalated":
-            client.post(
-                f"/api/sessions/{sid}/hook",
-                json={"hook_event_name": "UserPromptSubmit", "session_id": "csid-spec-e2e"},
-            )
-        wf = _wait_workflow(client, slug, expected_task="exec", expected_round=0)
-        assert wf["gate_reason"] == ""
+        # A question cannot renew authorization. Explicit correction starts a new group.
+        for prompt, expected in (("做到哪里了？", "escalated"), ("继续整改", "exec")):
+            client.post(f"/api/sessions/{sid}/hook", json={
+                "hook_event_name": "UserPromptSubmit", "session_id": "csid-spec-e2e", "prompt": prompt,
+            }).raise_for_status()
+            assert client.get(f"/api/specs/{slug}/workflow").json()["task"] == expected
+        resumed = client.get(f"/api/specs/{slug}/workflow").json()
+        assert resumed["review_round"] == 0 and not resumed["gate_reason"]
 
         # 5. Revised draft -> Review 1/2 -> L1 edit forces Review 2/2 -> zero-edit [TASK:passed] -> S1/passed
         _write_transcript(
@@ -159,7 +151,7 @@ def test_spec_workflow_e2e_no_premature_review_escalation_rearm_and_pass(live_wo
                         "role": "assistant",
                         "content": [
                             {"type": "tool_use", "name": "Edit", "input": {"file_path": "e2e-wf-spec.md"}},
-                            {"type": "text", "text": "已按精简方案修订草稿。"},
+                            {"type": "text", "text": "已按精简方案修订草稿。\n[TASK:review]"},
                         ],
                     },
                 },
@@ -278,7 +270,7 @@ def test_draft_review_budget_ui(live_workbench, browser):
                             "role": "assistant",
                             "content": [
                                 {"type": "tool_use", "name": "Write", "input": {"file_path": "e2e-draft-state.md"}},
-                                {"type": "text", "text": "草稿初版。"},
+                                {"type": "text", "text": "草稿初版。\n[TASK:review]"},
                             ],
                         },
                     },
@@ -297,7 +289,7 @@ def test_draft_review_budget_ui(live_workbench, browser):
                     {
                         "type": "assistant",
                         "uuid": "e2e-d2",
-                        "message": {"role": "assistant", "content": "继续修订。"},
+                        "message": {"role": "assistant", "content": "继续修订。\n[TASK:review]"},
                     },
                     ensure_ascii=False,
                 )
@@ -316,7 +308,7 @@ def test_draft_review_budget_ui(live_workbench, browser):
                     {
                         "type": "assistant",
                         "uuid": "e2e-d3",
-                        "message": {"role": "assistant", "content": "仍有分歧。"},
+                        "message": {"role": "assistant", "content": "仍有分歧。\n[TASK:review]"},
                     },
                     ensure_ascii=False,
                 )
@@ -333,3 +325,90 @@ def test_draft_review_budget_ui(live_workbench, browser):
             '#phases-stepper .feedback-banner[data-wf="S1"][data-task="max_rounds"]',
             timeout=6_000,
         )
+
+
+def test_missing_recovery_case_recheck(probe_workbench):
+    """Use an exact fixture comparison as the offline reviewer, never a production language heuristic."""
+    from chain_checks import hook, inputs, log, wait_for, workflow
+    from workbench_checks import cli
+
+    hub = probe_workbench
+    slug = "recovery"
+    rule = "压缩重复背景，逐项保留已确认场景的条件与结果"
+    proposal = cli(hub, "pref", "suggest", hub.spec_slug, "--topic", "完整落盘", "--scope", "spec",
+                   "--previous", "只写摘要", "--rule", rule, "--exception", "临时摘要",
+                   "--evidence", "甲项目两次漏项")
+    cli(hub, "new", slug, "--project", "unrelated-proj")
+    url = "/api/specs/" + slug
+    cases = ["断网时保留草稿", "授权过期时重新登录", "冲突时显示双方差异",
+             "误关窗口时恢复进度", "主动暂停时保持停止"]
+    with httpx.Client(base_url=hub.base_url, timeout=15) as client:
+        decisions = "/api/reviewer/decisions"
+        version = client.get(decisions).raise_for_status().json()["version"]
+        client.post(decisions, json={"version": version, "decisions": [
+            {"id": proposal["id"], "action": "accept", "rule": rule, "local": False}
+        ]}).raise_for_status()
+        path = Path(client.get(url).raise_for_status().json()["file_path"])
+        sid = client.post(url + "/session", json={}).raise_for_status().json()["session_id"]
+        hook(hub, client, sid, "SessionStart").raise_for_status()
+        transcript = hub.output_dir / "discussion.jsonl"
+        records = [{"type": "user", "uuid": "confirmed", "message": {
+            "role": "user", "content": "已确认：\n" + "\n".join(cases)}}]
+
+        def respond(name, message, edited=False):
+            blocks = [{"type": "text", "text": message}]
+            if edited:
+                blocks.insert(0, {"type": "tool_use", "name": "Edit", "input": {"file_path": str(path)}})
+            records.append({"type": "assistant", "uuid": name, "message": {"role": "assistant", "content": blocks}})
+            _write_transcript(transcript, records)
+            hook(hub, client, sid, transcript_path=str(transcript), last_assistant_message=message).raise_for_status()
+
+        def request(text):
+            records.append({"type": "user", "uuid": "user-" + str(len(records)),
+                            "message": {"role": "user", "content": text}})
+            response = hook(hub, client, sid, "UserPromptSubmit", prompt=text).raise_for_status().json()
+            context = response["hook_output"]["hookSpecificOutput"]["additionalContext"]
+            assert rule in context and "甲项目两次漏项" not in context
+
+        def review(number):
+            command = "spechub review prompt spec " + slug
+            def dispatched():
+                lines = [line for line in inputs(hub, sid) if command in line]
+                return lines if len(lines) >= number else None
+
+            lines = wait_for(dispatched)
+            assert len(lines) == number
+            request(lines[-1])
+            report = cli(hub, "review", "prompt", "spec", slug)
+            assert report["scope"]["round"] == number
+            assert rule in report["prompt"] and "甲项目两次漏项" not in report["prompt"]
+            original = json.loads(transcript.read_text(encoding="utf-8").splitlines()[0])
+            confirmed = original["message"]["content"].splitlines()[1:]
+            draft = client.get(url).raise_for_status().json()["content"]
+            assert draft == path.read_text(encoding="utf-8")
+            missing = [case for case in confirmed if case not in draft.splitlines()]
+            log(hub, review=number, missing=missing, scope=report["scope"])
+            return missing, report["scope"]
+
+        request("简洁地整理一下")
+        with path.open("a", encoding="utf-8") as file:
+            file.write("\n## 恢复行为\n" + "\n".join(cases[:-1]) + "\n")
+        respond("delivery", "初稿已写入\n[TASK:review]", edited=True)
+        missing, first = review(1)
+        assert first["full_read"] and missing == [cases[-1]]
+        with path.open("a", encoding="utf-8") as file:
+            file.write(missing[0] + "\n")
+        respond("repair", "补回遗漏场景\n[TASK:review]\n[NEXT_CMD] 仅复核：核对" + missing[0], edited=True)
+        assert workflow(hub, client, slug)["task"] == "review"
+        remaining, second = review(2)
+        assert not remaining and missing[0] in second["issues"] and "/@spec" in second["changed"]
+        completed = path.read_bytes()
+        respond("recheck", "[TASK:passed]")
+        state = workflow(hub, client, slug)
+        assert (state["task"], state["review_round"], state["status"]) == ("passed", 2, "draft")
+        request("这次只给我一段会前摘要")
+        respond("summary", "五种恢复情况已确认，主动暂停后保持停止。")
+        assert path.read_bytes() == completed
+        items = client.get(decisions).raise_for_status().json()["items"]
+        assert [(r["id"], r["state"]) for r in items] == [(proposal["id"], "active")]
+        assert workflow(hub, client, slug)["task"] == "passed"

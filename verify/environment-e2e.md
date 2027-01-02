@@ -6,6 +6,8 @@
 
 ## B23 本地 Agent 集成
 
+仅核对本地 CLI 与工作台的交互。禁止在验收中登录 Claude Code 或 Codex、检查个人账号权限或调用在线模型。
+
 运行下方 agents 用例。空 PATH 覆盖缺失诊断，其他用例需要本机 Codex CLI，终端链还需要浏览器。使用 Git 仓外临时项目、独立 CODEX_HOME 和回环服务，不传入个人凭据。检查 native.jsonl 中的版本、两次 app-server 目录结果、模拟 400 错误、线程 ID、回合和 Lesson 来源，并核对 terminal.png。终端链使用替代目录和本地 SSE 响应，检查三轮对话后恢复同一线程并新增一个回合。
 
 原生审批用例只检查提示与输入，不批准工具执行。Claude Code 需在 PATH 中提供 Windows 原生 claude.exe。使用仓外临时项目、独立用户目录和本机模拟响应。抽查两套截图，留意 CLI 自带底色与工作台前景色组合。

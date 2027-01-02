@@ -7,7 +7,7 @@ from playwright.sync_api import expect
 
 from spec_hub.core.spec import SpecService
 from spec_hub.config import resolve_paths
-from chain_checks import plugin
+from chain_checks import hook, inputs, plugin, turn, wait_for, workflow
 from workbench_checks import cli, workbench_page
 
 
@@ -107,8 +107,9 @@ def test_search_catalog_and_restart(start_workbench, browser):
             expect(page.locator(".spec-card")).to_have_count(0)
 
 
-def test_todo_status_and_archive(live_workbench, browser):
-    hub = live_workbench
+def test_todo_status_and_archive(probe_workbench, browser):
+    hub = probe_workbench
+    (hub.data_dir / "phase-ready").touch()
     doc = cli(hub, "new", "gates", "--project", "alpha-app")
     path = Path(doc["file_path"])
     def check_status(expected):
@@ -163,6 +164,16 @@ def test_todo_status_and_archive(live_workbench, browser):
             page.click("#btn-toggle-doc")
         page.click("#btn-doc-raw")
         expect(page.locator("#doc-raw")).to_contain_text("[x]")
+    assert "尚未通过阶段审查" in cli(hub, "status", "gates", "done", error=True)["error"]
+    check_status("in_progress")
+    with httpx.Client(base_url=hub.base_url) as client:
+        sid = client.get("/api/specs/gates").raise_for_status().json()["session"]["session_id"]
+        wait_for(lambda: inputs(hub, sid))
+        hook(hub, client, sid, "SessionStart").raise_for_status()
+        turn(hub, client, sid, "delivery", "[TASK:review]").raise_for_status()
+        wait_for(lambda: len(inputs(hub, sid)) >= 2)
+        turn(hub, client, sid, "clean", "[TASK:passed]").raise_for_status()
+        assert workflow(hub, client, "gates")["task"] == "passed"
     cli(hub, "status", "gates", "done")
     check_status("done")
     assert path.is_file() and "done" in path.read_text(encoding="utf-8")

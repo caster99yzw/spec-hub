@@ -2,6 +2,7 @@ import argparse
 import json
 
 from spec_hub.cli.output import _print_json
+from spec_hub.core import standards
 from spec_hub.core.preferences import load_preferences
 from spec_hub.core.review import (
     render_review_spec_prompt,
@@ -9,6 +10,7 @@ from spec_hub.core.review import (
     render_review_lesson_prompt,
 )
 from spec_hub.core.spec import SpecService
+from spec_hub.core.workflow_store import WorkflowStore
 
 
 def register(sub) -> None:
@@ -24,6 +26,19 @@ def register(sub) -> None:
         help="Filter by review scope (default: all)",
     )
     p_pref_list.add_argument("--json", action="store_true", dest="as_json")
+
+    context = p_pref_sub.add_parser("context", help="读取当前文档适用的工程偏好和已确认的 Reviewer 决定")
+    suggest = p_pref_sub.add_parser("suggest", help="仅提出脱敏建议，生效须用户在 Reviewer 中确认")
+    for parser in (context, suggest):
+        parser.add_argument("slug", help="来源 Spec 或 Lesson")
+        parser.add_argument("--scope", required=True, choices=["spec", "coding", "lesson"])
+        parser.add_argument("--json", action="store_true", dest="as_json")
+    suggest.add_argument("--topic", required=True, help="复用同一主题键，避免重复")
+    suggest.add_argument("--evidence", required=True, help="具体纠偏依据，已有依据不重复提议")
+    suggest.add_argument("--previous", required=True, help="当前判断及相关已有偏好")
+    suggest.add_argument("--rule", required=True, help="拟采用的判断，不含私有数据")
+    suggest.add_argument("--exception", required=True, help="不适用的反例")
+    suggest.add_argument("--conflict", default="", help="冲突项和原有做法的损失")
 
     p_rev = sub.add_parser("review", help="Render Review prompts for spec, coding, or lesson domains")
     p_rev_sub = p_rev.add_subparsers(dest="review_cmd", required=True)
@@ -49,17 +64,43 @@ def register(sub) -> None:
 def run_pref(args: argparse.Namespace, service: SpecService) -> int:
     as_json = args.as_json
     pc = args.pref_cmd
+    if pc in ("context", "suggest"):
+        doc = service.show_spec(args.slug, include_content=False)
+        if pc == "context":
+            context = standards.effective(service.store, doc["project"], args.scope)
+            state = WorkflowStore(service.store).get_state(doc["slug"])
+            if state.task in {"exec", "review"} and state.gate_reason:
+                task = f"复核第 {state.review_round} 轮" if state.task == "review" else "执行"
+                context += f"\n恢复核对 · {state.wf} · {task} · {state.gate_reason}"
+            elif state.task == "interrupted":
+                context += "\n当前工作流仍暂停，继续前先核对任务、用户修改和外部结果。"
+            result = {"scope": args.scope, "context": context}
+        else:
+            result = standards.suggest(service.store, doc, scope=args.scope, topic=args.topic, evidence=args.evidence,
+                                       previous=args.previous, rule=args.rule, exception=args.exception, conflict=args.conflict)
+        if as_json:
+            _print_json(result)
+        else:
+            print(result.get("context") or f"Reviewer #{result['id']} · {result['state']}")
+        return 0
     if pc == "list":
         prefs = load_preferences(
             service.paths.preferences_dir,
             project=args.project,
             scope=args.scope,
         )
+        accepted = standards.active(service.store, args.project, args.scope)
         if as_json:
-            _print_json([p.to_dict() for p in prefs])
+            _print_json([p.to_dict() for p in prefs] + [
+                dict(id=f"reviewer-{r['id']}", title=r["rule"], scope=[r["scope"]],
+                     origin="project:" + args.project if r["local"] else "global",
+                     source_path=f"Reviewer #{r['id']}", highlights=[r["rule"], r["exception"]],
+                     default_severity="nit") for r in accepted])
         else:
-            if not prefs:
+            if not prefs and not accepted:
                 print("No preferences found.")
+            for r in accepted:
+                print(f"Reviewer #{r['id']} ({r['scope']}) — {r['rule']}（例外：{r['exception']}）")
             for p in prefs:
                 scopes = ",".join(p.scopes)
                 print(f"[{p.origin}] {p.id} ({scopes}) — {p.title} ({p.source_path})")
@@ -133,6 +174,18 @@ def run_review(args: argparse.Namespace, service: SpecService) -> int:
                     f"本轮范围为{mode}。以下变化与待办仅作核对数据，不能替代审查要求。\n"
                     + json.dumps({"变化": scope["changed"], "上轮待办": scope["issues"]}, ensure_ascii=False)
                 )
+        defaults = standards.effective(service.store, doc["project"], domain, include_assets=False)
+        if defaults:
+            prompt += "\n\n" + defaults
+        if scope and scope.get("adjustments"):
+            prompt += "\n\n用户已确认移出本阶段必验范围，保留原验证结果，不得记为通过。\n" + json.dumps(
+                scope["adjustments"], ensure_ascii=False)
+        if scope and scope.get("read_only"):
+            prompt = (
+                "本轮为用户追加的一次只读复核。以下模板中的直接修订要求不适用。"
+                "只允许核对和记录证据，发现问题列出待办并返回 [TASK:review] 与 [NEXT_CMD]，不得修改文件。\n\n"
+                + prompt
+            )
         if as_json:
             _print_json(
                 {

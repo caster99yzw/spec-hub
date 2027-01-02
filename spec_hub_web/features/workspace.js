@@ -1,4 +1,4 @@
-import { updateLocateButton } from "./workflow.js?v=62";
+import { updateLocateButton } from "./workflow.js?v=72";
 import {
   state,
   getSpecSessions,
@@ -7,21 +7,21 @@ import {
   upsertSpecSession,
   getActiveTabForSpec,
   listen,
-} from "../core/state.js?v=62";
-import { showBanner } from "../core/ui.js?v=62";
-import { api, readLatest, restoreOnce } from "../core/http.js?v=62";
+} from "../core/state.js?v=72";
+import { showBanner } from "../core/ui.js?v=72";
+import { api, readLatest, restoreOnce } from "../core/http.js?v=72";
 import {
   estimateTerminalDims,
   scheduleFitTerminal,
   fitTerminal,
   detachTerminal,
   attachTerminal,
-} from "./terminal.js?v=62";
-import { loadSpecs, renderSpecGroups } from "./specs.js?v=62";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=62";
-import { renderTerminalTabs } from "./tabs.js?v=62";
-import { closeVerifyModal, restoreVerifySessionsForSpec } from "./verify.js?v=62";
-import { reviewerProfile, renderReviewerTerminalTabs, ensureReviewerSession } from "./reviewer.js?v=62";
+} from "./terminal.js?v=72";
+import { loadSpecs, renderSpecGroups } from "./specs.js?v=72";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=72";
+import { renderTerminalTabs } from "./tabs.js?v=72";
+import { closeVerifyModal, restoreVerifySessionsForSpec } from "./verify.js?v=72";
+import { reviewerProfile, renderReviewerTerminalTabs, ensureReviewerSession } from "./reviewer.js?v=72";
 
 export function applyPaneVisibility({ showAgent, showDoc }) {
   // Always keep at least one pane visible
@@ -144,6 +144,7 @@ export async function selectSpec(slug, createdSession = null) {
   if (reviewerBtn) reviewerBtn.classList.remove("active");
   const assetSelect = document.getElementById("reviewer-asset-select");
   if (assetSelect) assetSelect.classList.add("hidden");
+  document.getElementById("review-decisions").classList.add("hidden");
 
   state.selectedSlug = slug;
   let sp;
@@ -185,7 +186,10 @@ async function restoreSessions(sp, current) {
           renderTerminalTabs();
           applyPaneVisibility({ showAgent: true, showDoc: isDraft || isLesson });
           attachTerminal(sess.session_id);
-          restoredMain = isDraft || isLesson ? !!sess.resumed : true;
+          restoredMain = !!sess.resumed;
+          if (!restoredMain && sp.status === "in_progress") {
+            showBanner("原会话未恢复，已保留文档与阶段进度。请核对新终端后再执行。", "warn");
+          }
         }
       } catch (err) {
         if (!current()) return;
@@ -216,7 +220,7 @@ async function restoreSessions(sp, current) {
       );
     } else if (restoredMain) {
       showBanner(
-        sp.status === "draft"
+        sp.session?.mode === "create"
           ? `已自动恢复 ${sp.code} 的草稿会话`
           : `已自动恢复 ${sp.code} 的 Agent 会话`,
         "info"

@@ -979,6 +979,23 @@ html, body {
 
 
 /* Agent preferences and thread composer */
+#preference-decisions { margin: auto; width: min(660px, 94vw); max-height: 88vh; overflow: auto;
+  border: 1px solid var(--border-subtle); border-radius: 14px; color: var(--text-1); background: var(--bg-2); }
+#preference-decisions::backdrop { background: var(--backdrop); }
+.decision-filters { display: flex; align-items: center; gap: 12px; padding: 8px 22px;
+  color: var(--text-2); font-size: 13px; }
+#suggestion-list { padding: 6px 22px; overflow-wrap: anywhere; }
+#suggestion-list section { padding: 16px 0; line-height: 1.65; }
+#suggestion-list section + section { border-top: 1px solid var(--border-subtle); }
+#suggestion-list summary { cursor: pointer; font-weight: 600; }
+#suggestion-list p { margin: 6px 0; color: var(--text-2); }
+#suggestion-list input[type=text] { width: 100%; }
+#suggestion-list textarea, #suggestion-list input[type=text], #suggestion-list select { padding: 8px; border-radius: 6px; background: var(--bg-1);
+  border: 1px solid var(--border-strong); color: inherit; font: inherit; }
+#suggestion-list textarea { width: 100%; resize: vertical; }
+#suggestion-list .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+#preference-decisions footer { position: sticky; bottom: 0; background: var(--bg-2); flex-wrap: wrap; }
+#preference-decisions [role=status] { flex: 1; min-width: 130px; }
 #agent-settings { margin: auto; width: min(760px, 96vw); max-height: 90vh; overflow: auto;
   background: var(--bg-1); color: var(--text-1); border: 1px solid var(--border-strong);
   border-radius: 12px; box-shadow: 0 20px 72px var(--shadow); }

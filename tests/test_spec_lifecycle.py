@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,41 @@ def _run_json(data_dir: Path, *args: str) -> tuple[int, dict | list]:
 
 
 class TestSpecLifecycle(unittest.TestCase):
+    def test_done_cannot_hide_unfinished_phase(self):
+        from spec_hub.config import resolve_paths
+        from spec_hub.core.spec import SpecService
+        from spec_hub.core.workflow import WorkflowEvent
+        from spec_hub.core.workflow_store import WorkflowStore
+
+        with tempfile.TemporaryDirectory() as td:
+            service = SpecService(resolve_paths(Path(td) / "hub"))
+            service.projects.register("test", td)
+            doc = service.new_spec("one", project_name="test", title="test", no_hooks=True)
+            path = Path(doc["file_path"])
+            service.set_status("one", "in_progress", no_hooks=True)
+            path.write_text(path.read_text("utf8").replace("- [ ]", "- [x]", 1)
+                            + "\n### P2：second\n- [ ] not started\n", "utf8")
+            service.sync_spec("one", force=True)
+            workflow = WorkflowStore(service.store)
+            workflow.dispatch("one", WorkflowEvent("PhaseDispatched", {"phase_id": "P1"}))
+            for verdict in ("review", "passed"):
+                state, _ = workflow.dispatch("one", WorkflowEvent("AgentTurnFinished", {
+                    "turn_id": verdict, "verdict": verdict, "explicit_delivery": True}))
+            assert state.task == "passed"
+            with self.assertRaisesRegex(RuntimeError, "全部阶段"):
+                service.set_status("one", "done", no_hooks=True)
+            with self.assertRaisesRegex(RuntimeError, "全部阶段"):
+                service.archive_spec("one", no_hooks=True)
+            path.write_text(path.read_text("utf8").replace("- [ ] not", "- [x] not"), "utf8")
+            service.set_status("one", "done", no_hooks=True)
+            stamp = path.stat()
+            path.write_text(path.read_text("utf8").replace("- [x] not", "- [ ] not"), "utf8")
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            with self.assertRaisesRegex(RuntimeError, "全部阶段"):
+                service.archive_spec("one", no_hooks=True)
+            forced = service.archive_spec("one", force=True, no_hooks=True)
+            assert "- [ ] not started" in Path(forced["file_path"]).read_text("utf8")
+
     def test_spec_full_lifecycle_from_draft_to_central_archive(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
@@ -47,7 +83,7 @@ class TestSpecLifecycle(unittest.TestCase):
             assert code == 0
             assert checked["todo"]["checked"] is True
             assert checked["phase_just_completed"] is True
-            assert "- [x] <具体动作>" in spec_file.read_text(encoding="utf-8")
+            assert "- [x] <对应需求和可观察的结果>" in spec_file.read_text(encoding="utf-8")
 
             code, unchecked = _run_json(hub_data, "todo", "uncheck", "fast-distill", "P1", "1")
             assert code == 0
@@ -57,6 +93,7 @@ class TestSpecLifecycle(unittest.TestCase):
             code, in_prog = _run_json(hub_data, "status", "fast-distill", "in_progress")
             assert code == 0 and in_prog["status"] == "in_progress"
 
+            _run_json(hub_data, "todo", "check", "fast-distill", "P1", "1")
             code, done = _run_json(hub_data, "status", "fast-distill", "done")
             assert code == 0 and done["status"] == "done"
 
@@ -161,7 +198,7 @@ class TestSpecLifecycle(unittest.TestCase):
             assert "草稿直接归档" in text
             assert "不参与搜索检索" in text
             # Checkboxes from draft are not falsely marked completed
-            assert "- [ ] <具体动作>" in text
+            assert "- [ ] <对应需求和可观察的结果>" in text
 
             # Completely excluded from full-text search (both title and slug)
             _, hits_title = _run_json(hub_data, "search", "废弃的探索草稿唯一词")

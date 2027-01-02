@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from spec_hub.api import _request_hook_base
 from spec_hub.core.draft import DRAFT_SYSTEM_GUARD
 from spec_hub.core.spec_prompts import render_create_spec_prompt, render_enhance_spec_prompt
+from spec_hub.runtime.bindings import binding
 from spec_hub.runtime.settings import Profile
 
 if TYPE_CHECKING:
@@ -96,6 +97,11 @@ def register(app: FastAPI, services: "Services") -> None:
         role = "lesson" if spec.get("kind") == "lesson" else "main"
         is_lesson = spec.get("kind") == "lesson"
         is_draft = (not is_lesson) and spec.get("status") == "draft"
+        if body.resume and not is_lesson and spec["status"] == "in_progress":
+            # Reopening an old misrouted task restores the guarded terminal for
+            # inspection. Only explicit phase dispatch starts implementation.
+            previous = binding(service.store, spec["slug"], spec["project_root_path"], role)
+            is_draft = bool(previous and previous["mode"] == "create")
         try:
             sess = sessions.start_session(
                 project_id=spec["project_id"],

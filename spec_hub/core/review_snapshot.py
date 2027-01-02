@@ -10,7 +10,9 @@ from pathlib import Path
 
 from spec_hub.config import PROMPTS_DIR
 from spec_hub.core.preferences import load_preferences
+from spec_hub.core.standards import active as accepted_preferences
 from spec_hub.core.verify_scan import _iter_direct_subproject_dirs
+from spec_hub.core.workflow_prompts import DEFAULT_MAX_ROUNDS
 from spec_hub.core.workflow_store import WorkflowStore
 
 
@@ -83,6 +85,8 @@ def _review_inputs(store, doc, domain, active):
         # Preferences and central documents may live outside the repository.
         for pref in load_preferences(store.paths.preferences_dir, project=doc["project"], scope=domain):
             files["/@preference/" + pref.id] = _digest(Path(pref.source_path))
+        for item in accepted_preferences(store, doc["project"], domain):
+            files["/@preference/decision/" + str(item["id"])] = _fingerprint(item)
         files["/@template"] = _digest(PROMPTS_DIR / f"review_{domain}.md")
         readme = Path(doc["project_root_path"]) / "README.md"
         if readme.exists() and "README.md" not in files:
@@ -113,6 +117,30 @@ def _review_inputs(store, doc, domain, active):
         return None
 
 
+def review_cycle(state):
+    start = state.review_cycle if state.review_cycle is not None else state.version - state.review_round
+    return f"workflow-{start}"
+
+
+def review_inputs_changed(store, doc, state):
+    """Catch edits outside provider tools, including a shell edit after review record."""
+    key = json.dumps([doc["project_root_path"], review_cycle(state)])
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT baseline FROM coding_review_rounds WHERE slug=? AND phase=? AND cycle=? AND round_no=?",
+            (doc["slug"], state.wf, key, state.review_round),
+        ).fetchone()
+    if not row:
+        return False
+    before = json.loads(row["baseline"])
+    if not before:
+        return True
+    current = snapshot(doc, store.db_path)
+    return current is None or current != {
+        k: v for k, v in before.items() if not k.startswith("/@") or k == "/@spec"
+    }
+
+
 def review_round(store, doc, phase, number, series, *, domain="coding", report=None):
     state = WorkflowStore(store).get_state(doc["slug"], status=doc["status"])
     phase = (phase or "").strip().upper()
@@ -124,7 +152,7 @@ def review_round(store, doc, phase, number, series, *, domain="coding", report=N
         if series or number not in (None, state.review_round):
             raise ValueError("请使用当前工作流的审查轮次")
         phase, number = state.wf, state.review_round
-        cycle = f"workflow-{state.version - number}"
+        cycle = review_cycle(state)
     elif number is None and not series:
         return None
     else:
@@ -165,6 +193,8 @@ def review_round(store, doc, phase, number, series, *, domain="coding", report=N
                         or k.rsplit("/", 1)[-1].casefold() == "readme.md" for k in changed or [])
     full = number == 1 or changed is None or context_lost or rules_changed
     return {
+        "adjustments": [c for c in state.checks if c["phase"] == phase and c.get("waived")],
+        "read_only": active and not series and number > DEFAULT_MAX_ROUNDS[domain],
         "full_read": full, "context_lost": bool(number > 1 and context_lost),
         "rules_changed": rules_changed,
         "phase": phase, "round": number, "series": series,

@@ -278,7 +278,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                                 "role": "assistant",
                                 "content": [
                                     {"type": "tool_use", "name": "Write", "input": {"file_path": "wf-spec.md"}},
-                                    {"type": "text", "text": "草稿写完"},
+                                    {"type": "text", "text": "草稿写完\n[TASK:review]"},
                                 ],
                             },
                         },
@@ -313,6 +313,9 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 injected.clear()
                 disp = client.post("/api/specs/wf-spec/dispatch-phase", json={"phase": "P1"})
                 self.assertEqual(disp.status_code, 200)
+                self.assertNotEqual(sid, disp.json()["session"]["session_id"])
+                sid = disp.json()["session"]["session_id"]
+                tp = self.tmp_path / "implementation.jsonl"
                 self.assertEqual((disp.json()["workflow"]["wf"], disp.json()["workflow"]["task"]), ("P1", "exec"))
                 injected.clear()
 
@@ -334,7 +337,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                                 "role": "assistant",
                                 "content": [
                                     {"type": "tool_use", "name": "Edit", "input": {"file_path": "app.py"}},
-                                    {"type": "text", "text": "P1 已全部勾完"},
+                                    {"type": "text", "text": "P1 已全部勾完\n[TASK:review]"},
                                 ],
                             },
                         }
@@ -432,7 +435,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                                 "role": "assistant",
                                 "content": [
                                     {"type": "tool_use", "name": "Write", "input": {"file_path": "sub.md"}},
-                                    {"type": "text", "text": "完成初稿。"},
+                                    {"type": "text", "text": "完成初稿。\n[TASK:review]"},
                                 ],
                             },
                         }
@@ -497,6 +500,14 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                     f"/api/sessions/{sid}/hook",
                     json={"hook_event_name": "Stop", "session_id": "csid-les", "transcript_path": str(tp)},
                 )
+                self.assertEqual(injected, [])
+                _write_jsonl(tp, [{"type": "assistant", "uuid": "l-ready", "message": {
+                    "role": "assistant", "content": "提炼完成。\n[TASK:review]",
+                }}])
+                client.post(
+                    f"/api/sessions/{sid}/hook",
+                    json={"hook_event_name": "Stop", "session_id": "csid-les", "transcript_path": str(tp)},
+                ).raise_for_status()
                 self.assertEqual(len(injected), 1)
                 self.assertIn("1/2", injected[0])
 
@@ -579,7 +590,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 # Stop #1 (distill finished) -> auto-injects 1/2 Lesson Review
                 client.post(
                     f"/api/sessions/{les_sid}/hook",
-                    json={"hook_event_name": "Stop", "last_assistant_message": "已完成提炼并写入文档。"},
+                    json={"hook_event_name": "Stop", "last_assistant_message": "已完成提炼并写入文档。\n[TASK:review]"},
                 )
                 self.assertTrue(any("spechub review prompt lesson" in txt for txt in injected))
                 wf_rev = client.get(f"/api/specs/{lesson['slug']}/workflow").json()
@@ -688,7 +699,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                                 "role": "assistant",
                                 "content": [
                                     {"type": "tool_use", "name": "Write", "input": {"file_path": "rearm.md"}},
-                                    {"type": "text", "text": "初稿写完"},
+                                    {"type": "text", "text": "初稿写完\n[TASK:review]"},
                                 ],
                             },
                         }
@@ -720,10 +731,14 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 wf_esc = client.get("/api/specs/rearm-spec/workflow").json()
                 self.assertEqual((wf_esc["wf"], wf_esc["task"]), ("S1", "escalated"))
 
-                # Human replies in terminal -> UserPromptSubmit re-arms back to exec
+                client.post(f"/api/sessions/{sid}/hook", json={
+                    "hook_event_name": "UserPromptSubmit", "session_id": "csid-rearm", "prompt": "进度如何？",
+                })
+                assert client.get("/api/specs/rearm-spec/workflow").json() == wf_esc
+                # Only a request for another correction cycle re-arms execution.
                 client.post(
                     f"/api/sessions/{sid}/hook",
-                    json={"hook_event_name": "UserPromptSubmit", "session_id": "csid-rearm"},
+                    json={"hook_event_name": "UserPromptSubmit", "session_id": "csid-rearm", "prompt": "继续整改"},
                 )
                 wf_rearmed = client.get("/api/specs/rearm-spec/workflow").json()
                 self.assertEqual((wf_rearmed["wf"], wf_rearmed["task"], wf_rearmed["review_round"]), ("S1", "exec", 0))
@@ -740,7 +755,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                                 "role": "assistant",
                                 "content": [
                                     {"type": "tool_use", "name": "Edit", "input": {"file_path": "rearm.md"}},
-                                    {"type": "text", "text": "已按确认修订草稿"},
+                                    {"type": "text", "text": "已按确认修订草稿\n[TASK:review]"},
                                 ],
                             },
                         },

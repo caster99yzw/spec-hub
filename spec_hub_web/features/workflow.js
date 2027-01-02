@@ -1,12 +1,12 @@
-import { state, upsertSpecSession, isSideTabSession, listen } from "../core/state.js?v=62";
-import { escapeHtml, showBanner, reportHookResults } from "../core/ui.js?v=62";
-import { api } from "../core/http.js?v=62";
-import { attachTerminal, estimateTerminalDims, closeTerminalSockets, reconnectActiveTerminals } from "./terminal.js?v=62";
-import { applyPaneVisibility } from "./workspace.js?v=62";
-import { loadSpecs, refreshAfterWrite } from "./specs.js?v=62";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=62";
-import { archiveSelectedSpecWithGate } from "./archive.js?v=62";
-import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=62";
+import { state, upsertSpecSession, isSideTabSession, listen } from "../core/state.js?v=72";
+import { escapeHtml, showBanner, reportHookResults } from "../core/ui.js?v=72";
+import { api } from "../core/http.js?v=72";
+import { attachTerminal, estimateTerminalDims, closeTerminalSockets, reconnectActiveTerminals } from "./terminal.js?v=72";
+import { applyPaneVisibility } from "./workspace.js?v=72";
+import { loadSpecs, refreshAfterWrite } from "./specs.js?v=72";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=72";
+import { archiveSelectedSpecWithGate } from "./archive.js?v=72";
+import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=72";
 
 const gateModal = {
   onForce: null,
@@ -16,12 +16,17 @@ const blockedTasks = new Set(["review", "max_rounds", "escalated", "interrupted"
 const pendingDispatches = new Map();
 
 // Mirror dispatch_target for presentation. The server validates again under the workflow lock.
+function needsHandoff(sp) {
+  return sp.status === "in_progress" && (sp.session?.mode === "create" ||
+    (sp.session?.recovery_version != null && sp.session.recovery_version === sp.workflow?.version));
+}
+
 function phasePlan(sp) {
   const phases = sp.phases || [];
   const wf = sp.workflow || {};
   const active = wf.task !== "passed" && wf.wf?.startsWith("P") ? wf.wf : null;
   const pending = phases.find(p => !p.completed);
-  const current = active || pending?.id;
+  const current = sp.status === "archived" ? null : active || pending?.id;
   let reason = "";
   if (current && phases.filter(p => p.id === current).length !== 1) reason = "当前阶段缺失或重复，请检查文档";
   else if (!phases.length) reason = "没有可执行的阶段";
@@ -47,9 +52,10 @@ function gateKey(sp) {
 }
 
 // Confirmation dialogs can outlive a selection, a document edit or a review transition.
-export function stageConfirmation(sp, action) {
+export function stageConfirmation(sp, action, recover = false, allowInterrupted = false) {
   const selection = state.selection;
   const key = gateKey(sp);
+  const sessionId = sp.session?.session_id;
   const matches = item => item && item.id === sp.id && gateKey(item) === key &&
     item.file_mtime_ns === sp.file_mtime_ns && item.content === sp.content &&
     item.archive_job?.state === sp.archive_job?.state;
@@ -63,7 +69,9 @@ export function stageConfirmation(sp, action) {
       return;
     }
     if (selection !== state.selection) return;
-    if (!matches(state.selectedSpec) || !matches(fresh) || blockedTasks.has(fresh.workflow?.task) ||
+    if (!matches(state.selectedSpec) || !matches(fresh) ||
+        (recover ? !needsHandoff(fresh) || fresh.session.session_id !== sessionId
+                 : blockedTasks.has(fresh.workflow?.task) && !(allowInterrupted && fresh.workflow.task === 'interrupted')) ||
         pendingDispatches.has(sp.slug)) {
       showBanner("文档或工作流已变化，请重新核对", "warn");
       // A replacement may preserve the timestamp and every field in the list summary.
@@ -83,6 +91,7 @@ export function updateLocateButton() {
   button.classList.toggle("hidden", !id);
   if (!id) return;
   const key = gateKey(sp);
+  const sessionId = sp.session?.session_id;
   const selection = state.selection;
   button.onclick = async () => {
     const foreground = state.activeSessionId;
@@ -108,6 +117,99 @@ export function updateLocateButton() {
   };
 }
 
+function resultLines(sp) {
+  const wf = sp.workflow || {};
+  const lines = (wf.checks || []).map(c =>
+    [c.phase, c.waived ? "已调整范围" : c.required ? "必验" : "可选", c.name, c.status, c.evidence].join(" · "));
+  for (const phase of sp.phases || []) {
+    if (sp.status === "archived" || phase.id === wf.wf) {
+      lines.push(...phase.todos.map(t => [phase.id, t.checked ? "已完成" : "待完成", t.text].join(" · ")));
+    }
+  }
+  if (sp.ext_data?.forced_archive) lines.unshift("强制归档，未发布");
+  if (sp.applied_defaults) lines.push(...sp.applied_defaults);
+  if (wf.progress) lines.unshift(wf.progress);
+  if (!lines.length) lines.push("尚未收到阶段结果");
+  if (wf.review_round) lines.push("第 " + wf.review_round + "/" + wf.max_rounds + " 轮审查");
+  if (wf.last_next_cmd) lines.push(wf.last_next_cmd);
+  const release = sp.ext_data?.release;
+  if (release) lines.push([release.branch, release.commit, release.tag].filter(Boolean).join(" · "));
+  return lines;
+}
+
+function viewResults(sp) {
+  openGateModal({
+    title: sp.status === "archived" ? "归档结果" : "查看结果",
+    subtitle: sp.title,
+    issues: resultLines(sp), forceLabel: "关闭", forceVariant: "primary",
+  });
+  const wf = sp.workflow;
+  const index = sp.phases?.findIndex(p => p.id === wf.wf);
+  const next = index >= 0 && sp.phases[index + 1];
+  if (sp.status === "in_progress" && wf.task === "interrupted" && !sp.archive_job) {
+    const exception = document.getElementById("btn-archive-only");
+    exception.classList.remove("hidden");
+    exception.textContent = "查看强制归档后果";
+    exception.onclick = stageConfirmation(sp, archiveSelectedSpecWithGate, false, true);
+    return;
+  }
+  if (sp.status !== "in_progress" || !sp.session || !["exec", "review"].includes(wf.task)
+      || wf.scheduled?.phase || !next || !next.total || next.completed) return;
+  const schedule = document.getElementById("btn-archive-only");
+  schedule.classList.remove("hidden");
+  schedule.textContent = "安排通过后执行 " + next.id;
+  schedule.onclick = () => openGateModal({
+    title: wf.wf + " 通过后执行 " + next.id,
+    subtitle: next.title + "。仅限这一阶段，不含提交或发布。可在执行前撤回，暂停或更换会话后失效。",
+    issues: next.todos.map(t => t.text),
+    forceLabel: "确认安排 " + next.id, forceVariant: "primary",
+    onForce: () => controlWorkflow(sp, "schedule", wf.version, sp.session.session_id,
+      {name: next.id, content: sp.content}),
+  });
+}
+
+function decideCheck(sp, item) {
+  const {version} = sp.workflow;
+  const {content, session} = sp;
+  const decide = action => controlWorkflow(sp, action, version, session.session_id,
+    {name: item.name, content});
+  openGateModal({
+    title: "还需核对 · " + item.name,
+    subtitle: item.evidence + "。建议保留要求，环境就绪后只补缺项和受影响的检查。",
+    issues: resultLines(sp), forceLabel: item.waiting ? "关闭" : "等待补验",
+    forceVariant: "primary", onForce: item.waiting ? null : () => decide("wait"),
+  });
+  const adjust = document.getElementById("btn-archive-only");
+  adjust.classList.remove("hidden");
+  adjust.textContent = "查看调整建议";
+  adjust.onclick = () => openGateModal({
+    title: "调整当前任务的交付范围",
+    subtitle: "仅影响 " + sp.code + " 的 " + item.phase + "，不修改全局标准。",
+    issues: ["原要求 · " + item.name + " 必须通过", "调整后 · 取消这一项必验，仍需按新范围复核",
+      "剩余风险 · " + item.name + " 仍为" + item.status + "，" + item.evidence],
+    forceLabel: "确认调整范围", onForce: () => decide("waive"),
+  });
+}
+
+async function controlWorkflow(sp, action, version, sessionId, extra = {}) {
+  if (pendingDispatches.has(sp.slug)) return;
+  if (state.selectedSlug !== sp.slug) return;
+  const selection = state.selection;
+  pendingDispatches.set(sp.slug, sp.workflow.wf);
+  try {
+    const wf = await api(`/api/specs/${encodeURIComponent(sp.slug)}/workflow/control`, {
+      method: "POST",
+      body: JSON.stringify({ action, version, session_id: sessionId, ...extra }),
+    });
+    if (selection === state.selection) showBanner(wf.last_message, "info");
+  } catch (error) {
+    if (selection === state.selection) showBanner(error.status ? error.message : "送达未知，请核对主会话", "warn");
+  } finally {
+    pendingDispatches.delete(sp.slug);
+    await loadSpecs({ syncSelected: true });
+  }
+}
+
 export function renderPhasesBar(sp) {
   const bar = document.getElementById("phases-bar");
   const steps = document.getElementById("phases-stepper");
@@ -126,6 +228,11 @@ export function renderPhasesBar(sp) {
   const saved = sp.status === "saved" && sp.kind !== "lesson";
   const running = sp.status === "in_progress" && sp.kind !== "lesson";
   const paused = sp.archive_job?.state === "paused";
+  const checks = wf.checks || [];
+  const unverified = c => ["未验证", "失败"].includes(c.status);
+  const gaps = checks.filter(c => c.required && !c.waived && unverified(c));
+  const optional = checks.filter(c => !c.required && unverified(c)).length;
+  const waitingPermission = sp.session?.status === "waiting";
   stage.removeAttribute("title");
   stage.removeAttribute("aria-description");
   if (saved || running || sp.status === "draft") {
@@ -133,7 +240,7 @@ export function renderPhasesBar(sp) {
       || (saved && !!reason);
     document.getElementById("btn-quick-archive").disabled = blocked || !!sending;
   }
-  if (saved) stage.textContent = sending ? "正在派发 " + sending + "…" : "开始执行" + (reason ? "" : " " + current);
+  if (saved) stage.textContent = sending ? "正在启动实施会话…" : "开始执行" + (reason ? "" : " " + current);
   if (running) {
     const ready = paused || (!blocked && phases.length && phases.every(p => p.total && p.completed) && wf.task !== "exec");
     stage.className = ready ? "btn btn-primary" : "btn btn-outline";
@@ -157,21 +264,68 @@ export function renderPhasesBar(sp) {
     if (!same || previousCurrent !== current) {
       track.querySelector(".current")?.scrollIntoView({block:"nearest", inline:"nearest"});
     }
-    if (running && !blocked && !sp.archive_job && (current || sending)) {
+    if (running && (!blocked || needsHandoff(sp)) && !sp.archive_job && (current || sending)) {
       const go = document.createElement("button");
       go.className = "btn btn-sm " + (wf.task === "exec" ? "btn-ghost" : "btn-primary");
-      go.textContent = sending ? "正在派发 " + sending + "…" : (wf.task === "exec" ? "重新执行 " : "执行 ") + (current || "");
+      if (needsHandoff(sp)) go.textContent = sending ? "正在启动实施会话…" : "启动实施会话";
+      else go.textContent = sending ? "正在派发 " + sending + "…" : (wf.task === "exec" ? "重新执行 " : "执行 ") + (current || "");
       go.disabled = !!reason || !!sending;
       go.onclick = () => dispatchPhaseToAgent(current);
       steps.append(go);
     }
   }
-  const task = {exec:"执行中", review:"审查中", escalated:"等待人工确认", interrupted:"已中断",
+  if (wf.wf && (running || sp.status === "draft") && !sp.archive_job && !needsHandoff(sp)
+      && sp.session && sp.session.status !== "exited" && wf.task !== "escalated" && (blocked || wf.task === "exec")) {
+    const action = wf.task === "review" || wf.task === "exec" ? "pause" : wf.resume_action || "resume";
+    const button = document.createElement("button");
+    button.className = "btn btn-sm " + (action === "pause" ? "btn-ghost" : "btn-primary");
+    button.dataset.workflowAction = action;
+    button.textContent = {pause: "暂停", resume: wf.review_round ? "继续复核" : "继续执行",
+      recheck: "继续复核", repair: "继续整改", verify: "核对送达"}[action];
+    button.disabled = !!sending || (waitingPermission && action !== "pause");
+    if (gaps.length && action === "resume") button.textContent = "继续补验";
+    const sessionId = sp.session.session_id;
+    button.onclick = () => {
+      if (action !== "verify") return controlWorkflow(sp, action, wf.version, sessionId);
+      openGateModal({
+        title: "核对主会话及已产生的结果",
+        subtitle: "操作仍在运行或结果不确定时，请关闭并查看终端。只有确认指令未执行后才能继续。",
+        forceLabel: "确认未执行，继续", onForce: () =>
+          controlWorkflow(sp, action, wf.version, sessionId, {content: sp.content}),
+      });
+    };
+    steps.append(button);
+  }
+  if (wf.task === "interrupted" && sp.session && !waitingPermission) {
+    for (const gap of gaps) {
+      const choice = document.createElement("button");
+      choice.className = "btn btn-sm btn-outline";
+      choice.textContent = (gap.waiting ? "等待补验" : "查看选择") + (gaps.length > 1 ? " · " + gap.name : "");
+      choice.onclick = () => decideCheck(sp, gap);
+      steps.append(choice);
+    }
+  }
+  if (wf.scheduled?.phase && sp.session) {
+    const revoke = document.createElement("button");
+    revoke.className = "btn btn-sm btn-outline";
+    revoke.textContent = wf.scheduled.session === sp.session.session_id
+      ? wf.wf + " 通过后将执行 " + wf.scheduled.phase + " · 撤回" : "安排已失效 · 清除";
+    revoke.onclick = () => controlWorkflow(sp, "revoke", wf.version, sp.session.session_id);
+    steps.append(revoke);
+  }
+  if (sp.applied_defaults?.length || checks.length || wf.progress || sp.status === "archived" || sp.ext_data?.release || wf.review_round || (running && wf.task === "exec")) {
+    const results = document.createElement("button");
+    results.className = "btn btn-sm btn-ghost";
+    results.textContent = sp.status === "archived" ? "归档结果" : "查看结果";
+    results.onclick = () => viewResults(sp);
+    steps.append(results);
+  }
+  const task = {exec: wf.last_verdict === "pending" ? wf.last_message : "执行中", review:"审查中", escalated:"等待人工确认", interrupted:"已暂停",
     max_rounds:"审查轮次已用完", passed:"审查通过"}[wf.task];
   const round = wf.review_round && wf.max_rounds ? `第 ${wf.review_round}/${wf.max_rounds} 轮审查` : "";
   const problem = sp.archive_job?.error || wf.gate_reason || (blocked && wf.task !== "review" ? wf.last_message : "");
   const hint = !blocked && (saved || (running && (current || !phases.length))) ? reason : "";
-  const waiting = sp.session?.status === "waiting" && !problem ? "主会话等待确认" : "";
+  const waiting = waitingPermission ? "主会话等待确认，请在原生终端处理权限" : "";
   let archiveHint = "";
   if (running && stage.disabled) {
     const cause = sending ? "正在派发 " + sending : blocked ? problem || task : stage.textContent;
@@ -179,7 +333,12 @@ export function renderPhasesBar(sp) {
     stage.setAttribute("aria-description", stage.title);
     archiveHint = blocked ? "暂不可归档" : stage.title;
   }
-  const message = [round, round && wf.task === "review" && problem ? "" : task, problem, waiting, hint,
+  const phase = phases.find(p => p.id === current);
+  const goal = running && phase ? [wf.task === "passed" ? "下一步" : "当前目标", phase.id, phase.title].join(" ") : "";
+  const summary = wf.task === "passed" && running && !current && !sp.archive_job && phases.length && phases.every(p => p.completed) ? "可归档" : "";
+  const message = needsHandoff(sp) ? "实施尚待核对，请检查草稿记录" : [
+    goal, blocked ? round : "", wf.last_verdict === "uncertain" ? "等待核对" : task, problem, waiting, wf.progress, summary,
+    optional ? optional + " 项可选观察未通过或未做，不阻塞归档" : "", hint,
     archiveHint]
     .filter(Boolean).join(" · ");
   if (message) {
@@ -201,6 +360,7 @@ export function renderPhasesBar(sp) {
 }
 
 const TEMPLATE_PLACEHOLDER_PATTERNS = [
+  { re: /<(谁在什么情况下|希望获得什么体验|包含、不包含、保留|触发条件、操作与反馈|用户看到什么|从起点到结果|对应需求和可观察的结果)/, label: "需求或阶段结果仍包含模板提示" },
   { re: /<3~5 句话说清/, label: "「目标」仍包含默认模板占位符" },
   { re: /<核心范围>/, label: "「边界与契约」仍包含默认模板占位符 <核心范围>" },
   { re: /<高层架构、数据流或关键取舍/, label: "「方案概览」仍包含默认模板占位符" },
@@ -264,11 +424,15 @@ export function openGateModal({
     modalBody.classList.toggle("hidden", items.length === 0 && !hasInput);
   }
   document.getElementById("archive-policy").classList.add("hidden");
-  document.getElementById("btn-archive-only").classList.add("hidden");
+  const secondary = document.getElementById("btn-archive-only");
+  secondary.classList.add("hidden");
+  secondary.textContent = "仅归档";
+  secondary.onclick = null;
   const forceBtn = document.getElementById("btn-force-gate");
   forceBtn.textContent = forceLabel;
   forceBtn.className = `btn btn-${forceVariant === "primary" ? "primary" : "danger"}`;
   forceBtn.disabled = false;
+  document.getElementById("btn-cancel-gate").classList.toggle("hidden", !onForce);
   gateModal.onForce = onForce;
   document.getElementById("gate-modal").classList.remove("hidden");
   if (hasInput && inputEl) {
@@ -374,19 +538,20 @@ async function handleStageAction() {
   }
 }
 
-async function dispatchPhaseToAgent(phaseId, repeat = false) {
+async function dispatchPhaseToAgent(phaseId, repeat = false, recoverSessionId = null) {
   const sp = state.selectedSpec;
   if (!sp || pendingDispatches.has(sp.slug)) return;
   const plan = phasePlan(sp);
-  if (plan.blocked || plan.reason || plan.current !== phaseId) return;
+  if ((plan.blocked && !needsHandoff(sp)) || plan.reason || plan.current !== phaseId) return;
   const wf = sp.workflow || {};
-  if (!repeat && wf.wf === phaseId && wf.task === "exec") {
+  const recover = needsHandoff(sp) && wf.wf === phaseId;
+  if (!repeat && (recover || (wf.wf === phaseId && wf.task === "exec"))) {
     openGateModal({
-      title: "重新执行 " + phaseId,
-      subtitle: "已有派发记录，请先核对终端，避免重复执行。",
+      title: recover ? "启动实施会话" : "重新执行 " + phaseId,
+      subtitle: recover ? "请核对草稿记录，确认尚未开工且没有其他实施会话。" : "已有派发记录，请先核对终端，避免重复执行。",
       issues: [],
-      forceLabel: "确认重新执行",
-      onForce: stageConfirmation(sp, () => dispatchPhaseToAgent(phaseId, true)),
+      forceLabel: recover ? "确认尚未开工，启动实施" : "确认重新执行",
+      onForce: stageConfirmation(sp, fresh => dispatchPhaseToAgent(phaseId, true, recover ? fresh.session.session_id : null), recover),
     });
     return;
   }
@@ -396,11 +561,17 @@ async function dispatchPhaseToAgent(phaseId, repeat = false) {
   try {
     const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/dispatch-phase`, {
       method: "POST",
-      body: JSON.stringify({ phase: phaseId, version: wf.version, repeat, ...estimateTerminalDims() }),
+      body: JSON.stringify({
+        phase: phaseId, version: wf.version, repeat,
+        recover_session_id: recoverSessionId, ...estimateTerminalDims(),
+      }),
     });
     if (state.selection !== selection) return;
     const current = state.selectedSpec;
     if (!current || current.slug !== sp.slug || current.workflow?.version > res.workflow.version) return;
+    for (const old of current.sessions || []) {
+      if (old.mode === "create" && old.session_id !== res.session.session_id) old.draft_history = true;
+    }
     upsertSpecSession(current, res.session);
     state.activeTabBySpec[sp.slug] = "main";
     if (res.session.claude_session_id) current.claude_session_id = res.session.claude_session_id;

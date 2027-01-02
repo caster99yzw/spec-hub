@@ -3,7 +3,7 @@
 Verifies the full Coding domain (`P1..Pn`) automation contract:
 1. Dispatching P1 starts `P1/exec`; Stop transitions `P1/review(1/3)`.
 2. L2 safety gate blocks forbidden `[NEXT_CMD]` (e.g. `git commit` / editing preferences) -> `escalated`.
-3. Human `UserPromptSubmit` re-arms `P1/exec`, and clean `[TASK:passed]` automatically advances `P1 -> P2/exec`.
+3. explicit `继续整改` re-arms `P1/exec`, and clean `[TASK:passed]` advances with prior authorization `P1 -> P2/exec`.
 4. Final phase `P2` passing with no remaining phases settles cleanly at `P2/passed`.
 """
 
@@ -98,7 +98,7 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
                         "role": "assistant",
                         "content": [
                             {"type": "tool_use", "name": "Edit", "input": {"file_path": "a.py"}},
-                            {"type": "text", "text": "P1 已实现并通过单测。"},
+                            {"type": "text", "text": "P1 已实现并通过单测。\n[TASK:review]"},
                         ],
                     },
                 },
@@ -164,16 +164,17 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
         wf_blk = _wait_workflow(client, slug, expected_wf="P1", expected_task="escalated")
         assert "L2 门禁拦截" in wf_blk["gate_reason"]
 
-        # 4. Human intervenes via UserPromptSubmit -> re-arms P1/exec
-        time.sleep(0.35)
-        for _ in range(2):
-            client.post(
-                f"/api/sessions/{sid}/hook",
-                json={"hook_event_name": "UserPromptSubmit", "session_id": "csid-coding-e2e"},
-            )
-            if client.get(f"/api/specs/{slug}/workflow").json()["task"] == "exec":
-                break
-        _wait_workflow(client, slug, expected_wf="P1", expected_task="exec", expected_round=0)
+        # A question cannot renew authorization. Explicit correction starts a new group.
+        assert client.post(f"/api/specs/{slug}/workflow/control", json={
+            "session_id": sid, "version": wf_blk["version"], "action": "resume",
+        }).status_code == 409
+        for prompt, expected in (("做到哪里了？", "escalated"), ("继续", "escalated"), ("继续整改", "exec")):
+            client.post(f"/api/sessions/{sid}/hook", json={
+                "hook_event_name": "UserPromptSubmit", "session_id": "csid-coding-e2e", "prompt": prompt,
+            }).raise_for_status()
+            assert client.get(f"/api/specs/{slug}/workflow").json()["task"] == expected
+        resumed = client.get(f"/api/specs/{slug}/workflow").json()
+        assert resumed["review_round"] == 0 and not resumed["gate_reason"]
 
         # 5. Zero-mutation turn during P1 exec (e.g. discussion/background task) stays in P1/exec!
         _write_transcript(
@@ -190,7 +191,14 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
         wf_nomut = _wait_workflow(client, slug, expected_wf="P1", expected_task="exec", expected_round=0)
         assert "未修改文件" in wf_nomut["last_message"]
 
-        # 5b. Re-run P1 exec with real Edit -> review 1/3 -> zero-edit [TASK:passed] -> auto-advances to P2/exec!
+        # Authorize exactly one successor, independently of the phase result.
+        url = f"/api/specs/{slug}"
+        client.post(url + "/todos/P1/1", json={"checked": True}).raise_for_status()
+        doc = client.get(url).raise_for_status().json()
+        client.post(url + "/workflow/control", json={
+            "action": "schedule", "session_id": sid, "version": doc["workflow"]["version"],
+            "name": "P2", "content": doc["content"],
+        }).raise_for_status()
         _write_transcript(
             tp,
             [
@@ -202,7 +210,7 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
                         "role": "assistant",
                         "content": [
                             {"type": "tool_use", "name": "Edit", "input": {"file_path": "a.py"}},
-                            {"type": "text", "text": "已按要求修改并复验。"},
+                            {"type": "text", "text": "已按要求修改并复验。\n[TASK:review]"},
                         ],
                     },
                 },
@@ -227,6 +235,7 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
         )
         _wait_workflow(client, slug, expected_wf="P2", expected_task="exec", expected_round=0)
 
+        client.post(url + "/todos/P2/1", json={"checked": True}).raise_for_status()
         # 6. P2 exec with Edit -> review 1/3 -> [TASK:passed] -> settles at P2/passed (no P3)
         _write_transcript(
             tp,
@@ -239,7 +248,7 @@ def test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases(live_workbenc
                         "role": "assistant",
                         "content": [
                             {"type": "tool_use", "name": "Edit", "input": {"file_path": "b.py"}},
-                            {"type": "text", "text": "P2 已完成。"},
+                            {"type": "text", "text": "P2 已完成。\n[TASK:review]"},
                         ],
                     },
                 },

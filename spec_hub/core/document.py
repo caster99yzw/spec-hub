@@ -391,25 +391,15 @@ def default_spec_template(
         f"# {title}\n\n"
         f"> 状态：草稿（draft） · 创建于 {date_str}\n"
         f"{project_line}\n"
-        "## 目标\n"
-        "<3~5 句话说清：解决什么问题、做成什么样、核心原则是什么>\n\n"
-        "## 边界与契约\n"
-        "- **包含**：<核心范围>\n"
-        "- **不包含**：<明确不做的事，防加戏>\n"
-        "- **废弃与清理**：<重构/迁移时必须删掉的旧代码、旧入口、不留兼容层；无则省略>\n"
-        "- **关键产物 / 接口**：<只写对外契约与唯一落盘路径；无则省略>\n\n"
-        "## 核心概念\n"
-        "| 概念 | 定义与职责 | 与其他概念的关系 |\n"
-        "|---|---|---|\n"
-        "| <名称> | <定义与边界> | <关系> |\n\n"
-        "## 方案概览\n"
-        "<高层架构、数据流或关键取舍；细节留待施工与 Review 补充>\n\n"
-        "## 实现目录结构\n"
-        "<项目相对路径树，标明复用 / 修改 / 计划新增 / 计划删除及模块职责>\n\n"
+        "## 背景与问题\n<谁在什么情况下遇到困难？保留关键原话与对比例子。>\n\n"
+        "## 产品目标与原则\n<希望获得什么体验？目标冲突时如何取舍，为什么？>\n\n"
+        "## 业务边界\n<包含、不包含、保留和废弃的行为>\n\n"
+        "## 核心需求\n<触发条件、操作与反馈、例外、失败恢复和禁止结果>\n\n"
+        "## 用户体验与交互\n<用户看到什么、可以做什么、操作后有什么变化？保留交互稿。>\n\n"
+        "## 端到端场景\n<从起点到结果，哪些决定沿用，何时需要用户介入？>\n\n"
         "## 阶段计划\n\n"
         "### P1：<阶段名称>\n"
-        "- [ ] <具体动作>\n"
-        "- **验证**：<如何验证通过（对应 verify / 测试 / 人工检查点）>\n\n"
+        "- [ ] <对应需求和可观察的结果>\n\n"
         "## 待澄清 / 变更记录\n"
         "无。\n"
     )
@@ -590,6 +580,7 @@ def normalize_archived_spec_header(
     project_root: str,
     date_str: str,
     from_draft: bool = False,
+    forced: bool = False,
 ) -> None:
     """Normalize an archived Spec's top metadata blockquote so it is self-contained and consistent.
 
@@ -645,6 +636,8 @@ def normalize_archived_spec_header(
     ]
     if from_draft:
         new_meta.append("> 归档来源：草稿直接归档（未定稿，不参与搜索检索）")
+    elif forced:
+        new_meta.append("> 归档来源：强制归档，未完成项保留原状")
     new_meta.extend(extra_meta)
 
     before = lines[: h1_idx + 1]
@@ -652,25 +645,8 @@ def normalize_archived_spec_header(
     while after and after[0].strip() == "":
         after.pop(0)
 
-    # Mark remaining `- [ ]` checkboxes as `- [x]` for normal archived specs;
-    # keep checkboxes untouched when archived directly from draft.
-    if from_draft:
-        cleaned_after = list(after)
-    else:
-        in_fence = False
-        cleaned_after = []
-        for ln in after:
-            if CODE_FENCE_RE.match(ln):
-                in_fence = not in_fence
-                cleaned_after.append(ln)
-                continue
-            if not in_fence:
-                m_todo = TODO_LINE_RE.match(ln)
-                if m_todo and m_todo.group(2) == " ":
-                    ln = f"{m_todo.group(1)}x{m_todo.group(3)}{m_todo.group(4)}"
-            cleaned_after.append(ln)
-
-    out_lines = [*before, "", *new_meta, "", *cleaned_after]
+    # Archiving records the actual outcome. It never completes outstanding work.
+    out_lines = [*before, "", *new_meta, "", *after]
     p.write_text(
         newline.join(out_lines) + (newline if trailing_newline else ""),
         encoding="utf-8",

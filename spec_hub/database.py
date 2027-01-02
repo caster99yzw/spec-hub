@@ -105,6 +105,24 @@ CREATE TABLE IF NOT EXISTS spec_claude_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_spec_claude_sessions_spec_id ON spec_claude_sessions(spec_id);
 
+CREATE TABLE IF NOT EXISTS preference_suggestions (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+    source TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('spec','coding','lesson')),
+    evidence TEXT NOT NULL,
+    previous TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    exception TEXT NOT NULL,
+    conflict TEXT NOT NULL,
+    local INTEGER NOT NULL DEFAULT 1,
+    state TEXT NOT NULL DEFAULT 'pending',
+    history TEXT NOT NULL DEFAULT '[]',
+    UNIQUE(project_id, topic, scope, evidence)
+);
+CREATE INDEX IF NOT EXISTS idx_suggestion_state ON preference_suggestions(state, scope);
+
 CREATE TABLE IF NOT EXISTS coding_review_rounds (
     slug TEXT NOT NULL,
     phase TEXT NOT NULL,

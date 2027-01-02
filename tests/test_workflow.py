@@ -14,6 +14,84 @@ from spec_hub.core.workflow_store import WorkflowStore
 
 
 class TestWorkflowReducerAndStore(unittest.TestCase):
+    def test_plan_is_bound_to_session_and_requirements(self):
+        from types import SimpleNamespace
+        from spec_hub.core.workflow_actions import WorkflowCoordinator
+
+        text = "# 需求\n交付浏览器\n### P1：开发\n- [ ] 实现\n### P2：检查\n- [ ] 验收\n"
+
+        def plan(content, sid="first"):
+            return WorkflowCoordinator._plan({"content": content}, "P1", SimpleNamespace(session_id=sid))
+
+        assert plan(text)["phase"] == "P2"
+        assert plan(text) == plan(text.replace("[ ]", "[x]", 1))
+        assert plan(text) != plan(text.replace("浏览器", "桌面"))
+        assert plan(text) != plan(text, "second")
+        assert not WorkflowCoordinator._plan({"content": text}, "P1", SimpleNamespace(session_id="first"), ready=True)
+        assert plan(text) != plan(text.replace("实现", "实现 [x]"))
+
+    def test_scope_and_uncertain_delivery(self):
+        from dataclasses import replace
+        from spec_hub.core.delivery import reported_checks
+        from spec_hub.core.workflow import gaps, merge_checks
+
+        checks = reported_checks("[必验未验证] 桌面 | 无设备\n[可选失败] 耗时 | 超时", "P1")
+        assert len(gaps(checks)) == 1
+        assert merge_checks(checks, reported_checks("[可选不适用] 桌面 | 无需", "P1")) == checks
+        state = replace(initial_workflow_state("gate", kind="spec", status="in_progress"),
+                        task="review", wf="P1", review_round=2, checks=checks)
+        state, _ = reduce_workflow(state, WorkflowEvent("PhaseScheduled", {"plan": {"phase": "P2"}}))
+        assert state.scheduled
+        state, _ = reduce_workflow(state, WorkflowEvent("WorkflowPaused", {"uncertain": True}))
+        assert not state.scheduled
+        assert reduce_workflow(state, WorkflowEvent("WorkflowResumed", {"action": "resume"})) == (state, [])
+        state, _ = reduce_workflow(state, WorkflowEvent("WorkflowResumed", {"action": "verify"}))
+        assert state.task == "review" and state.review_round == 2
+        state, effects = reduce_workflow(state, WorkflowEvent("AgentTurnFinished", {
+            "turn_id": "missing", "verdict": "passed", "explicit_delivery": True}))
+        assert state.task == "interrupted" and not effects
+        for choice in ("wait", "waive"):
+            state, _ = reduce_workflow(state, WorkflowEvent("CheckDecision", {"name": "桌面", "choice": choice}))
+            assert bool(gaps(state.checks)) == (choice == "wait")
+            assert state.checks[0]["status"] == "未验证"
+
+    def test_restore_budget_exhausted_before_resume_actions_existed(self):
+        from spec_hub.core.workflow import WorkflowState
+
+        for command, action in (("", "recheck"), ("修复遗漏", "repair")):
+            state = WorkflowState.from_dict({
+                "slug": "old", "status": "in_progress", "wf": "P1", "task": "max_rounds",
+                "last_next_cmd": command, "review_round": 3, "max_rounds": 3, "version": 7,
+            })
+            assert state.resume_action == action
+            resumed, _ = reduce_workflow(state, WorkflowEvent("WorkflowResumed", {"action": action}))
+            assert resumed.task == "review"
+            assert resumed.review_round == (4 if action == "recheck" else 1)
+            assert resumed.review_cycle == (3 if action == "recheck" else 7)
+            followup, _ = reduce_workflow(resumed, WorkflowEvent("AgentTurnFinished", {
+                "turn_id": "progress", "explicit_delivery": True,
+            }))
+            assert followup.review_cycle == resumed.review_cycle
+
+    def test_extra_recheck_is_single_and_repairs_have_a_bounded_budget(self):
+        from dataclasses import replace
+        for action, command in (("recheck", ""), ("recheck", "仅复核：验证恢复"), ("repair", "修复遗漏")):
+            state = replace(initial_workflow_state("limit", kind="spec", status="in_progress"),
+                            task="review", wf="P1", review_round=3, max_rounds=3, review_cycle=1, version=6)
+            event = WorkflowEvent("AgentTurnFinished", {"turn_id": "last", "verdict": "review",
+                                  "next_cmd": command})
+            state, _ = reduce_workflow(state, event)
+            assert state.task == "max_rounds" and state.resume_action == action
+            assert command in state.gate_reason
+            state, _ = reduce_workflow(state, WorkflowEvent("WorkflowResumed", {"action": action}))
+            if action == "recheck":
+                assert state.review_round == state.max_rounds == 4 and state.review_cycle == 1
+                state, _ = reduce_workflow(state, WorkflowEvent("AgentTurnFinished", {"turn_id": "more", "verdict": "review"}))
+                assert state.task == "max_rounds"
+            else:
+                assert (state.review_round, state.max_rounds) == (1, 3)
+                assert state.review_cycle != 1
+
     def test_mutation_on_last_round_never_passes_or_advances(self):
         from dataclasses import replace
 

@@ -41,6 +41,35 @@ class TestOutputStream(unittest.IsolatedAsyncioTestCase):
 
 
 class TestTerminalCleanup(unittest.TestCase):
+    def test_denied_signal_waits_for_exit_before_final_close(self):
+        with patch("spec_hub.runtime.terminal._spawn_pty", FakePtyProcess.spawn):
+            terminal = TerminalProcess("cmd.exe", cwd=".", env={})
+        with (
+            patch.object(terminal.pty, "close", side_effect=[PermissionError("exiting"), None]) as close,
+            patch.object(terminal.pty, "terminate", side_effect=PermissionError("already exiting")) as terminate,
+            patch.object(terminal.pty, "isalive", side_effect=[True, False]) as alive,
+            patch("spec_hub.runtime.terminal.time.sleep"),
+        ):
+            terminal.stop()
+            self.assertEqual(alive.call_count, 2)
+            self.assertEqual(close.call_count, 2)
+            terminate.assert_not_called()
+        self.assertTrue(terminal.stream.closed)
+
+    def test_denied_signal_with_live_child_remains_retryable(self):
+        with patch("spec_hub.runtime.terminal._spawn_pty", FakePtyProcess.spawn):
+            terminal = TerminalProcess("cmd.exe", cwd=".", env={})
+        with (
+            patch.object(terminal.pty, "close", side_effect=PermissionError("denied")),
+            patch("spec_hub.runtime.terminal.time.monotonic", side_effect=[0, 10]),
+            self.assertRaises(PermissionError),
+        ):
+            terminal.stop()
+        self.assertTrue(terminal.is_alive())
+        self.assertFalse(terminal.stream.closed)
+        terminal.stop()
+        self.assertTrue(terminal.stream.closed)
+
     def test_retry_after_reader_cleanup_failure_notifies_exit_once(self):
         with patch("spec_hub.runtime.terminal._spawn_pty", FakePtyProcess.spawn):
             terminal = TerminalProcess("cmd.exe", cwd=".", env={})

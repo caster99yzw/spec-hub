@@ -6,6 +6,8 @@
 
 ## 阶段与会话定位
 
+模拟开发中仍绑定草稿且误入审查的任务。确认尚未开工后，核对原生会话标识变化、旧终端零派发、新终端单次派发，并切回草稿记录查看原会话。
+
 阶段项只读，不进入键盘焦点顺序。点击其他阶段不会更改执行目标，勾完当前阶段后刷新进度不自动派发。归档和重新执行确认框打开后，在隔离工作区修改正文并恢复原修改时间。旧确认应被拦截，页面显示新正文且不发送写请求。重新核对后再次确认执行，只派发一次。
 
 ```powershell
@@ -72,6 +74,12 @@ python -m pytest verify/e2e/test_agent_settings_e2e.py::test_defaults_overrides_
 ```
 
 ## session
+
+终端关闭遇到 Windows 拒绝信号时，确认进程已退出才释放连接。仍存活时保留错误并允许重试。改动终端或浏览器夹具后按以下顺序在同一进程运行，确保浏览器用例结束后异步单测可以创建事件循环。
+
+```powershell
+python -m pytest verify/e2e/test_appearance_e2e.py::test_cached_assets tests/test_terminal.py -v -ra
+```
 
 ```powershell
 # B08 多终端、Hook、清屏与 Verify 隔离

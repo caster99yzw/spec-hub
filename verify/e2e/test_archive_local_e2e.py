@@ -58,9 +58,15 @@ def test_force_archive_and_no_publication(live_workbench, browser):
     hub = live_workbench
     with workbench_page(hub, browser) as page:
         page.locator(f'.spec-card[data-slug="{hub.spec_slug}"]').click()
+        before = cli(hub, "show", hub.spec_slug)
+        assert any(not p["completed"] for p in before["phases"])
         page.click("#btn-stage-action")
         page.locator("#btn-force-gate", has_text="强制归档").click()
         page.wait_for_function("() => state.selectedSpec.status === 'archived'")
         doc = cli(hub, "show", hub.spec_slug)
         assert not doc["ext_data"].get("release") and Path(doc["file_path"]).exists()
+        assert doc["ext_data"]["forced_archive"]
+        assert [(p["done"], p["total"]) for p in doc["phases"]] == [
+            (p["done"], p["total"]) for p in before["phases"]]
+        assert "- [ ]" in Path(doc["file_path"]).read_text(encoding="utf-8")
         assert not list((hub.alpha_root / ".git/refs/heads").iterdir())

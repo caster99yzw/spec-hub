@@ -1,9 +1,9 @@
-import { state, lifetime, listen } from "./core/state.js?v=62";
-import { showBanner } from "./core/ui.js?v=62";
-import { disposeTerminals } from "./features/terminal.js?v=62";
-import { selectSpec, loadAppMeta, wireWorkspace } from "./features/workspace.js?v=62";
-import { loadProjects, closeProjectPicker, closeProjectsModal, wireProjects } from "./features/projects.js?v=62";
-import { closePluginsModal, wirePlugins } from "./features/plugins.js?v=62";
+import { state, lifetime, listen } from "./core/state.js?v=72";
+import { showBanner } from "./core/ui.js?v=72";
+import { disposeTerminals } from "./features/terminal.js?v=72";
+import { selectSpec, loadAppMeta, wireWorkspace } from "./features/workspace.js?v=72";
+import { loadProjects, closeProjectPicker, closeProjectsModal, wireProjects } from "./features/projects.js?v=72";
+import { closePluginsModal, wirePlugins } from "./features/plugins.js?v=72";
 import {
   loadSpecs,
   openCreateModal,
@@ -11,15 +11,15 @@ import {
   openPalette,
   closePalette,
   wireSpecs,
-} from "./features/specs.js?v=62";
-import { wireDocument } from "./features/document.js?v=62";
-import { closeGateModal, wireWorkflow } from "./features/workflow.js?v=62";
-import { wireArchive } from "./features/archive.js?v=62";
-import { wireTabs } from "./features/tabs.js?v=62";
-import { closeVerifyModal, wireVerify } from "./features/verify.js?v=62";
-import { wireReviewer } from "./features/reviewer.js?v=62";
-import { loadIntakeOrders, closeIntakePopover, wireIntake } from "./features/intake.js?v=62";
-import { startRefresh, stopRefresh } from "./features/refresh.js?v=62";
+} from "./features/specs.js?v=72";
+import { wireDocument } from "./features/document.js?v=72";
+import { closeGateModal, wireWorkflow } from "./features/workflow.js?v=72";
+import { wireArchive } from "./features/archive.js?v=72";
+import { wireTabs } from "./features/tabs.js?v=72";
+import { closeVerifyModal, wireVerify } from "./features/verify.js?v=72";
+import { wireReviewer } from "./features/reviewer.js?v=72";
+import { loadIntakeOrders, closeIntakePopover, wireIntake } from "./features/intake.js?v=72";
+import { startRefresh, stopRefresh } from "./features/refresh.js?v=72";
 
 async function boot() {
   wireProjects();

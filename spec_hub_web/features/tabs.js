@@ -1,4 +1,4 @@
-import { updateLocateButton } from "./workflow.js?v=62";
+import { updateLocateButton } from "./workflow.js?v=72";
 import {
   state,
   getSpecMainSession,
@@ -6,13 +6,13 @@ import {
   upsertSpecSession,
   getActiveTabForSpec,
   listen,
-} from "../core/state.js?v=62";
-import { escapeHtml, showBanner } from "../core/ui.js?v=62";
-import { api } from "../core/http.js?v=62";
-import { estimateTerminalDims, disposeTerminal, detachTerminal, attachTerminal } from "./terminal.js?v=62";
-import { applyPaneVisibility } from "./workspace.js?v=62";
-import { loadSpecs } from "./specs.js?v=62";
-import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=62";
+} from "../core/state.js?v=72";
+import { escapeHtml, showBanner } from "../core/ui.js?v=72";
+import { api } from "../core/http.js?v=72";
+import { estimateTerminalDims, disposeTerminal, detachTerminal, attachTerminal } from "./terminal.js?v=72";
+import { applyPaneVisibility } from "./workspace.js?v=72";
+import { loadSpecs } from "./specs.js?v=72";
+import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=72";
 
 export function formatSessionHint(session, specStatus) {
   if (!session || session.status === "exited") return "未启动";
@@ -100,14 +100,14 @@ export function renderTerminalTabs() {
     const isActive = activeTab === vs.session_id;
     const isChat = vs.mode === "chat";
     const vTitle = vs.label || vs.project || (isChat ? "会话" : "Verify");
-    const tabLabel = isChat ? vTitle : `验证: ${vTitle}`;
+    const tabLabel = vs.draft_history ? "草稿记录" : isChat ? vTitle : `验证: ${vTitle}`;
     const vHint = formatSessionHint(vs, specStatus);
     const tab = document.createElement("div");
     tab.role = "tab";
     tab.tabIndex = 0;
     tab.className = "term-tab" + (isActive ? " active" : "");
     tab.dataset.tabId = vs.session_id;
-    tab.dataset.tabKind = isChat ? "chat" : "verify";
+    tab.dataset.tabKind = vs.draft_history ? "draft" : isChat ? "chat" : "verify";
     tab.dataset.sessionId = vs.session_id;
     tab.setAttribute("aria-selected", String(isActive));
     tab.title = `${tabLabel} (${vHint})${vs.cwd ? "\n目录: " + vs.cwd : ""}${vs.report_path ? "\n报告: " + vs.report_path : ""}`;
@@ -118,7 +118,7 @@ export function renderTerminalTabs() {
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "term-tab-close";
-    closeBtn.title = isChat ? "关闭并结束此会话" : "关闭并结束此验证会话";
+    closeBtn.title = vs.draft_history ? "关闭草稿会话" : isChat ? "关闭并结束此会话" : "关闭并结束此验证会话";
     closeBtn.setAttribute("aria-label", `关闭 ${tabLabel}`);
     closeBtn.textContent = "×";
     closeBtn.addEventListener("click", (e) => {

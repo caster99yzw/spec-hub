@@ -221,6 +221,15 @@ def test_agent_settings_and_codex_terminal(native_project, browser, workbench_ou
     monkeypatch.setattr(codex, "Rpc", FakeRpc)
     app = create_app(resolve_paths(workbench_output_dir / "agents-data"))
     app.state.service.projects.register("demo", str(native_project))
+    from spec_hub.core import standards
+    service = app.state.service
+    origin = service.new_spec("source", project_name="demo")
+    item = standards.suggest(service.store, origin, topic="交互", scope="spec", evidence="重复反馈",
+                             rule="FLOW_BEFORE", previous="待核对", exception="临时")
+    def update(action, rule):
+        standards.decide(service.store, standards.review(service.store)["version"],
+                         [dict(id=item["id"], action=action, local=True, rule=rule)])
+    update("accept", "FLOW_BEFORE")
     with agent_page(app, browser) as page:
         page.click("#btn-create-spec")
         page.get_by_label("本次会话 Agent", exact=True).select_option("codex")
@@ -267,6 +276,8 @@ def test_agent_settings_and_codex_terminal(native_project, browser, workbench_ou
         _record(workbench_output_dir, thread=live.thread_id, before_resume=before_resume)
         page.screenshot(path=str(workbench_output_dir / "terminal.png"))
         app.state.sessions.stop_session(live.session_id)
+        assert any(b"FLOW_BEFORE" in body for body in local_provider.requests)
+        update("revise", "FLOW_AFTER")
         resumed = app.state.sessions.start_session(
             spec_id=live.spec_id, spec_slug=live.spec_slug, project_id=live.project_id,
             project_name=live.project_name, cwd=live.cwd, mode=live.mode,
@@ -279,6 +290,7 @@ def test_agent_settings_and_codex_terminal(native_project, browser, workbench_ou
         assert resumed.thread_id == live.thread_id
         assert resumed.prompt_submit_count == 1
         assert b"resume ping" in b"".join(local_provider.requests)
+        assert any(b"FLOW_AFTER" in body and b"resume ping" in body for body in local_provider.requests)
         assert resumed.status == "idle" and resumed.transcript_path == live.transcript_path
         turns = _completed_turns(workbench_output_dir, resumed)
         assert len(turns) == 4 and turns[:3] == before_resume
@@ -294,6 +306,7 @@ def test_agent_settings_and_codex_terminal(native_project, browser, workbench_ou
             assert finished == turns[:2] and workflow["review_round"] == 1
             assert workflow["task"] == "passed" and workflow["status"] == "draft"
             client.put("/api/agents", json={"default": {"agent": "codex", "model": "gpt-5.2"}}).raise_for_status()
+            client.post(url + "/todos/P1/1", json={"checked": True}).raise_for_status()
             client.post(url + "/status", json={"status": "done"}).raise_for_status()
             assert app.state.distiller.wait_idle(15)
             links = app.state.service.specs.list_spec_claude_sessions(live.spec_id)

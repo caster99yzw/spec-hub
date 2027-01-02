@@ -207,6 +207,15 @@ class TerminalProcess:
                 return
             try:
                 self._close_connection()
+            except PermissionError:
+                # Windows can reject a second signal while the first is taking effect.
+                # Only finish releasing the handles after observing the child exit.
+                deadline = time.monotonic() + 1.0
+                while self.pty.isalive():
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+                self._close_connection()
             except OSError:
                 # A failed close can leave both the child and its sockets open.
                 if self.pty.terminate(force=True) is False and self.pty.isalive():

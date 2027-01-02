@@ -1,7 +1,7 @@
-import { state, listen } from "../core/state.js?v=62";
-import { isAgentDisabledForSpec } from "./workspace.js?v=62";
-import { renderPhasesBar } from "./workflow.js?v=62";
-import { archiveLabel } from "./archive.js?v=62";
+import { state, listen } from "../core/state.js?v=72";
+import { isAgentDisabledForSpec } from "./workspace.js?v=72";
+import { renderPhasesBar } from "./workflow.js?v=72";
+import { archiveLabel } from "./archive.js?v=72";
 
 let lastRenderedDocSlug = null;
 let lastRenderedDocContent = null;

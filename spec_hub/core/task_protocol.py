@@ -8,7 +8,7 @@ TASK_ESCALATED_MARKER = "[TASK:escalated]"
 NEXT_CMD_PREFIX = "[NEXT_CMD]"
 
 # Strict whole-line match on the terminal protocol lines only (never match inline mentions in prose).
-_TASK_LINE_RE = re.compile(r"^`?\[TASK:(passed|review|escalated)\]`?$", re.IGNORECASE)
+_TASK_LINE_RE = re.compile(r"^`?\[TASK:(passed|review|escalated|pending)\]`?$", re.IGNORECASE)
 _NEXT_CMD_LINE_RE = re.compile(r"^`?\[NEXT_CMD\](?:\s*:\s*|\s+)(.+?)`?$", re.IGNORECASE)
 
 
@@ -16,7 +16,7 @@ def parse_terminal_task_outcome(text: str) -> tuple[str | None, str]:
     """Extract `(verdict, next_cmd)` strictly from the trailing non-empty lines.
 
     Accepted terminal formats:
-    1) Single last non-empty line: `[TASK:passed|review|escalated]`
+    1) Single last non-empty line: `[TASK:passed|review|escalated|pending]`
     2) Two trailing non-empty lines:
          `[TASK:review]`
          `[NEXT_CMD] <next step instruction>`

@@ -21,6 +21,7 @@ from spec_hub.core.verify_recovery import VerifyRecovery
 from spec_hub.core.workflow_actions import WorkflowCoordinator
 from spec_hub.core.workflow_store import WorkflowStore
 from spec_hub.runtime.agent import AgentRuntime
+from spec_hub.core.standards import session_context
 from spec_hub_web import STATIC_DIR
 
 
@@ -33,6 +34,7 @@ class Services:
         dispatcher = HookDispatcher(cfg, plugins)
         service = SpecService(cfg, hook_runner=dispatcher)
         sessions = AgentRuntime(service.store, session_environment=dispatcher.session_environment)
+        sessions.session_context = partial(session_context, service.store)
         verify_recovery = VerifyRecovery(sessions)
         workflow = WorkflowStore(service.store)
         distiller = LessonDistiller(

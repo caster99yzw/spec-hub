@@ -2,7 +2,7 @@
 
 CLI-First 垂直 Spec 生命周期管理、支持 Claude Code 和 OpenAI Codex 的多会话桌面工作台与声明式生命周期插件系统。
 
-> 仓库版本 **v0.11.0** · 对应工具版本 **v0.11.0** · 版本日期 **2027-01-01**
+> 仓库版本 **v0.12.0** · 对应工具版本 **v0.12.0** · 版本日期 **2027-01-02**
 
 ## 查看仓库与工具版本
 
@@ -15,7 +15,7 @@ CLI-First 垂直 Spec 生命周期管理、支持 Claude Code 和 OpenAI Codex �
 在仓库根目录运行 `spechub version --json` 可供脚本比较两个版本。以下是版本一致时的输出。
 
 ```json
-{"tool_version": "0.11.0", "release_date": "2027-01-01", "repo_version": "0.11.0"}
+{"tool_version": "0.12.0", "release_date": "2027-01-02", "repo_version": "0.12.0"}
 ```
 
 命令只检查当前目录的 `pyproject.toml`。目录中没有该文件或项目名不是 `spec-hub` 时，仓库版本显示为 `N/A`，JSON 中为 `null`。版本不同仍返回成功，脚本应自行比较两个字段。要定位具体源码提交，另用 `git rev-parse --short HEAD`。
@@ -45,6 +45,14 @@ spechub install-shortcut  # 可选，生成桌面快捷方式
 
 左下角 **设置 → 外观** 可切换全浅色（默认）与柔和深色，即时生效，无需保存 Agent 配置。浏览器按同源在本机保存 `spechub.appearance`。禁用存储时选择仅在当前页面生效。桌面端更换端口或临时用户目录后可能恢复默认值。
 
+起草时先用真实操作核对需求，保留关键取舍、失败恢复和交互稿。小需求可以只写一个阶段和一条结果型 TODO。仅讨论、部分保存或无法开工时，Agent 用末行单独的 `[TASK:pending]` 表示本轮不送审。此标记仅用于起草或实施，不能跳过已启动的审查。
+
+保存定稿后点击 **开始执行**，工作台会保留打开的草稿供回看，并以原 Agent 配置启动独立实施会话。已有实施会话会继续使用。若旧任务显示开发中却仍在草稿终端，先核对是否已开工，再用 **启动实施会话** 恢复。调用派发接口恢复误派阶段时，必须同时传入当前工作流 `version`、`repeat: true` 和核对过的 `recover_session_id`。会话变化后需重新核对。
+
+默认一次只执行一个阶段。点击 **查看结果**，可查看当前 TODO、必验结果和可选观察。若还有下一阶段，可在这里查看具体目标并确认安排，通过前可在阶段栏撤回。暂停、换会话或修改阶段目标后需重新安排。普通“继续”只接续原任务。指令送达不明时，先到主会话确认是否已执行，避免重发。
+
+主会话可单独写一行 `[进度] 正在补查交接`，按 `[必验通过] 接单 | 验证报告路径` 或 `[可选未验证] 桌面缩放 | 当前环境缺少桌面` 报告检查。补验沿用同一阶段、同一名称。必验失败或未验证时从 **查看选择** 进入，可等待补验或先看调整建议。只有确认调整范围才会移出本阶段必验，原结果保留在工作流记录、复审提示和归档结果中，不改变全局偏好。
+
 阶段栏只读，标记当前阶段和 TODO 进度。执行按钮显示工作流确定的目标阶段。送达不明时先核对主会话。审查受阻时可用“定位到会话”返回已关联的后台主会话，定位不会重新派发。
 
 ## 选择 Agent、模型和 Effort
@@ -68,6 +76,7 @@ spechub install-shortcut  # 可选，生成桌面快捷方式
 - **恢复或切换**。工作台恢复时使用该工作目录和会话类型最近保存的绑定。Claude 用原会话 UUID，Codex 用线程 ID。要换 Agent，先结束主会话，再点 **新主会话**。旧记录保留，新的 Agent 不会获得旧会话的原生上下文。Chat 和语义增强页签每次新建。
 - **终端操作**。直接在 Claude Code 或 Codex 终端输入，使用原生快捷键、斜杠命令和审批界面。首次使用请按 CLI 提示登录并确认项目权限。Codex 可用 `/model` 切换当前会话模型。工作台只在读取模型列表时调用 `codex app-server`。
 - **阶段派发**。保存只定稿。“开始执行”和阶段栏使用同一个派发操作，优先使用空闲主会话。已有派发记录时请先核对终端输入，再决定是否重新执行。审查、升级、轮次耗尽和中断期间请在原会话处理，重连不会补发。
+- **暂停与继续**。在阶段栏暂停后可以问进度和改文件。继续时先核对外部操作和工作区变化，保留用户修改。暂停前在复核的任务沿用原轮次。达到上限后，按剩余工作选择继续复核一次或继续整改。只差复核时写 `[NEXT_CMD] 仅复核：<复核范围>`，仍需改动时直接写整改事项。普通追问不会重置预算。等待人工确认时，普通“继续”不能解除门禁。明确要求“继续整改”才重新开始阶段内整改，已拦截的指令不会被重发。
 - **自动 Review**。Claude 通过 Hooks、Codex 通过本地会话日志（`CODEX_HOME/sessions`，默认 `~/.codex/sessions`）识别回合结束。工作台会忽略转录路径指向 `.claude/projects` 下其他项目的 Claude Hook。请保持同一线程，使用工作台新建或恢复会话。禁用日志或在终端内切换线程会影响自动 Review 和恢复。
 - **数据与兼容性**。设置和绑定保存在当前数据目录的 SQLite 中，Codex 提炼直接读取 CLI 的本地会话记录，不改动 CLI 全局配置。未保存设置时，有 Claude 历史或已安装 Claude 的环境优先使用 Claude，仅检测到 Codex 的新环境默认用 Codex。已有 Claude 会话可继续恢复。缺少原 CLI 时需重新安装或显式新建会话。
 - **接口**。`GET /api/agents` 返回 CLI 检测结果和设置，`PUT /api/agents` 接收完整的 `settings` 对象，`GET /api/agents/codex/models` 读取本机模型目录。设置只保存 Agent、模型和 Effort，不保存登录凭据。
@@ -139,13 +148,17 @@ spec-hub/
   - CLI 和工作台按当前 Spec 所属工作区解析案例和变更项目，支持未单独登记的 `.xbd/repos/*` 和 `.gitmodules` 子仓，工作区外按登记名称查找。若所选名称在工作区内对应多个仓库，整批请求会在启动前被拒绝。未指定变更项目时默认使用 Spec 所属项目。
   - `--print-prompt` 或 `--json` 只预览，不分配目录或启动 Agent。实启时在目标仓的 `outputs/verify/` 下独占本次目录，通过 `SPECHUB_VERIFY_OUTPUT_DIR` 传给 Agent，报告写入 `report.md`。CLI 直接执行不登记页签。工作台托管运行另存 `terminal.log`，主动关闭后不再恢复。Stop 放行不代表验证通过。
 - **工程偏好与三域 Review（Spec / Coding / Lesson）**
+  - `spechub pref context <slug> --scope spec|coding|lesson [--json]` 按文档所属项目查看内置摘要和当前生效的 Reviewer 判断、来源与例外。
+  - `spechub pref suggest <slug> --scope spec|coding|lesson --topic <主题键> --evidence <脱敏依据> --previous <原判断> --rule <建议> --exception <反例> [--conflict <冲突及损失>]` 只登记建议。同一项目、阶段、主题和依据复用原决定。先核对已有偏好及送达情况，单次例外不提议。
+  - 在「Reviewer 人设」右上角打开「偏好建议」，集中查看所有项目的待确认和已暂缓建议。数字为待处理总数，已采用、拒绝或撤销的建议可在「已处理」中回看。核对前后差异和当前工程偏好原文，修改措辞及反例、选择范围后确认，也可暂缓、拒绝、修订或撤销。默认限来源项目，全局会分享判断和反例。相同阶段与主题的项目决定优先。决定与依据保存在当前数据目录的数据库中，不改写内置文件。更新冲突时刷新重核，建议不阻塞归档。
+  - 新建与恢复会话按当前阶段提供依据。Claude 的提交钩子会重新读取，运行中的 Codex 通过上面的 context 命令重新核对。「查看结果」展示当前适用项，实际采用情况需结合交付结果判断。
   - `spechub pref list [--project <name>] [--scope spec|coding|lesson|all] [--json]`
   - `spechub review prompt <spec|coding|lesson> <slug> [--phase <P1>] [--round N] [--series ID] [--json]`
   - Spec 和 Lesson 首轮通读，Coding 首轮覆盖本阶段。三域工作流复审仅在同一主会话、原生线程和基线均可核实时复用未变材料，复核遗留问题、上轮开始以来的变化及受影响路径。会话或线程变化、README（含子目录）、偏好、模板或历史材料变化，以及无法还原差异时完整复读，轮次预算不重置。Spec 和 Lesson 脱离工作流时按全面审查处理。
   - Coding Review 测试前说明复用证据、定向检查与理由。仅用户要求、影响扩大无法定向覆盖或基线失效无法局部重建时可全量回归，执行前说明原因。
   - 工作流自动提供阶段与轮次。手动审查用 `spechub review prompt coding <slug> --phase P1 --round 1 --series demo-01`，同组递增轮次，新一组换 ID。非工作流下省略轮次和组名仅预览。每轮首次读取固定 SQLite 基线，同轮重读不覆盖。Git 忽略文件与外部环境需单独核对。
   - 回复前运行 `spechub review record <slug> --phase P1 --round 1 --issues "修订路径及遗留问题" --evidence "检查命令、结果及证据路径"`，手动审查附同一 `--series ID`。记录不含凭据。缺失基线或证据时先定向重建。
-  - 偏好源码真源位于 `spec_hub/assets/preferences/pref-*.md`（支持 `spec_hub/assets/preferences/<project>/*.md` 项目级 overlay）；工作台由单一持久化 `WorkflowStore`（纯函数 Reducer + SQLite 事件流）驱动三域阶段内可见终端自动 Review（默认轮次上限：Spec 2 轮 / Coding 每 Phase 3 轮 / Lesson 2 轮，回复末行输出 `[TASK:passed]` / `[TASK:review]` / `[TASK:escalated]` 驱动状态流转，本轮修改过文件时必须复审，若已达轮次上限则停在 `max_rounds` 等待人工介入，不能自行通过或推进 Phase），跨阶段与修改 Skill/Preference 一律留给 L2 人工确认，左下角「Reviewer 人设」入口专门以 `spec-hub` 为 `cwd` 迭代人设与内置 Prompt/Skill。
+  - 偏好源码真源位于 `spec_hub/assets/preferences/pref-*.md`（支持 `spec_hub/assets/preferences/<project>/*.md` 项目级 overlay）；工作台由单一持久化 `WorkflowStore`（纯函数 Reducer + SQLite 事件流）驱动三域阶段内可见终端自动 Review。完整交付用 `[TASK:review]` 送审，单次保存和进度答复不触发送审（默认轮次上限：Spec 2 轮 / Coding 每 Phase 3 轮 / Lesson 2 轮，回复末行输出 `[TASK:passed]` / `[TASK:review]` / `[TASK:escalated]` 驱动状态流转，本轮修改过文件时必须复审，若已达轮次上限则停在 `max_rounds` 等待人工介入，不能自行通过或推进 Phase），跨阶段与修改 Skill/Preference 一律留给 L2 人工确认，左下角「Reviewer 人设」入口专门以 `spec-hub` 为 `cwd` 迭代人设与内置 Prompt/Skill。
 - **生命周期插件**
   - `spechub plugin install <local_dir_or_git_url> [--ref R] [--projects P1,P2]`
   - `spechub plugin uninstall <name>`
@@ -162,7 +175,7 @@ spec-hub/
 
 归档前检查登记的源文档。文件已被外部工具移至项目的 `.claude/spec/archive/` 时，尝试按文件名或 slug 找回。两处都缺失时，CLI 返回非零退出码，工作台归档接口返回 404，保留原状态且不发起发布。
 
-开发中的 Spec 完成全部阶段 TODO 后，点击 **归档**。核对弹窗中的 origin 地址和当前分支，选择一种策略。点击 **发布并归档** 即授权本次提交和推送。工作台会为同一项目、分支和远端记住上次使用的策略。
+开发中的 Spec 完成全部阶段 TODO、解决必验缺口并通过阶段审查后，点击 **归档**。确认前核对项目、实际仓库、交付结果和未验项。仅归档与强制归档均不触发发布。远端已核验但本地归档失败时，重试会先复查远端，一致时仅补做本地归档。核对弹窗中的 origin 地址和当前分支，选择一种策略。点击 **发布并归档** 即授权本次提交和推送。工作台会为同一项目、分支和远端记住上次使用的策略。
 
 | 选择 | 执行内容 |
 | --- | --- |
@@ -172,7 +185,7 @@ spec-hub/
 
 **归档中** 是后台任务分组。可切换到其他 Spec 继续工作，保持工作台运行即可。打开原 Spec 的「归档」终端可查看审查、测试、构建结果及权限请求。归档 Agent 读取 Spec 和可用的开发记录、工作流、Review、Verify 路径。可在 **Agent 设置 → 按会话类型覆盖默认设置 → Archive 归档** 选择模型和 Effort。通用规则见 [归档执行规范](spec_hub/assets/archive.md)，项目补充要求可写入数据目录下的 `archives/<项目名>.md`。
 
-**失败恢复**。审核、构建、推送或远端核验失败时，Spec 保持开发中，侧栏显示「等待处理」。修复后点 **继续归档**。已记录审核通过的提交时直接复核并重试发布，不重复提交或覆盖标签。中断后首次打开工作台会保留任务，须手动继续。Git 推送和本地归档不能跨系统回滚，若推送成功后本地归档失败，重试会先检查远端是否已一致。
+**失败恢复**。审核、构建、推送或远端核验失败时，Spec 保持开发中，侧栏显示「等待处理」。修复后点 **继续归档**。已记录审核通过的提交时只能继续原任务，直接复核并重试发布，不重复提交或覆盖标签。强制归档保留未勾选的 TODO 和未验项，不将其计为完成。中断后首次打开工作台会保留任务，须手动继续。Git 推送和本地归档不能跨系统回滚，若推送成功后本地归档失败，重试会先检查远端是否已一致。
 
 发布要求项目根目录就是仓库根目录，origin 有唯一且相同的读写地址，远端支持原子推送。每次任务只接受起始提交或其直接后继的一个新提交，工作区须干净。远端已有分支须位于起始提交或目标提交。发布不强推、不上传 PyPI 或 GitHub Release 附件。测试与构建由 Agent 按项目规范执行并报告，工作台独立检查 Git 状态和远端引用。确认成功后执行正式归档并排队提炼 Lesson。强制归档、自动接单和 `spechub archive <slug>` 不会发起推送。
 
@@ -280,7 +293,7 @@ python -m pytest verify/e2e/test_intake_e2e.py verify/e2e/test_plugins_e2e.py -v
 python -m pytest verify/e2e/test_intake_e2e.py verify/e2e/test_plugins_e2e.py verify/e2e/test_archive_local_e2e.py -v -ra
 ```
 
-明确要求全量、影响面无法界定或发布验收要求时，按 [全量步骤与覆盖索引](verify/e2e/coverage.md) 核对清单、执行 `python -m pytest verify/e2e/ -v -ra` 并单独记录人工专项。Agent 用例使用隔离配置和本地模拟响应，无需登录或调用在线模型。全量通过要求零失败、零跳过。
+明确要求全量、影响面无法界定或发布验收要求时，按 [全量步骤与覆盖索引](verify/e2e/coverage.md) 核对清单、执行 `python -m pytest verify/e2e/ -v -ra` 并单独记录人工专项。Agent 功能测试只使用隔离配置、离线探针和本地模拟响应。开发、Review、归档和发布验收均不做 Claude Code 或 Codex 的账号认证、在线模型实测或跨 Agent 实测，不将这些项目列为缺口、跳过项或待补任务。全量通过要求零失败、零跳过。
 
 `-CheckOnly` 仅验证和打包，不创建标签。涉及工作台、终端或自动流程的发布验收还须在验包后，从源码目录外运行验包环境的 `.venv/release-check/Scripts/spechub.exe --data-dir <隔离目录> ui --port 18763 --no-browser`（使用绝对路径及空闲端口）。保存首页截图、`/api/health` 原文，与 `version --json` 对照版本、日期与数据路径，关闭后检查监听及子进程释放。
 

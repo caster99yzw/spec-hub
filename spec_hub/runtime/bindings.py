@@ -18,7 +18,7 @@ VALID_SESSION_STATUSES = ("running", "waiting", "idle", "exited")
 def binding(store, slug, cwd, role):
     with store.connect() as conn:
         return conn.execute(
-            """SELECT b.profile, b.thread_id
+            """SELECT b.profile, b.thread_id, s.mode
                FROM agent_bindings b LEFT JOIN sessions s ON s.id=b.session_id
                WHERE b.slug=? AND b.cwd=? AND b.role=?
                  AND (b.role='reviewer' OR s.spec_id=(SELECT id FROM specs WHERE slug=b.slug))
@@ -220,9 +220,10 @@ class AgentBindings:
         spec_id: int | None,
         saved_csid: str | None,
         cwd: str,
+        mode: str | None = None,
     ) -> str | None:
         """Return the latest Claude session UUID for this spec that actually has a transcript in `cwd`."""
-        if saved_csid and transcript._claude_session_transcript_exists(saved_csid, cwd=cwd):
+        if mode is None and saved_csid and transcript._claude_session_transcript_exists(saved_csid, cwd=cwd):
             return saved_csid
         if spec_id is None:
             return None
@@ -232,13 +233,13 @@ class AgentBindings:
                 SELECT claude_session_id
                 FROM sessions
                 WHERE spec_id = ?
-                  AND mode IN ('create', 'implement')
+                  AND mode IN ('create', 'implement') AND (? IS NULL OR mode=?) AND cwd=?
                   AND claude_session_id IS NOT NULL
                   AND claude_session_id != ''
                 ORDER BY started_at DESC
                 LIMIT 30
                 """,
-                (spec_id,),
+                (spec_id, mode, mode, cwd),
             ).fetchall()
         seen: set[str] = set()
         for r in rows:

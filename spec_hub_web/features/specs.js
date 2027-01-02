@@ -1,13 +1,13 @@
-import { state, getSpecSessions, getSpecSideSessions, aggregateSpecStatus, lifetime, listen } from "../core/state.js?v=62";
-import { escapeHtml, showBanner } from "../core/ui.js?v=62";
-import { api, readLatest } from "../core/http.js?v=62";
-import { selectSpec, renderWorkspace } from "./workspace.js?v=62";
-import { loadProjects } from "./projects.js?v=62";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=62";
-import { archiveLabel } from "./archive.js?v=62";
-import { renderPhasesBar } from "./workflow.js?v=62";
-import { renderTerminalTabs } from "./tabs.js?v=62";
-import { agentUI } from "./agents.js?v=62";
+import { state, getSpecSessions, getSpecSideSessions, aggregateSpecStatus, lifetime, listen } from "../core/state.js?v=72";
+import { escapeHtml, showBanner } from "../core/ui.js?v=72";
+import { api, readLatest } from "../core/http.js?v=72";
+import { selectSpec, renderWorkspace } from "./workspace.js?v=72";
+import { loadProjects } from "./projects.js?v=72";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=72";
+import { archiveLabel } from "./archive.js?v=72";
+import { renderPhasesBar } from "./workflow.js?v=72";
+import { renderTerminalTabs } from "./tabs.js?v=72";
+import { agentUI } from "./agents.js?v=72";
 
 const STATUS_GROUPS = [
   { key: "draft", label: "草稿" },
@@ -162,6 +162,7 @@ function specSummaryChanged(cur, summary) {
   if (
     cur.file_mtime_ns !== summary.file_mtime_ns ||
     cur.updated_at !== summary.updated_at ||
+    JSON.stringify(cur.preference_version) !== JSON.stringify(summary.preference_version) ||
     cur.status !== summary.status ||
     JSON.stringify(cur.archive_job) !== JSON.stringify(summary.archive_job) ||
     cur.title !== summary.title ||

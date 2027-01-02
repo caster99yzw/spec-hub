@@ -15,7 +15,7 @@ from spec_hub.database import SQLiteStore
 from spec_hub.runtime import claude as claude_launch, claude_transcript as transcript
 from spec_hub.runtime import codex as codex_launch, codex_rollout as codex
 from spec_hub.runtime.bindings import AgentBindings, binding
-from spec_hub.runtime.session import AgentSession, AgentTurn, SessionOutput
+from spec_hub.runtime.session import TERMINAL_REPORTS, AgentSession, AgentTurn, SessionOutput
 from spec_hub.runtime.settings import Profile, load_settings
 from spec_hub.runtime.terminal import TerminalProcess
 
@@ -32,9 +32,10 @@ class AgentRuntime:
         self.store = store
         self.bindings = AgentBindings(store)
         self.session_environment = session_environment
+        self.session_context: Callable[..., str] | None = None
         self.on_session_end: Callable[[int, str], bool] | None = None
         self.on_session_stop: Callable[[AgentSession, AgentTurn], None] | None = None
-        self.on_user_prompt: Callable[[AgentSession, dict[str, Any]], None] | None = None
+        self.on_user_prompt: Callable[[AgentSession, dict[str, Any]], dict | None] | None = None
         self._sessions: dict[str, AgentSession] = {}
         self._spec_session_index: dict[str, str] = {}
         self._spec_side_sessions: dict[str, list[str]] = {}
@@ -144,7 +145,7 @@ class AgentRuntime:
         if not session.is_side_tab and not self._owns_binding(session):
             return
         if event == "UserPromptSubmit":
-            self._notify_user_prompt(session, payload)
+            result["prompt_context"] = self._notify_user_prompt(session, payload)
         if event != "Stop" or result["status"] != "idle" or "hook_output" in result:
             return
         notify_main = self.on_session_stop if not session.is_side_tab and session.mode != "reviewer" else None
@@ -157,13 +158,17 @@ class AgentRuntime:
         if notify_main:
             notify_main(session, turn)
 
-    def _notify_user_prompt(self, session: AgentSession, payload: dict[str, Any]) -> None:
+    def _notify_user_prompt(self, session: AgentSession, payload: dict[str, Any]) -> str:
         if self.on_user_prompt is None or session.is_side_tab:
-            return
+            return ""
         try:
-            self.on_user_prompt(session, payload)
+            response = self.on_user_prompt(session, payload)
+            return (response or {}).get("context", "")
+        except RuntimeError as exc:
+            return f"尚未接续工作流，请先核对：{exc}"
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("Cannot reconcile user prompt")
+            return "无法核对当前工作流，继续前先核对任务和用户修改。"
 
     def handle_claude_hook(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Process an official Claude Code hook callback and persist authoritative state."""
@@ -226,6 +231,14 @@ class AgentRuntime:
                     if end_reason == "clear" and not self._shutting_down:
                         self._notify_session_end(session.spec_id, csid)
             self._dispatch_event(session, event_name, payload, result)
+            if event_name == "UserPromptSubmit":
+                context = result.pop("prompt_context", "")
+                if self.session_context:
+                    defaults = self.session_context(session.spec_slug, session.project_name, session.role, session.mode, True)
+                    context = "\n".join(filter(None, (context, defaults)))
+                if context:
+                    result["hook_output"] = {"hookSpecificOutput": {
+                        "hookEventName": event_name, "additionalContext": context}}
         except Exception:
             logging.getLogger(__name__).exception("Cannot process session event")
         return {"ok": True, **result}
@@ -252,10 +265,15 @@ class AgentRuntime:
     def _codex_event(self, session: AgentSession, event: str, payload: dict[str, Any]) -> None:
         if session.terminal.stop_event.is_set():
             return
+        if event == "PromptText":
+            if self._owns_binding(session):
+                self._notify_user_prompt(session, payload)
+            return
         if event == "ThreadPersisted":
             if not session.is_side_tab and not self._owns_binding(session):
                 return
             session.thread_id = payload["thread_id"]
+            session.ready_event.set()
             session.transcript_path = payload["path"]
             self.bindings.bind(session)
             if session.spec_id is not None and not session.is_side_tab:
@@ -264,6 +282,9 @@ class AgentRuntime:
                     transcript_path=session.transcript_path, mode=session.mode, cwd=session.cwd,
                 )
             return
+        if event == "UserPromptSubmit":
+            # Lifecycle changes between turns are not edits by the next prompt.
+            session.document_state = self._document_state(session.document)
         # A shell command can update a central Spec outside the worktree diff.
         if event == "Stop":
             current = self._document_state(session.document)
@@ -306,6 +327,8 @@ class AgentRuntime:
         if not is_side_tab and reuse_existing and spec_slug:
             existing = self.get_session_for_spec(spec_slug)
             if existing and existing.compute_live_status() != "exited":
+                if existing.spec_id != spec_id or existing.cwd != cwd:
+                    raise RuntimeError("会话与当前项目不一致，请核对项目和文档")
                 if initial_input:
                     self.submit_line(existing.session_id, initial_input)
                 return existing
@@ -317,12 +340,24 @@ class AgentRuntime:
         ) else None
         if previous:
             profile = Profile.model_validate_json(previous["profile"])
-            thread_id = previous["thread_id"]
+            if role == "main" and previous["mode"] != mode:
+                # Never inherit a draft system prompt, even on restart.
+                resume, claude_session_id, thread_id = False, None, None
+            else:
+                thread_id = previous["thread_id"]
         elif command:
             profile = Profile(agent="codex" if Path(command).stem.lower() == "codex" else "claude")
         elif resume and claude_session_id and not profile:
             profile = Profile(agent="claude")
         profile = profile or load_settings(self.store).resolve(role)
+        if self.session_context:
+            context = self.session_context(spec_slug, project_name, role, mode, bool(previous or claude_session_id))
+            if context:
+                # Codex resume replays the original developer message. Deliver the current
+                # snapshot with an existing launch request, never invent a user turn.
+                if profile.agent == "codex" and resume and thread_id and initial_input:
+                    initial_input = context + "\n\n" + initial_input
+                append_system_prompt = "\n".join(filter(None, (append_system_prompt, context)))
         is_codex = profile.agent == "codex"
         base_cmd = command or shutil.which(profile.agent)
         if not base_cmd:
@@ -346,6 +381,7 @@ class AgentRuntime:
                 resumable_sid = self.bindings.resolve_resumable_claude_session_id(
                     spec_id=spec_id,
                     saved_csid=eff_claude_sid,
+                    mode=mode if previous and role == "main" else None,
                     cwd=cwd,
                 )
             else:
@@ -440,6 +476,8 @@ class AgentRuntime:
                             session.document = Path(doc["file_path"])
                             session.document_state = self._document_state(session.document)
                 session.apply_hook_event({"event": "SessionStart"})
+                # Codex has no SessionStart hook. Wait for its interactive prompt.
+                session.ready_event.clear()
             if spec_id is not None and eff_claude_sid:
                 try:
                     self.bindings.record_spec_claude_session(
@@ -464,6 +502,11 @@ class AgentRuntime:
                 if is_side_tab:
                     self._spec_side_sessions.setdefault(spec_slug, []).append(session_id)
                 else:
+                    old = self._sessions.get(self._spec_session_index.get(spec_slug))
+                    if (mode == "implement" and old and old.mode == "create"
+                            and old.spec_id == spec_id and old.cwd == cwd and old.status != "exited"):
+                        old.draft_history = True
+                        self._spec_side_sessions.setdefault(spec_slug, []).append(old.session_id)
                     self._spec_session_index[spec_slug] = session_id
         terminal.start(session.observe_output, lambda: self._on_exit(session))
 
@@ -492,8 +535,11 @@ class AgentRuntime:
         return session
 
     def _on_exit(self, session: AgentSession) -> None:
+        was_active = session.compute_live_status() in {"running", "waiting"}
         session.notify_exit()
         try:
+            if was_active and session.hook_driven and self._owns_binding(session) and self.on_session_stop:
+                self.on_session_stop(session, AgentTurn(user_interrupted=True, turn_id="exit-" + session.session_id))
             if session.on_turn_end:
                 session.on_turn_end(session, AgentTurn(user_interrupted=True))
         except Exception:
@@ -559,13 +605,35 @@ class AgentRuntime:
                 self.sync_session_from_pid_file(s)
         return [s.to_summary() for s in sessions]
 
-    def write_input(self, session_id: str, data: str) -> None:
+    def write_input(
+        self, session_id: str, data: str, *, human: bool = True,
+        expected_input: int | None = None,
+    ) -> None:
         session = self.get_session(session_id)
         if not session:
             raise KeyError(f"Session '{session_id}' not found")
-        if session.compute_live_status() == "exited":
-            raise RuntimeError(f"Session '{session_id}' has already exited")
-        session.terminal.write(data)
+        # Serialize the check and PTY write, but never block typing during a paste delay.
+        with session.input_lock:
+            if session.compute_live_status() == "exited":
+                raise RuntimeError(f"Session '{session_id}' has already exited")
+            if expected_input is not None and (session.input_revision != expected_input or session.status == "waiting"):
+                raise RuntimeError("终端输入或审批状态已变化，已取消自动提交")
+            if human and data and not TERMINAL_REPORTS.fullmatch(data):
+                with session.lock:
+                    session.pending_input = data not in ("\x03", "\x15")
+                    session.input_revision += 1
+                    if data.endswith(("\r", "\n")):
+                        session.submitted_revision = session.input_revision
+            if not human and data != "\r":
+                # A cancelled paste remains in the TUI until explicitly submitted or cleared.
+                with session.lock:
+                    if session.pending_input:
+                        raise RuntimeError("主会话有未提交输入")
+                    session.pending_input = True
+            session.terminal.write(data)
+            if not human and data == "\r":
+                with session.lock:
+                    session.pending_input = False
         with session.lock:
             session.last_output_ts = time.monotonic()
             if session.status != "exited" and not session.hook_driven:
@@ -579,6 +647,7 @@ class AgentRuntime:
         enter_delay: float | None = None,
         retry_enter_interval: float = 1.5,
         max_enter_retries: int = 2,
+        expected_input: int | None = None,
         wait_for_enter: bool = False,
     ) -> None:
         """Write text to PTY then send CR separately so TUI apps (e.g. Claude Ink) submit it.
@@ -591,11 +660,16 @@ class AgentRuntime:
         if session is None:
             raise KeyError(f"Session not found: {session_id}")
         with session.lock:
+            if expected_input is not None and session.input_revision != expected_input:
+                raise RuntimeError("终端输入已变化，已取消自动提交")
+            if session.pending_input or session.status == "waiting":
+                raise RuntimeError("主会话有未提交输入")
+            input_revision = session.input_revision
             baseline_submits = session.prompt_submit_count
             track_hook_ack = session.profile.agent == "claude" and bool(session.hook_driven or session.hook_settings_file)
 
         if body:
-            self.write_input(session_id, body)
+            self.write_input(session_id, body, human=False, expected_input=input_revision)
         if text.endswith(("\r", "\n")):
             eff_delay = (
                 enter_delay
@@ -609,14 +683,14 @@ class AgentRuntime:
             if wait_for_enter:
                 if session.terminal.stop_event.wait(eff_delay):
                     raise RuntimeError("Session stopped before submission")
-                self.write_input(session_id, "\r")
+                self.write_input(session_id, "\r", human=False, expected_input=input_revision)
                 return
 
             def _press_enter_with_ack() -> None:
                 if eff_delay > 0 and session.terminal.stop_event.wait(eff_delay):
                     return
                 try:
-                    self.write_input(session_id, "\r")
+                    self.write_input(session_id, "\r", human=False, expected_input=input_revision)
                 except Exception:
                     return
 
@@ -636,7 +710,7 @@ class AgentRuntime:
                         if session.status != "idle":
                             return
                     try:
-                        self.write_input(session_id, "\r")
+                        self.write_input(session_id, "\r", human=False, expected_input=input_revision)
                     except Exception:
                         return
 
@@ -662,7 +736,7 @@ class AgentRuntime:
             session.watcher.join(timeout=2)
         if session.compute_live_status() != "exited":
             session.notify_exit()
-        if session.is_side_tab and session.spec_slug:
+        if (session.is_side_tab or session.draft_history) and session.spec_slug:
             with self._lock:
                 slist = self._spec_side_sessions.get(session.spec_slug)
                 if slist:
