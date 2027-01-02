@@ -139,13 +139,19 @@ def wait_state(client, expected):
     return wait_for(reached, timeout=30)
 
 
-def start_review(hub, client, agent_bin, policy, *, fail_build=False):
+def start_review(hub, client, agent_bin, policy, *, fail_build=False, version_only=False):
     root, remote = repository(hub.output_dir)
+    if version_only:
+        (root / "VERSION").write_text("0.9.0\n", encoding="ascii")
+        run(root, "add", "--", "VERSION")
     run(root, "commit", "--allow-empty", "-m", "base")
     check_targets(hub.output_dir, root)
     run(root, "push", "origin", "release-test")
     register(client, root)
-    (root / "feature.txt").write_text("feature\n", encoding="utf-8")
+    if version_only:
+        (root / "VERSION").write_text("1.0.0\n", encoding="ascii")
+    else:
+        (root / "feature.txt").write_text("feature\n", encoding="utf-8")
     initial = snapshot(hub, client, root, remote)
     assert initial["commits"] == initial["remote_commits"] == 1 and initial["archive_count"] == 0
     shutil.copyfile(Path(__file__).with_name("publication_probe.py"), agent_bin / "publication_probe.py")
@@ -169,6 +175,20 @@ def start_review(hub, client, agent_bin, policy, *, fail_build=False):
     assert len([line for line in inputs(hub, sid) if line.strip()]) == 1
     assert (hub.data_dir / "build.txt").read_text() == run(root, "rev-parse", "HEAD")
     return root, remote, plan, sid, ready.read_text()
+
+
+def test_version_only_delivery(probe_workbench, agent_bin):
+    hub = probe_workbench
+    with httpx.Client(base_url=hub.base_url, timeout=20) as client:
+        root, remote, _, sid, marker = start_review(hub, client, agent_bin, "release", version_only=True)
+        assert run(root, "diff", "--name-only", "HEAD^", "HEAD") == "VERSION"
+        built = (hub.data_dir / "build.txt").read_text()
+        assert marker.endswith(f" {built} v1.0.0]")
+        check_targets(hub.output_dir, root)
+        hook(hub, client, sid, last_assistant_message=marker).raise_for_status()
+        wait_state(client, "archived")
+        assert run(remote, "rev-parse", "v1.0.0^{commit}") == built
+        assert run(remote, "rev-parse", "release-test") == built
 
 
 @pytest.mark.parametrize("fault", ["reject", "after-push", "push-only"])
@@ -378,6 +398,248 @@ class TestArchiveRelease(unittest.TestCase):
         self.assertEqual(self.current()["status"], "archived")
         self.assertEqual(git(self.remote, "rev-parse", "release-test"), oid)
         self.assertEqual(git(self.remote, "rev-parse", "v1.0.0"), tag)
+
+    def test_redirect_without_checkout_and_cancel_push(self):
+        git(self.repo, "branch", "master")
+        session = self.start()
+        self.state.sessions.handle_claude_hook(session.session_id, {
+            "event": "UserPromptSubmit", "prompt": "改到 master，先只在本地提交，别推送。"
+        })
+        for text in ("直接提交到 Master 分支上", "别切分支", "先在本地先在本地提到 Master 分支。别去推送"):
+            self.state.archives.change_request(session, text)
+            self.assertEqual(self.current()["archive_job"]["state"], "reviewing")
+        job = self.current()["archive_job"]
+        self.assertEqual((job["policy"], job["target"]["branch"]), ("local", "master"))
+        oid = self.ready(session, "-")
+        self.assertEqual(git(self.repo, "branch", "--show-current"), "release-test")
+        self.assertEqual(git(self.repo, "rev-parse", "master"), oid)
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        self.assertFalse(git(self.repo, "tag"))
+        self.assertTrue(self.current()["ext_data"]["release"]["local"])
+        self.distill.assert_called_once()
+
+    def test_revise_after_failed_checks_and_publish_once(self):
+        git(self.repo, "switch", "-c", "feature")
+        self.plan = self.client.get(self.path).raise_for_status().json()
+        self.plan["policy"] = "push"
+        session = self.start()
+        session.on_turn_end(session, AgentTurn(last_assistant_text="测试失败"))
+        self.assertEqual(self.current()["archive_job"]["state"], "paused")
+        for text in ("那你修复呀", "直接提交到 release-test 分支上", "别切分支",
+                     "先在本地先在本地提到 release-test 分支。别去推送", "提交呀！",
+                     "你帮我做不行吗？", "没事，你确保完成活就行了"):
+            self.state.sessions.handle_claude_hook(session.session_id, {"event": "UserPromptSubmit", "prompt": text})
+            self.assertEqual(self.current()["archive_job"]["state"], "reviewing", text)
+        self.assertEqual(self.current()["archive_job"]["policy"], "local")
+        oid = self.ready(session, "-")
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        self.assertEqual(git(self.repo, "branch", "--show-current"), "feature")
+        self.assertEqual(git(self.repo, "rev-parse", "release-test"), oid)
+        self.state.archives.change_request(session, "打标签推送")
+        job = self.state.archives.jobs()[self.spec["id"]]
+        session.on_turn_end(session, AgentTurn(
+            last_assistant_text=f"[ARCHIVE_READY {job['nonce']} {oid} v1.0.0]"))
+        self.state.archives.close()
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), oid)
+        self.assertEqual(git(self.remote, "rev-parse", "v1.0.0^{commit}"), oid)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), oid)
+        self.distill.assert_called_once()
+
+    def test_malformed_change_cannot_grant_publication(self):
+        self.plan["policy"] = "local"
+        session = self.start()
+        git(self.repo, "branch", "topic")
+        for text in ("推 送", "打标签\n推送", "改到 topic，保留原分支，推送", "改到 to pic，推送"):
+            self.state.archives.change_request(session, text)
+            job = self.current()["archive_job"]
+            self.assertEqual((job["state"], job["policy"], job["target"]["branch"]),
+                             ("paused", "local", "release-test"), text)
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        self.assertFalse(git(self.remote, "tag"))
+
+    def test_check_conflict_without_deleting_history(self):
+        git(self.repo, "branch", "master")
+        session = self.start()
+        text = "Master 有冲突，就把 Master 冲突的那个 Commit 干掉"
+        self.assertIn("无冲突", self.state.archives.change_request(session, text))
+        tree = git(self.repo, "rev-parse", "HEAD^{tree}")
+        other = git(self.repo, "commit-tree", tree, "-p", self.base, "-m", "other")
+        git(self.repo, "update-ref", "refs/heads/master", other, self.base)
+        message = self.state.archives.change_request(session, text)
+        self.assertIn(other[:7], message)
+        self.assertIn("不删除", message)
+        self.assertEqual(self.current()["archive_job"]["state"], "paused")
+        self.assertEqual(git(self.repo, "rev-parse", "master"), other)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.base)
+
+    def test_withdraw_push_during_preflight(self):
+        from spec_hub.runtime import git as runtime_git
+        self.plan["policy"] = "push"
+        session = self.start()
+        original = runtime_git.git
+        requests = []
+
+        def intercept(root, *args):
+            if args[0] == "ls-remote":
+                requests.append(args)
+                self.state.archives.change_request(session, "别推送")
+            return original(root, *args)
+
+        with patch.object(runtime_git, "git", side_effect=intercept):
+            oid = self.ready(session, "-")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        delivery = self.current()["ext_data"]["release"]
+        self.assertTrue(delivery["local"])
+        self.assertEqual(delivery["commit"], oid)
+        self.distill.assert_called_once()
+
+    def test_withdraw_followup_before_late_ready(self):
+        self.plan["policy"] = "local"
+        session = self.start()
+        oid = self.ready(session, "-")
+        archives = self.state.archives
+        archives.change_request(session, "打标签推送")
+        job = archives.jobs()[self.spec["id"]]
+        self.assertEqual(job["state"], "reviewing")
+        archives.change_request(session, "别推送")
+        archives.change_request(session, "继续")
+        session.on_turn_end(session, AgentTurn(
+            last_assistant_text=f"[ARCHIVE_READY {job['nonce']} {oid} v1.0.0]"))
+        archives.close()
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        self.assertFalse(git(self.remote, "tag"))
+        self.assertFalse(git(self.repo, "tag"))
+        job = archives.jobs()[self.spec["id"]]
+        self.assertEqual((job["state"], job["policy"]), ("done", "local"))
+        self.assertTrue(self.current()["ext_data"]["release"]["local"])
+        self.assertEqual(self.current()["ext_data"]["release"]["commit"], oid)
+        self.distill.assert_called_once()
+
+    def test_withdraw_followup_during_preflight_then_reauthorize(self):
+        from spec_hub.runtime import git as runtime_git
+        self.plan["policy"] = "local"
+        session = self.start()
+        oid = self.ready(session, "-")
+        archives = self.state.archives
+        archives.change_request(session, "提交并推送")
+        job = archives.jobs()[self.spec["id"]]
+        ready = AgentTurn(last_assistant_text=f"[ARCHIVE_READY {job['nonce']} {oid} -]")
+        original = runtime_git.git
+
+        def withdraw(root, *args):
+            if args[0] == "ls-remote":
+                archives.change_request(session, "别推送")
+            return original(root, *args)
+
+        with patch.object(runtime_git, "git", side_effect=withdraw):
+            session.on_turn_end(session, ready)
+            archives.close()
+        job = archives.jobs()[self.spec["id"]]
+        self.assertEqual((job["state"], job["policy"]), ("done", "local"))
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        archives.change_request(session, "继续")
+        self.assertEqual(archives.jobs()[self.spec["id"]]["state"], "done")
+        archives.change_request(session, "提交并推送")
+        session.on_turn_end(session, ready)
+        archives.close()
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), oid)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), oid)
+        self.distill.assert_called_once()
+
+    def test_followup_reuses_local_commit(self):
+        self.plan["policy"] = "local"
+        session = self.start()
+        oid = self.ready(session, "-")
+        self.assertEqual(self.current()["status"], "archived")
+        self.state.archives.change_request(session, "继续")
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        self.state.archives.change_request(session, "打标签推送")
+        job = self.state.archives.jobs()[self.spec["id"]]
+        session.on_turn_end(session, AgentTurn(
+            last_assistant_text=f"[ARCHIVE_READY {job['nonce']} {oid} v1.0.0]"))
+        self.state.archives.close()
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), oid)
+        self.assertEqual(git(self.remote, "rev-parse", "v1.0.0^{commit}"), oid)
+        self.assertEqual(self.current()["ext_data"]["release"]["tag"], "v1.0.0")
+        self.distill.assert_called_once()
+
+    def test_archived_followup_after_restart(self):
+        self.plan["policy"] = "local"
+        session = self.start()
+        oid = self.ready(session, "-")
+        self.state.sessions.stop_session(session.session_id)
+        archived = self.current()
+        plan = self.client.get(self.path).raise_for_status().json()
+        plan["policy"] = "push"
+        path = Path(archived["file_path"])
+        original = path.read_bytes()
+        stamp = path.stat()
+        path.write_bytes(original + b"change")
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(self.client.post(self.path, json=plan).status_code, 409)
+        path.write_bytes(original)
+        self.client.post(self.path, json=plan).raise_for_status()
+        self.state.archives.close()
+        self.assertEqual(self.current()["status"], "archived")
+        self.assertEqual(self.current()["file_path"], archived["file_path"])
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), oid)
+        self.assertEqual(self.client.post(self.path, json=plan).status_code, 409)
+        self.distill.assert_called_once()
+
+    def test_resume_external_archive_never_implies_push_success(self):
+        self.plan["policy"] = "push"
+        session = self.start()
+        session.on_turn_end(session, AgentTurn(user_interrupted=True))
+        git(self.repo, "add", "--", "example.txt")
+        git(self.repo, "commit", "-m", "external")
+        oid = git(self.repo, "rev-parse", "HEAD")
+        self.state.service.archive_spec("demo")
+        self.state.archives.change_request(session, "继续")
+        self.assertEqual(self.current()["archive_job"]["state"], "paused")
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        self.assertNotIn("release", self.current()["ext_data"])
+        git(self.repo, "push", "origin", "release-test")
+        path = Path(self.current()["file_path"])
+        original = path.read_bytes()
+        stamp = path.stat()
+        path.write_bytes(original + b"edited")
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertIn("正文已变化", self.state.archives.change_request(session, "继续"))
+        self.assertEqual(self.current()["archive_job"]["state"], "paused")
+        path.write_bytes(original)
+        message = self.state.archives.change_request(session, "继续")
+        self.assertIn(oid[:12], message)
+        self.assertNotIn("archive_job", self.current())
+        self.assertEqual(self.current()["ext_data"]["release"]["commit"], oid)
+        self.distill.assert_not_called()
+
+    def test_external_archive_requires_remote_evidence(self):
+        self.plan["policy"] = "push"
+        session = self.start()
+        session.on_turn_end(session, AgentTurn(user_interrupted=True))
+        git(self.repo, "add", "--", "example.txt")
+        git(self.repo, "commit", "-m", "external")
+        oid = git(self.repo, "rev-parse", "HEAD")
+        self.state.service.archive_spec("demo")
+        url = "/api/specs/demo/reconcile"
+        payload = {"content": self.current()["content"]}
+        self.assertEqual(self.client.post(url, json=payload).status_code, 409)
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
+        git(self.repo, "push", "origin", "release-test")
+        self.assertEqual(self.client.post(url, json=payload).raise_for_status().json()["commit"], oid)
+        self.assertNotIn("archive_job", self.current())
+        self.distill.assert_not_called()
+
+    def test_question_and_divergence_block_ready(self):
+        session = self.start()
+        git(self.repo, "commit", "--allow-empty", "-m", "other")
+        git(self.repo, "branch", "master")
+        for text in ("改到 master", "能不能打标签推送？", "继续"):
+            self.state.archives.change_request(session, text)
+            self.assertEqual(self.current()["archive_job"]["state"], "paused")
+        self.assertFalse(git(self.remote, "tag"))
+        self.assertEqual(git(self.remote, "rev-parse", "release-test"), self.base)
 
     def test_push_only(self):
         self.plan["policy"] = "push"

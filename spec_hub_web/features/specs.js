@@ -1,17 +1,16 @@
-import { state, getSpecSessions, getSpecSideSessions, aggregateSpecStatus, lifetime, listen } from "../core/state.js?v=72";
-import { escapeHtml, showBanner } from "../core/ui.js?v=72";
-import { api, readLatest } from "../core/http.js?v=72";
-import { selectSpec, renderWorkspace } from "./workspace.js?v=72";
-import { loadProjects } from "./projects.js?v=72";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=72";
-import { archiveLabel } from "./archive.js?v=72";
-import { renderPhasesBar } from "./workflow.js?v=72";
-import { renderTerminalTabs } from "./tabs.js?v=72";
-import { agentUI } from "./agents.js?v=72";
+import { state, getSpecSessions, getSpecSideSessions, aggregateSpecStatus, lifetime, listen } from "../core/state.js?v=73";
+import { escapeHtml, showBanner } from "../core/ui.js?v=73";
+import { api, readLatest } from "../core/http.js?v=73";
+import { selectSpec, renderWorkspace } from "./workspace.js?v=73";
+import { loadProjects } from "./projects.js?v=73";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=73";
+import { archiveLabel } from "./archive.js?v=73";
+import { renderPhasesBar } from "./workflow.js?v=73";
+import { renderTerminalTabs } from "./tabs.js?v=73";
+import { agentUI } from "./agents.js?v=73";
 
 const STATUS_GROUPS = [
   { key: "draft", label: "草稿" },
-  { key: "saved", label: "创建" },
   { key: "in_progress", label: "开发中" },
   { key: "archiving", label: "归档中" },
   { key: "archived", label: "归档" },
@@ -74,7 +73,7 @@ export function renderSpecGroups() {
   for (const grp of STATUS_GROUPS) {
     // Separate LESSON items into "提炼中" (draft/in_progress) and "教训" (saved/done/archived)
     const items = state.specs.filter((s) => {
-      if (s.archive_job) return grp.key === "archiving";
+      if (s.status !== "archived" && s.archive_job && s.archive_job.state !== "done") return grp.key === "archiving";
       if (grp.key === "lesson_distilling") {
         return s.kind === "lesson" && (s.status === "draft" || s.status === "in_progress");
       }
@@ -84,6 +83,7 @@ export function renderSpecGroups() {
       if (s.kind === "lesson") {
         return grp.key === "archived" && (s.status === "archived" || s.status === "done");
       }
+      if (s.status === "saved") return grp.key === "in_progress";
       return grp.key === "archived"
         ? s.status === "archived" || s.status === "done"
         : s.status === grp.key;
@@ -132,7 +132,7 @@ export function renderSpecGroups() {
         `;
         card.appendChild(row1);
 
-        const dateText = archiveLabel(sp) || (sp.doc_date || sp.created_at || "").slice(0, 10);
+        const dateText = archiveLabel(sp) || (sp.kind === "spec" && sp.status === "saved" && "待开工") || (sp.doc_date || sp.created_at || "").slice(0, 10);
         const row2 = document.createElement("div");
         row2.className = "spec-card-row2";
         row2.innerHTML = `
@@ -177,6 +177,7 @@ function specSummaryChanged(cur, summary) {
   if (JSON.stringify(cur.phases || []) !== JSON.stringify(summary.phases || [])) {
     return true;
   }
+  if (JSON.stringify(cur.ext_data) !== JSON.stringify(summary.ext_data)) return true;
   if (JSON.stringify(cur.workflow || null) !== JSON.stringify(summary.workflow || null)) {
     return true;
   }
@@ -212,10 +213,10 @@ async function refreshSelectedSpec(forceDetail = false) {
   if (state.selectedSpec !== cur || request !== detailRequest) return;
 
   state.selectedSpec = fresh;
-  if (cur.archive_job && fresh.status === "archived") {
+  if (cur.archive_job && cur.status !== "archived" && fresh.status === "archived") {
     const release = fresh.ext_data?.release;
     const label = release?.tag || release?.commit?.slice(0, 8);
-    showBanner(label ? fresh.code + " 已发布并归档 · " + label : fresh.code + " 已归档");
+    showBanner(release?.local ? fresh.code + " 已本地提交并归档 · " + label : label ? fresh.code + " 已发布并归档 · " + label : fresh.code + " 已归档");
     delete state.activeTabBySpec[slug];
     renderWorkspace();
     return;

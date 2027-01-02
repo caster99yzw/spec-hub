@@ -18,6 +18,8 @@ from typing import Any, Callable
 from spec_hub.config import PROMPTS_DIR
 from spec_hub.core.spec import SpecService
 from spec_hub.core import standards
+from spec_hub.core.delivery import document_key
+from spec_hub.core.workflow_store import WorkflowStore
 from spec_hub.runtime.claude_transcript import locate_claude_transcript
 from spec_hub.runtime.codex import executable as codex_executable
 from spec_hub.runtime.settings import load_settings
@@ -145,8 +147,8 @@ def parse_distill_response(raw_output: str) -> dict[str, Any] | None:
     """Parse headless `claude -p` output. Returns None for NO_LESSON, else structured lesson dict."""
     text = (raw_output or "").strip()
     if not text:
-        return None
-    if text.upper() == NO_LESSON_SENTINEL or text.splitlines()[0].strip().upper() == NO_LESSON_SENTINEL:
+        raise ValueError("提炼未返回自检结果")
+    if text.upper() == NO_LESSON_SENTINEL:
         return None
 
     m = _JSON_FENCE_RE.match(text)
@@ -167,7 +169,7 @@ def parse_distill_response(raw_output: str) -> dict[str, Any] | None:
     redlines = str(data.get("redlines") or "").strip()
     pitfalls = str(data.get("pitfalls") or "").strip()
     if not title or (not redlines and not pitfalls):
-        return None
+        raise ValueError("提炼结果缺少标题或正文")
 
     raw_paths = data.get("touched_paths")
     touched_paths: list[str] = []
@@ -345,6 +347,7 @@ class LessonDistiller:
     def __init__(
         self,
         service: SpecService,
+        sessions=None,
         *,
         llm_runner: Callable[[str, str | None], str] | None = None,
         min_user_turns: int = MIN_USER_TURNS,
@@ -353,6 +356,7 @@ class LessonDistiller:
         visible_distill_launcher: Callable[..., dict[str, Any] | None] | None = None,
     ) -> None:
         self.service = service
+        self.sessions = sessions
         self._llm_runner = llm_runner or self._run_headless
         self.min_user_turns = min_user_turns
         self.on_lesson_created = on_lesson_created
@@ -362,6 +366,7 @@ class LessonDistiller:
         self._active_key: tuple[int, str] | None = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._recovered = False
         self._worker: threading.Thread | None = None
         if auto_start:
             self.start()
@@ -398,8 +403,9 @@ class LessonDistiller:
             self._worker.start()
 
     def stop(self, timeout: float = 2.0) -> None:
-        self._stop_event.set()
-        self._queue.put(None)
+        with self._lock:
+            self._stop_event.set()
+            self._queue.put(None)
         worker = self._worker
         if worker and worker.is_alive():
             worker.join(timeout=timeout)
@@ -431,18 +437,24 @@ class LessonDistiller:
         csid = (claude_session_id or "").strip()
         if not spec_id or not csid or self._stop_event.is_set():
             return False
-        key = (int(spec_id), csid)
-        meta = self._lookup_spec_meta(int(spec_id))
         with self._lock:
-            if key in self._inflight:
-                return False
-            self._inflight[key] = {
-                "spec_id": int(spec_id),
-                "claude_session_id": csid,
-                **meta,
-                "state": "queued",
-            }
-        self._queue.put((int(spec_id), csid, force))
+            return self._enqueue_locked(int(spec_id), csid, force)
+
+    def _enqueue_locked(self, spec_id, csid, force, *, archive=None, retry=False):
+        key = (spec_id, csid)
+        if key in self._inflight or self._stop_event.is_set():
+            return False
+        meta = self._lookup_spec_meta(spec_id)
+        # Reserve the local queue slot before claiming ownership across processes.
+        if archive is not None and not self._claim_archive(archive, retry):
+            return False
+        self._inflight[key] = {
+            "spec_id": spec_id,
+            "claude_session_id": csid,
+            **meta,
+            "state": "queued",
+        }
+        self._queue.put((spec_id, csid, force))
         return True
 
     def get_status(self) -> dict[str, Any]:
@@ -467,11 +479,12 @@ class LessonDistiller:
         for the same Spec are consolidated into a single batch job (`csid='__spec_batch__'`) so
         archiving one Spec creates at most ONE visible draft LESSON card and terminal.
         """
-        pending = [
-            row
-            for row in self.service.specs.list_spec_claude_sessions(spec_id)
-            if row.get("distill_status") in (None, "", "pending")
-        ]
+        if self.visible_distill_launcher:
+            spec = self.service.specs.get_by_id(spec_id)
+            if spec and spec["status"] in ("done", "archived"):
+                return int(self.queue_archive(spec))
+        pending = [r for r in self.service.specs.list_spec_claude_sessions(spec_id)
+                   if r.get("distill_status") in (None, "", "pending")]
         if not pending:
             return 0
         if self.visible_distill_launcher is not None:
@@ -481,6 +494,174 @@ class LessonDistiller:
             if self.enqueue(spec_id, row["claude_session_id"], force=False):
                 count += 1
         return count
+
+    def set_paused(self, doc, paused):
+        status, message = ("paused", "提炼已暂停") if paused else ("running", "")
+        self._state(doc["source_spec_id"], status, message, lesson=doc)
+
+    def _state(self, source, status, error="", *, lesson=None):
+        if not source:
+            return
+        with self.service.store.connect() as conn:
+            conn.execute("""UPDATE specs SET ext_data_json=json_set(ext_data_json,
+                         '$.distillation', ?, '$.distill_error', ?, '$.distill_lesson', ?) WHERE id=?""",
+                         (status, error[:300], lesson and lesson["slug"], source))
+            if lesson:
+                conn.execute("""UPDATE spec_claude_sessions SET distill_status=?,distill_error=?
+                                WHERE spec_id=? AND lesson_id=?""",
+                             (status, error or None, source, lesson["id"]))
+
+    def queue_archive(self, spec, *, retry=False, recover=False):
+        from spec_hub.core.archive import owner_alive
+        data = spec["ext_data"]
+        status = data.get("distillation")
+        if status == "running":
+            if not recover or owner_alive(data.get("distill_owner")):
+                return False
+        elif status not in ((None, "queued", "failed", "paused") if retry else (None, "queued")):
+            return False
+        if spec["kind"] != "spec" or spec["status"] not in ("done", "archived") or data.get("exclude_from_search"):
+            return False
+        with self._lock:
+            return self._enqueue_locked(spec["id"], "__spec_batch__", False, archive=spec, retry=retry)
+
+    def _claim_archive(self, spec, retry):
+        data = spec["ext_data"]
+        with self.service.store.connect() as conn:
+            claim = conn.execute("""UPDATE specs SET ext_data_json=json_set(ext_data_json,
+                '$.distillation','running','$.distill_owner',?,'$.distill_error','',
+                '$.distill_attempt',?, '$.distill_manual',?) WHERE id=? AND json_extract(ext_data_json,'$.distillation') IS ?
+                AND json_extract(ext_data_json,'$.distill_owner') IS ?""",
+                (os.getpid(), 0 if retry else data.get("distill_attempt", 0), int(retry), spec["id"],
+                 data.get("distillation"), data.get("distill_owner")))
+            return bool(claim.rowcount)
+
+    def recover(self):
+        with self._lock:
+            if self._recovered:
+                return
+            self._recovered = True
+        with self.service.store.connect() as conn:
+            ids = [row[0] for row in conn.execute("""SELECT id FROM specs WHERE kind='spec'
+                   AND json_extract(ext_data_json,'$.distillation') IN ('queued','running')""")]
+        for source in ids:
+            self.queue_archive(self.service.specs.get_by_id(source), recover=True)
+
+    def _sources(self, spec):
+        paths, supplemental = [], []
+        if not Path(spec["file_path"]).is_file():
+            raise RuntimeError("归档文档不可读")
+        for row in self.service.specs.list_spec_claude_sessions(spec["id"]):
+            if row["distill_status"] == "skipped" and row["distill_error"] == "discarded_by_user":
+                continue
+            sid = row["claude_session_id"]
+            path = locate_claude_transcript(sid, transcript_path=row["transcript_path"],
+                                            cwd=row["cwd"] or spec["project_root_path"])
+            # Claude allocates a provisional UUID before the first SessionStart hook.
+            # Never treat a registered transcript that disappeared as an empty session.
+            if not path and not row["transcript_path"]:
+                continue
+            digest = clean_claude_transcript(path) if path else None
+            if not digest or not digest.digest_text:
+                raise RuntimeError("源会话暂时无法读取：" + sid)
+            (paths if digest.user_turns else supplemental).append((sid, str(path)))
+        if not paths:
+            raise RuntimeError("未找到可读的来源会话")
+        return paths + supplemental
+
+    def _run_archive(self, spec):
+        source = spec["id"]
+        lessons = [row for row in self.service.lessons.list_all(project=spec["project"], sync=False)
+                   if row["source_spec_id"] == source]
+        for lesson in lessons:
+            if lesson["status"] == "saved" and Path(lesson["file_path"]).is_file():
+                self.completed(lesson)
+                return
+            if lesson["status"] != "draft" or not Path(lesson["file_path"]).is_file():
+                self._state(source, "failed", "已有教训状态或文件异常，请核对后重试")
+                return
+            state = WorkflowStore(self.service.store).get_state(lesson["slug"])
+            if (state.task == "interrupted" and state.gate_reason.startswith("已停止安排")
+                    and not spec["ext_data"].get("distill_manual")):
+                self._state(source, "paused", "提炼已暂停", lesson=lesson)
+                return
+        for attempt in range(spec["ext_data"].get("distill_attempt", 0), 3):
+            if self._stop_event.is_set():
+                return
+            try:
+                result = self._launch_visible(spec, self._sources(spec))
+                if result and result["status"] in ("running", "done"):
+                    return
+                error = (result or {}).get("error", "提炼会话未启动")
+            except (OSError, RuntimeError, ValueError) as exc:
+                error = str(exc)
+            if attempt < 2 and self._stop_event.wait(0.5 * (attempt + 1)):
+                return
+        self._state(source, "failed", error)
+
+    def completed(self, lesson):
+        if lesson.get("source_spec_id"):
+            self._state(lesson.get("source_spec_id"), "done", lesson=lesson)
+
+    def failed(self, slug, error):
+        lesson = self.service.specs.get(slug)
+        if lesson:
+            self._state(lesson["source_spec_id"], "failed", error, lesson=lesson)
+
+    def finish_turn(self, doc, session, tail, verdict):
+        source = doc.get("source_spec_id")
+        spec = self.service.specs.get_by_id(source) if source else None
+        managed = spec and spec["ext_data"].get("distillation") in ("running", "failed", "paused")
+        empty = tail.last_assistant_text.strip() == NO_LESSON_SENTINEL
+        if managed and spec["ext_data"].get("distillation") == "paused":
+            return {"action": "paused"}
+        if tail.user_interrupted or (managed and not empty and verdict not in ("passed", "escalated")):
+            if not managed:
+                return None
+            if self._stop_event.is_set():
+                self._state(source, "queued")
+                return {"action": "stopped"}
+            if tail.turn_id and tail.turn_id == spec["ext_data"].get("distill_turn"):
+                return {"action": "ignored"}
+            count = spec["ext_data"].get("distill_attempt", 0)
+            if count >= 2 or session.pending_input or verdict == "pending":
+                self.failed(doc["slug"], "自检未完成，请核对提炼记录和已有正文后重试")
+                return {"action": "stopped"}
+            self.service.specs.merge_ext_data(spec["slug"], ext_data={"distill_attempt": count + 1, "distill_turn": tail.turn_id})
+            if session.compute_live_status() == "exited":
+                self._state(source, "queued")
+                self.enqueue_pending_for_spec(source)
+            else:
+                try:
+                    self.service.specs.merge_ext_data(spec["slug"], ext_data={"distillation": "running"})
+                    self.sessions.submit_line(session.session_id, "核对原任务、已有正文和用户改动，只补来源、去重与适用范围自检。无增量仅回复 NO_LESSON，通过后末行写 [TASK:passed]。\r")
+                except Exception as exc:
+                    self.failed(doc["slug"], str(exc))
+            return {"action": "retry"}
+        if not empty and verdict != "passed":
+            if managed:
+                self.failed(doc["slug"], "来源或自检受阻，请查看提炼记录")
+            return None
+        try:
+            path = Path(doc["file_path"])
+            if managed:
+                self._sources(spec)
+            body = path.read_text(encoding="utf-8")
+            if empty:
+                if document_key(body) != doc["ext_data"].get("placeholder"):
+                    raise RuntimeError("已有正文，请核对后决定是否丢弃")
+                self.service.lessons.delete(doc["slug"], reason=NO_LESSON_SENTINEL)
+                self._state(source, "empty", "无新增教训")
+                return {"action": "empty"}
+            clean = re.sub(r"(?im)^[ \t]*\[(?:TASK:\w+|NEXT_CMD)\][^\n]*\n?", "", body)
+            if not clean.strip() or "（提炼中…）" in clean:
+                raise RuntimeError("提炼正文仍未完成")
+            if clean != body:
+                path.write_text(clean, encoding="utf-8")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.failed(doc["slug"], str(exc))
+            return {"action": "stopped"}
+        return None
 
     def wait_idle(self, timeout: float = 5.0) -> bool:
         """Wait until all queued tasks have finished (primarily for deterministic tests)."""
@@ -506,11 +687,17 @@ class LessonDistiller:
                     self._active_key = key
                 try:
                     if csid == "__spec_batch__":
-                        self.distill_spec_pending(spec_id)
+                        spec = self.service.specs.get_by_id(spec_id)
+                        if spec and spec["ext_data"].get("distillation") == "running":
+                            self._run_archive(spec)
+                        else:
+                            self.distill_spec_pending(spec_id)
                     else:
                         self.distill_session(spec_id, csid, force=force)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logging.getLogger(__name__).exception("Lesson extraction failed")
+                    if csid == "__spec_batch__":
+                        self._state(spec_id, "failed", str(exc))
                 finally:
                     with self._lock:
                         if self._active_key == key:
@@ -546,6 +733,8 @@ class LessonDistiller:
                     distill_status="failed", distill_error=error, transcript_path=transcript,
                 )
             return {"status": "failed", "error": error}
+        if launched.get("session"):
+            return {"status": "running", "lesson_id": lesson["id"], "visible": True}
         for csid, transcript in sources:
             self.service.specs.update_spec_claude_session_distill(
                 spec_id=spec["id"], claude_session_id=csid,
@@ -635,7 +824,8 @@ class LessonDistiller:
         if not link:
             return {"status": "missing", "claude_session_id": csid}
 
-        if not force and link.get("distill_status") in ("done", "skipped"):
+        if link.get("distill_status") in ("running", "paused") or (
+                not force and link.get("distill_status") in ("done", "skipped")):
             return {
                 "status": link["distill_status"],
                 "claude_session_id": csid,

@@ -38,7 +38,7 @@ if __name__ == "__main__":
     root = Path.cwd()
     data = Path(os.environ["SPECHUB_DATA_DIR"])
     check_targets(data.parent, root)
-    run(root, "add", "--", "feature.txt")
+    run(root, "add", "--", "VERSION" if (root / "VERSION").exists() else "feature.txt")
     run(root, "commit", "-m", "synthetic release")
     if (data / "fail-build").exists():
         (data / "build-error").write_text("synthetic build failure", encoding="ascii")

@@ -96,7 +96,7 @@ def register(app: FastAPI, services: "Services") -> None:
         )
         role = "lesson" if spec.get("kind") == "lesson" else "main"
         is_lesson = spec.get("kind") == "lesson"
-        is_draft = (not is_lesson) and spec.get("status") == "draft"
+        is_draft = (not is_lesson) and spec.get("status") in {"draft", "saved"}
         if body.resume and not is_lesson and spec["status"] == "in_progress":
             # Reopening an old misrouted task restores the guarded terminal for
             # inspection. Only explicit phase dispatch starts implementation.

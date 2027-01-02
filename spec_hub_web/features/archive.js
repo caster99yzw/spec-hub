@@ -1,10 +1,10 @@
-import { state, getSpecSessions, listen } from "../core/state.js?v=72";
-import { showBanner, reportHookResults } from "../core/ui.js?v=72";
-import { api } from "../core/http.js?v=72";
-import { disposeTerminal } from "./terminal.js?v=72";
-import { loadSpecs, refreshAfterWrite } from "./specs.js?v=72";
-import { openGateModal, closeGateModal, stageConfirmation } from "./workflow.js?v=72";
-import { executeDiscardLesson } from "./lessons.js?v=72";
+import { state, getSpecSessions, listen } from "../core/state.js?v=73";
+import { showBanner, reportHookResults } from "../core/ui.js?v=73";
+import { api } from "../core/http.js?v=73";
+import { disposeTerminal } from "./terminal.js?v=73";
+import { loadSpecs, refreshAfterWrite } from "./specs.js?v=73";
+import { openGateModal, closeGateModal, stageConfirmation } from "./workflow.js?v=73";
+import { executeDiscardLesson } from "./lessons.js?v=73";
 
 function checkArchiveGate(sp) {
   const issues = (sp.workflow?.checks || []).filter(c =>
@@ -93,7 +93,8 @@ async function startPublication(sp, target, policy) {
 export async function archiveSelectedSpecWithGate() {
   if (!state.selectedSpec) return;
   const sp = state.selectedSpec;
-  const issues = checkArchiveGate(sp);
+  const followup = sp.status === "archived";
+  const issues = followup ? [] : checkArchiveGate(sp);
   if (issues.length > 0) {
     openGateModal({
       title: "归档门禁未通过",
@@ -118,7 +119,7 @@ export async function archiveSelectedSpecWithGate() {
   const {target} = preview;
   const results = (sp.workflow.checks || []).map(c =>
     [c.phase, c.waived ? "已调整范围" : c.required ? "必验" : "可选", c.name, c.status, c.evidence].join(" · "));
-  if (!target && sp.archive_job?.commit) {
+  if (!target && (followup || sp.archive_job?.commit)) {
     showBanner("已有审核提交，请恢复原仓库、分支和远端后继续归档。", "warn");
     return;
   }
@@ -134,18 +135,24 @@ export async function archiveSelectedSpecWithGate() {
   const publish = stageConfirmation(sp, (fresh, value) => startPublication(fresh, target, value));
   const archiveOnly = stageConfirmation(sp, fresh => executeArchiveSpec(fresh, {target}));
   openGateModal({
-    title: sp.archive_job ? "继续归档" : "归档 " + sp.code,
-    subtitle: [sp.project, target.repository, target.branch, target.remote].join(" · "),
+    title: followup ? "接续发布 " + sp.ext_data.release.commit.slice(0, 12) : sp.archive_job ? "继续归档" : "归档 " + sp.code,
+    subtitle: [sp.project, target.repository, sp.archive_job?.target?.branch || target.branch, target.remote].join(" · "),
     issues: [sp.archive_job?.error, ...results].filter(Boolean),
-    forceLabel: sp.archive_job ? "继续并归档" : "发布并归档",
+    forceLabel: followup ? "确认发布" : sp.archive_job ? "继续并归档" : "发布并归档",
     forceVariant: "primary",
     onForce: () => publish(policy.value),
   });
   document.querySelector("#gate-modal .modal-body").classList.remove("hidden");
-  policy.value = sp.archive_job?.policy || preview.policy;
-  policy.disabled = !!sp.archive_job;
+  policy.querySelector('[value="local"]').disabled = followup;
+  policy.value = followup ? "push" : sp.archive_job?.policy || preview.policy;
+  policy.disabled = !!sp.archive_job?.remote_verified;
+  policy.onchange = () => {
+    document.getElementById("btn-force-gate").textContent =
+      followup ? "确认发布" : policy.value === "local" ? "提交并归档" : "发布并归档";
+  };
+  if (!sp.archive_job || policy.value === "local") policy.onchange();
   policy.classList.remove("hidden");
-  if (sp.archive_job?.commit) return;
+  if (followup || sp.archive_job?.commit) return;
   const only = document.getElementById("btn-archive-only");
   only.classList.remove("hidden");
   only.onclick = () => { closeGateModal(); archiveOnly(); };

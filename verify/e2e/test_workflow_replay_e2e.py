@@ -101,8 +101,41 @@ def test_stop_replay_after_transcript_flush(start_workbench, agent_bin, after_to
 
         with path.open("a", encoding="utf-8") as file:
             file.write(json.dumps({**prompt, "uuid": "review-2"}) + "\n")
+        # A distinct prompt id alone is insufficient to justify the same work.
+        if after_tool:
+            payload["last_assistant_message"] = reply.replace("check-again", "verify missing integration report")
         hook(hub, client, sid, **payload).raise_for_status()
-        assert workflow(hub, client, slug)["review_round"] == 3
+        current = workflow(hub, client, slug)
+        if after_tool:
+            assert current["review_round"] == 3
+        else:
+            assert current["review_round"] == 2 and current["task"] == "interrupted"
+            assert "证据" in current["gate_reason"]
+            assert not any("--round 3" in line for line in inputs(hub, sid))
+
+
+def test_saved_restart_before_first_dispatch(start_workbench, agent_bin):
+    with start_workbench("saved", agent_bin=agent_bin) as hub, httpx.Client(base_url=hub.base_url) as client:
+        slug = hub.spec_slug
+        url = "/api/specs/" + slug
+        client.post(url + "/status", json={"status": "saved"}).raise_for_status()
+        draft = client.post(url + "/session", json={}).raise_for_status().json()
+        assert draft["mode"] == "create"
+        assert not inputs(hub, draft["session_id"])
+    with start_workbench("saved", restart=True, agent_bin=agent_bin) as hub, httpx.Client(
+        base_url=hub.base_url, timeout=15
+    ) as client:
+        client.get("/api/specs").raise_for_status()
+        assert not client.get("/api/sessions").json()
+        state = workflow(hub, client, slug)
+        assert state["status"] == "saved" and not any(e["event_type"] == "PhaseDispatched" for e in state["events"])
+        data = {"phase": "P1", "version": state["version"]}
+        (hub.data_dir / "phase-ready").touch()
+        tab = client.post(url + "/dispatch-phase", json=data).raise_for_status().json()["session"]
+        assert tab["mode"] == "implement" and tab["session_id"] != draft["session_id"]
+        assert client.post(url + "/dispatch-phase", json=data).status_code == 409
+        assert len(wait_for(lambda: inputs(hub, tab["session_id"]))) == 1
+        assert sum(e["event_type"] == "PhaseDispatched" for e in workflow(hub, client, slug)["events"]) == 1
 
 
 @pytest.mark.parametrize("binding", ["new", "resume", "live"])
@@ -278,6 +311,40 @@ def test_new_session_preserves_budget_but_requires_full_read(start_workbench, ag
         assert scope["context_lost"] and scope["full_read"]
         assert scope["round"] == workflow(hub, client, slug)["review_round"] == 2
         assert not inputs(hub, new["session_id"])
+
+
+def test_typed_resume_reaches_archive_gate(probe_workbench, browser):
+    from playwright.sync_api import expect
+    from workbench_checks import workbench_page
+
+    hub = probe_workbench
+    slug = hub.spec_slug
+    url = "/api/specs/" + slug
+    with httpx.Client(base_url=hub.base_url, timeout=15) as client, workbench_page(hub, browser) as page:
+        (hub.data_dir / "phase-ready").touch()
+        sid = client.post(url + "/dispatch-phase", json={"phase": "P1"}).raise_for_status().json()["session"]["session_id"]
+        wait_for(lambda: inputs(hub, sid))
+        hook(hub, client, sid, "SessionStart").raise_for_status()
+        page.click(f'[data-slug="{slug}"]')
+        hook(hub, client, sid, last_assistant_message="[Request interrupted by user]").raise_for_status()
+        for phase, index in (("P1", 1), ("P1", 2), ("P2", 1)):
+            client.post(f"{url}/todos/{phase}/{index}", json={"checked": True}).raise_for_status()
+        stage = page.locator("#btn-stage-action")
+        expect(stage).to_be_disabled()
+        for prompt in ("继续吧？", "先别继续吧"):
+            hook(hub, client, sid, "UserPromptSubmit", prompt=prompt).raise_for_status()
+            assert workflow(hub, client, slug)["task"] == "interrupted"
+        hook(hub, client, sid, "UserPromptSubmit", prompt="继续吧。").raise_for_status()
+        assert workflow(hub, client, slug)["task"] == "exec"
+        turn(hub, client, sid, "delivery", "[必验通过] 恢复 | 核对原结果\n[TASK:review]").raise_for_status()
+        wait_for(lambda: any("--round 1" in line for line in inputs(hub, sid)))
+        expect(stage).to_be_disabled()
+        turn(hub, client, sid, "clean", "[TASK:passed]").raise_for_status()
+        expect(page.locator("#phases-stepper")).to_contain_text("可归档")
+        expect(stage).to_be_enabled()
+        assert sum("review prompt coding" in line for line in inputs(hub, sid)) == 1
+        assert workflow(hub, client, slug)["checks"][0]["status"] == "通过"
+        page.screenshot(path=hub.screenshots_dir / "resume-archive.png")
 
 
 def test_delivery_decision_and_archive(probe_workbench, browser):

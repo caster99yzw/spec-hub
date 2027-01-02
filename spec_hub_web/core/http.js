@@ -1,4 +1,4 @@
-import { lifetime } from "./state.js?v=72";
+import { lifetime } from "./state.js?v=73";
 
 export async function api(path, opts = {}) {
   const res = await fetch(path, {

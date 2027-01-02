@@ -38,7 +38,7 @@ def test_real_conpty_multi_session_hooks_clear_and_verify_isolation(live_workben
         ).status_code == 200
 
         # Only an implementation terminal is eligible for reuse on phase dispatch.
-        client.post(f"/api/specs/{slug}/status", json={"status": "saved"}).raise_for_status()
+        client.post(f"/api/specs/{slug}/status", json={"status": "in_progress"}).raise_for_status()
         # 1. Start main ConPTY session
         main_sess = client.post(f"/api/specs/{slug}/session", json={}).json()
         main_sid = main_sess["session_id"]

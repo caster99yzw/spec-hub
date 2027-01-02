@@ -72,12 +72,14 @@ python -m pytest verify/e2e/test_workflow_replay_e2e.py::test_stop_replay_after_
 ## workflow_lesson
 
 ```powershell
-# B22 两轮打磨、晋升与空内容丢弃
-python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_lesson_workflow_e2e_two_round_polish_promote_and_discard_empty -v -ra
+# B22 自检保存与空内容丢弃
+python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_lesson_workflow_e2e_self_check_promote_and_discard_empty -v -ra
 # B22 分组与晋升界面
 python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_lesson_groups_and_promotion_ui -v -ra
 # B21 工作台重启后先完成或仅归档，两个来源合并为一个可见提炼会话
 python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_visible_distill_first_request_after_restart -v -ra
+# B21 来源缺失、手动重试与暂停重启
+python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_missing_source_retry_and_pause -v -ra
 # B21 命令行离线提炼结果
 python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_offline_distill_outcomes -v -ra
 ```

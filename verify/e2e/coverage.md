@@ -116,7 +116,7 @@ python -m pytest verify/e2e/test_archive_e2e.py::test_archive_progress_and_stop 
 python -m pytest verify/e2e/test_session_e2e.py::test_real_conpty_multi_session_hooks_clear_and_verify_isolation -v -ra --durations=0
 python -m pytest verify/e2e/test_ui_e2e.py::test_workbench_ui_multi_tab_verify_flow_and_zero_js_errors -v -ra --durations=0
 python -m pytest verify/e2e/test_workflow_coding_e2e.py::test_coding_workflow_e2e_l2_gate_rearm_and_auto_advance_phases -v -ra --durations=0
-python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_lesson_workflow_e2e_two_round_polish_promote_and_discard_empty -v -ra --durations=0
+python -m pytest verify/e2e/test_workflow_lesson_e2e.py::test_lesson_workflow_e2e_self_check_promote_and_discard_empty -v -ra --durations=0
 python -m pytest verify/e2e/test_workflow_spec_e2e.py::test_spec_workflow_e2e_no_premature_review_escalation_rearm_and_pass -v -ra --durations=0
 ```
 
@@ -126,7 +126,7 @@ python -m pytest verify/e2e/test_workflow_spec_e2e.py::test_spec_workflow_e2e_no
 | ui 第 8 行 | B09–B11、B13–B15、B17、B22，弹窗、页签、三域状态、Reviewer 和接单 | workbench 保留弹窗与截图，workflow 承接审查和人设，integration 承接接单。依赖浏览器、服务、终端及插件子进程 |
 | workflow_spec 第 50 行 | B06、B10，澄清、写稿、升级、恢复、复审与保存 | workflow，服务、终端与合成回合 |
 | workflow_coding 第 52 行 | B11，派发、拦截越权、人工恢复与阶段推进 | workflow，服务、终端与合成回合 |
-| workflow_lesson 第 55 行 | B22，两轮提炼审查、转正和丢弃空稿 | workflow，服务、终端与合成回合 |
+| workflow_lesson 第 55 行 | B22，提炼自检、转正和丢弃空稿 | workflow，服务、终端与合成回合 |
 | archive 第 7 行 | B19、B20，策略展示、归档进度与停止，未证明推送成功 | archive，临时 Git 仓、服务与浏览器 |
 | agents 第 78 行 | B07、B08、B23，设置、Codex 终端及恢复 | 设置断言拆到 workbench，原生进程保留在 environment，依赖 Codex、本地响应服务与浏览器，模型目录为替身 |
 | 原 distill | B21，后台提炼、文件内容及目录索引 | 模拟提炼和目录断言见 tests/test_distiller.py，工作台入库见 ui，子进程隔离见 isolation |
@@ -202,12 +202,12 @@ B08 终端连接携带 `since`。以原始非 JSON 文本和 `input` 分别验�
 | B19 扩展 | 工作台发布预览、取消、提交推送、构建打标签推送，切换项目、分支、origin 后再看策略 | 取消无副作用。仅相同目标记忆策略。用临时裸仓核对分支 SHA，推送模式不增标签，发布模式核对附注标签解引用、构建产物和远端分支一致后才归档 |
 | B20 扩展 | TODO 未完、脏工作区、项目根与仓根不符、origin 多地址或读写不一致、HEAD 多出两个提交、远端分叉、目标变化、标签冲突、缺完成标记、构建失败、拒绝原子推送、停止、重启及继续 | 按发生时点阻止启动或停在等待处理。启动后中断须保留 in_progress，重启不自动发布。无强推、无覆盖、无提前归档。推送前后分别中断，重试复核已审提交和远端，最终只归档一次、不重复提交 |
 | B21 扩展 | 归档后观察 distiller，合并多会话，运行 lesson distill，覆盖短记录、无经验、失败、重复和指定会话 | 比对队列、来源 ID、产物数量和内容。无有效经验不产生正式条目，普通重跑不重复，失败不冒充成功，已删除来源不再提炼 |
-| B22 扩展 | Lesson 可见终端两轮审查、升级、通过、空稿丢弃，lesson list/show、catalog 回查，删除 Lesson 并尝试删除 Spec | 草稿与正式分组正确，通过后仅一份可检索资产，按编号和 slug 查得同一来源。删除后文件与索引一致，普通 Spec 拒绝物理删除 |
+| B22 扩展 | Lesson 提炼自检、无增量结束、保存、空稿丢弃，lesson list/show、catalog 回查，删除 Lesson 并尝试删除 Spec | 草稿与正式分组正确，通过后仅一份可检索资产，按编号和 slug 查得同一来源。删除后文件与索引一致，普通 Spec 拒绝物理删除 |
 | B23 专项 | 模拟 CLI 缺失，刷新 Codex 模型目录，使用本地响应服务验证模型拒绝、会话新建、回合结束、恢复和提炼 | 核对版本、线程 ID、审查触发次数和恢复上下文。缺 CLI 或不可用模型给出可诊断结果 |
 | B24 专项 | 隔离 Windows 用户或经授权的当前桌面验证 desktop、install-shortcut、选目录与取消、open-dir/open-doc、活动任务关窗取消及确认 | 快捷方式指向测试环境，系统打开目标正确。核对 active-work 与关闭提示，取消后仍能交互，确认后进程释放，撤销测试快捷方式 |
 
 ## 组合路径与插件事件
 
-1. 独立设置一条不中途改库的主链，归入 workflow 的 ui 分支。注册项目 → UI 起草与审查 → 人工保存和派发 → 两阶段通过 → 启动 Verify 并核实报告 → 仅归档 → 提炼并审查 Lesson → 新进程 catalog 按项目与 kind 找回并核对来源字段。贯穿记录 slug、会话 ID、来源 ID 和文件路径。旁置另一项目同名案例作隔离对照。
+1. 独立设置一条不中途改库的主链，归入 workflow 的 ui 分支。注册项目 → UI 起草与审查 → 人工保存和派发 → 两阶段通过 → 启动 Verify 并核实报告 → 仅归档 → 提炼自检并保存 Lesson → 新进程 catalog 按项目与 kind 找回并核对来源字段。贯穿记录 slug、会话 ID、来源 ID 和文件路径。旁置另一项目同名案例作隔离对照。
 2. 另跑接单链。插件拉两单，忽略一单，另一单进入起草，人工完成后从订单跳到原 Spec。结合 B06、B16、B18 的独立操作，对子进程日志核对 before/after_save、before/after_status_change、after_phase_done、before/after_archive、before_session_start、intake_pull、after_intake_claimed 各自触发条件。另测支持的 --no-hooks 路径。前置 block 核对未写入且无对应后置调用，warn 核对诊断和业务成功。后置 block 核对错误传回调用端并回读已写入的文件和记录，不假设自动回滚。
 3. 发布链仅允许临时工作仓与临时裸 origin。受控终端在临时仓内生成可核验提交、构建文件和完成信号，真实服务负责核验与推送。分别用拒收钩子和本地归档阻断制造故障。后者应保留已推送 SHA，解除阻断后继续，比较前后提交数、引用和归档记录。不得触及开发仓或外部远端。 运行前校验仓根及解析后的所有读写地址均属于本用例临时目录，否则立即失败。Verify 会话不得自行提交或推送。临时 Git 操作仅由隔离夹具和被测发布流程执行。

@@ -133,6 +133,8 @@ def test_intake_order_chain(probe_workbench, browser):
     root = plugin(hub, {"intake_pull": "ok", "after_intake_claimed": "ok"}, items=items)
     cli(hub, "plugin", "install", root)
     cli(hub, "intake", "pull", "--plugin", "observe")
+    cli(hub, "new", "legacy", "--project", "alpha-app", "--title", "历史定稿")
+    cli(hub, "status", "legacy", "saved")
     with httpx.Client(base_url=hub.base_url) as client, workbench_page(hub, browser) as page:
         page.locator(f'.spec-card[data-slug="{hub.spec_slug}"]').click()
         page.locator("#spec-workspace").wait_for(state="visible")
@@ -154,6 +156,12 @@ def test_intake_order_chain(probe_workbench, browser):
         url = "/api/specs/" + slug
         draft = client.get(url).raise_for_status().json()
         assert draft["status"] == "draft" and draft["ext_data"]["intake_order_id"] == rows[0]["id"]
+        page.locator(f'.group-draft + .group-list [data-slug="{slug}"]').wait_for()
+        active = page.locator(".group-in_progress + .group-list")
+        assert "待开工" in active.locator('[data-slug="legacy"]').inner_text()
+        assert "待开工" not in active.locator(f'[data-slug="{hub.spec_slug}"]').inner_text()
+        assert not client.get("/api/specs/legacy").json()["session"]
+        assert not any(e["event_type"] == "PhaseDispatched" for e in workflow(hub, client, "legacy")["events"])
         assert draft["ext_data"]["intake_plugin"] == "observe" and draft["ext_data"]["intake_external_id"] == "take"
         sid = draft["session"]["session_id"]
         hook(hub, client, sid, "SessionStart").raise_for_status()

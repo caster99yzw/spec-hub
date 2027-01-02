@@ -432,7 +432,7 @@ class TestPreferencesAndReviewCli(unittest.TestCase):
             # 4) spechub review prompt lesson <LESSON-NNN>
             code, stdout, stderr = _run_cli(data_dir, "review", "prompt", "lesson", lesson["code"])
             self.assertEqual(code, 0, stderr)
-            self.assertIn("Lesson 阶段内 Review", stdout)
+            self.assertIn("Lesson 手动 Review", stdout)
             self.assertIn(lesson["code"], stdout)
             self.assertIn("pref-demo-rule", stdout)
             self.assertIn("[TASK:escalated]", stdout)

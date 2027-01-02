@@ -59,6 +59,13 @@ class WorkflowStore:
                 continue
         return out
 
+    def prior_dispatch(self, slug):
+        with self.store.connect() as conn:
+            row = conn.execute("""SELECT json_extract(payload_json,'$.phase_id') FROM workflow_events
+                                  WHERE slug=? AND event_type='PhaseDispatched' ORDER BY seq DESC LIMIT 1""",
+                               (slug,)).fetchone()
+        return row[0] if row else None
+
     def list_events(self, slug: str) -> list[dict[str, Any]]:
         with self.store.connect() as conn:
             rows = conn.execute(

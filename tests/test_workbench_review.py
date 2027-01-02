@@ -449,7 +449,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 self.assertEqual(len(injected), 1)
 
     @patch.dict("os.environ", SPECHUB_PREFERENCES_DIR="")
-    def test_lesson_two_round_review_and_reviewer_profile_isolation(self) -> None:
+    def test_lesson_self_check_and_reviewer_profile_isolation(self) -> None:
         from spec_hub.config import get_repo_root
 
         proj_dir = self.tmp_path / "proj-les"
@@ -490,7 +490,6 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 ).json()
                 sid = sess["session_id"]
 
-                # Lesson gets 2 review rounds (round 1 allows L1 polish, round 2 zero-edit verification)
                 tp = self.tmp_path / "les.jsonl"
                 _write_jsonl(
                     tp,
@@ -501,16 +500,6 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                     json={"hook_event_name": "Stop", "session_id": "csid-les", "transcript_path": str(tp)},
                 )
                 self.assertEqual(injected, [])
-                _write_jsonl(tp, [{"type": "assistant", "uuid": "l-ready", "message": {
-                    "role": "assistant", "content": "提炼完成。\n[TASK:review]",
-                }}])
-                client.post(
-                    f"/api/sessions/{sid}/hook",
-                    json={"hook_event_name": "Stop", "session_id": "csid-les", "transcript_path": str(tp)},
-                ).raise_for_status()
-                self.assertEqual(len(injected), 1)
-                self.assertIn("1/2", injected[0])
-
                 _write_jsonl(
                     tp,
                     [{"type": "assistant", "uuid": "l-2", "message": {"role": "assistant", "content": "建议上提\n[TASK:escalated]"}}],
@@ -519,7 +508,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                     f"/api/sessions/{sid}/hook",
                     json={"hook_event_name": "Stop", "session_id": "csid-les", "transcript_path": str(tp)},
                 )
-                self.assertEqual(len(injected), 1)
+                self.assertEqual(injected, [])
                 les_wf = client.get(f"/api/specs/{lesson['slug']}/workflow").json()
                 self.assertEqual((les_wf["wf"], les_wf["task"]), ("L1", "escalated"))
 
@@ -544,7 +533,7 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 )
                 self.assertEqual(app.state.sessions.bindings.get_saved_reviewer_session_id(), "rev-uuid-123")
 
-    def test_visible_lesson_distill_card_auto_review_promote_and_active_work_api(self) -> None:
+    def test_visible_lesson_distill_card_self_check_promote_and_active_work_api(self) -> None:
         proj_dir = self.tmp_path / "proj-vdis"
         proj_dir.mkdir()
         paths = resolve_paths(self.tmp_path / "hub-data-vdis")
@@ -587,22 +576,17 @@ class TestWorkbenchWorkflowIntegration(unittest.TestCase):
                 self.assertTrue(aw1["has_active"])
                 self.assertEqual([x["slug"] for x in aw1["distilling"]], [lesson["slug"]])
 
-                # Stop #1 (distill finished) -> auto-injects 1/2 Lesson Review
-                client.post(
-                    f"/api/sessions/{les_sid}/hook",
-                    json={"hook_event_name": "Stop", "last_assistant_message": "已完成提炼并写入文档。\n[TASK:review]"},
-                )
-                self.assertTrue(any("spechub review prompt lesson" in txt for txt in injected))
-                wf_rev = client.get(f"/api/specs/{lesson['slug']}/workflow").json()
-                self.assertEqual((wf_rev["wf"], wf_rev["task"]), ("L1", "review"))
-
-                # Stop #2 ([TASK:passed]) -> auto-promotes lesson from draft ('提炼中') to saved ('教训')
+                path = Path(lesson["file_path"])
+                path.write_text(path.read_text(encoding="utf-8").replace("提炼中…", "核查来源") +
+                                "\n[TASK:review]\n", encoding="utf-8")
                 client.post(
                     f"/api/sessions/{les_sid}/hook",
                     json={"hook_event_name": "Stop", "last_assistant_message": "精简完成。\n[TASK:passed]"},
                 )
                 les_after = client.get(f"/api/specs/{lesson['slug']}").json()
                 self.assertEqual(les_after["status"], "saved")
+                self.assertNotIn("[TASK:", path.read_text(encoding="utf-8"))
+                self.assertFalse(any("review prompt lesson" in line for line in injected))
                 self.assertFalse(client.get("/api/active-work").json()["has_active"])
 
                 # Saved LESSON assets ('教训') are read-only: starting main or chat Claude sessions must be rejected

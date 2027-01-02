@@ -1,4 +1,4 @@
-import { updateLocateButton } from "./workflow.js?v=72";
+import { updateLocateButton } from "./workflow.js?v=73";
 import {
   state,
   getSpecMainSession,
@@ -6,13 +6,13 @@ import {
   upsertSpecSession,
   getActiveTabForSpec,
   listen,
-} from "../core/state.js?v=72";
-import { escapeHtml, showBanner } from "../core/ui.js?v=72";
-import { api } from "../core/http.js?v=72";
-import { estimateTerminalDims, disposeTerminal, detachTerminal, attachTerminal } from "./terminal.js?v=72";
-import { applyPaneVisibility } from "./workspace.js?v=72";
-import { loadSpecs } from "./specs.js?v=72";
-import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=72";
+} from "../core/state.js?v=73";
+import { escapeHtml, showBanner } from "../core/ui.js?v=73";
+import { api } from "../core/http.js?v=73";
+import { estimateTerminalDims, disposeTerminal, detachTerminal, attachTerminal } from "./terminal.js?v=73";
+import { applyPaneVisibility } from "./workspace.js?v=73";
+import { loadSpecs } from "./specs.js?v=73";
+import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=73";
 
 export function formatSessionHint(session, specStatus) {
   if (!session || session.status === "exited") return "未启动";
@@ -49,7 +49,7 @@ export function renderTerminalTabs() {
   const specStatus = sp ? sp.status : "";
   const isArchived = specStatus === "archived" || specStatus === "done";
 
-  if (!sp || isArchived) {
+  if (!sp || (isArchived && !sp.archive_job)) {
     renderSessionProfile(null);
     const mainTab = document.createElement("button");
     mainTab.type = "button";
@@ -64,8 +64,8 @@ export function renderTerminalTabs() {
     return;
   }
 
-  if (chatBtn) chatBtn.classList.remove("hidden");
-  verifyBtn.classList.remove("hidden");
+  if (chatBtn) chatBtn.classList.toggle("hidden", isArchived);
+  verifyBtn.classList.toggle("hidden", isArchived);
 
   const activeTab = getActiveTabForSpec(sp);
   state.activeTabBySpec[sp.slug] = activeTab;

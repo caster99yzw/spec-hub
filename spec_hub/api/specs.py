@@ -48,6 +48,7 @@ class ControlReq(BaseModel):
 
 
 class DispatchPhaseReq(BaseModel):
+    content: str | None = None
     phase: str
     version: int | None = None
     repeat: bool = False
@@ -86,9 +87,10 @@ def _with_session(
     sess = sessions.get_session_for_spec(sp["slug"])
     sp["session"] = sess.to_summary() if sess else None
     spec_id = sp["id"]
-    if sp["status"] == "in_progress":
+    if sp["status"] in ("in_progress", "archived"):
         job = (jobs if jobs is not None else archives.jobs(spec_id)).get(spec_id)
-        if job:
+        if job and (job["state"] != "done" or (job.get("policy") == "local"
+                                               and sessions.get_session(job.get("session_id")))):
             sp["archive_job"] = {k: v for k, v in job.items() if k not in ("nonce", "owner")}
     if threads is None:
         threads = latest_threads(service.store, [spec_id])
@@ -118,12 +120,15 @@ def register(app: FastAPI, services: "Services") -> None:
 
     @app.get("/api/specs")
     def list_specs(
+        request: Request,
         project: str | None = Query(default=None),
         status: str | None = Query(default=None),
         kind: str = Query(default="spec"),
         q: str | None = Query(default=None),
         limit: int = Query(default=50, ge=1, le=200),
     ):
+        if _request_hook_base(request):
+            distiller.recover()
         try:
             rows = (
                 service.search_specs(
@@ -178,6 +183,8 @@ def register(app: FastAPI, services: "Services") -> None:
     def show_spec(slug: str):
         try:
             doc = _with_session(services, service.show_spec(slug, include_content=True))
+            if doc["status"] == "saved" and doc["kind"] == "spec":
+                doc["prior_dispatch"] = workflow.prior_dispatch(doc["slug"])
             standards.preference_versions(service.store, [doc])
             doc["suggestion_ids"] = standards.pending_ids(service.store, doc)
             scope = standards.document_scope(doc)
@@ -275,6 +282,13 @@ def register(app: FastAPI, services: "Services") -> None:
             wf["events"] = workflow.list_events(spec["slug"])
         return wf
 
+    @app.post("/api/specs/{slug}/reconcile")
+    def reconcile(slug: str, req: ArchiveReq):
+        try:
+            return archives.reconcile(slug, req.content)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+
     @app.get("/api/specs/{slug}/publication")
     def preview_publication(slug: str, include_local: bool = False):
         try:
@@ -329,6 +343,16 @@ def register(app: FastAPI, services: "Services") -> None:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return {"ok": True, "deleted": deleted}
+
+    @app.post("/api/specs/{slug}/distill")
+    def retry_distill(slug: str, request: Request):
+        _request_hook_base(request)
+        spec = service.specs.get(slug)
+        if not spec or spec["ext_data"].get("distillation") not in ("failed", "paused"):
+            raise RuntimeError("提炼状态已变化，请刷新后核对")
+        if not distiller.queue_archive(spec, retry=True):
+            raise RuntimeError("提炼已在执行，请查看记录")
+        return {"status": "queued"}
 
     @app.get("/api/distiller/status")
     def get_distiller_status():

@@ -1,7 +1,7 @@
-import { listen } from "../core/state.js?v=72";
-import { escapeHtml, showBanner } from "../core/ui.js?v=72";
-import { api } from "../core/http.js?v=72";
-import { openGateModal } from "./workflow.js?v=72";
+import { listen } from "../core/state.js?v=73";
+import { escapeHtml, showBanner } from "../core/ui.js?v=73";
+import { api } from "../core/http.js?v=73";
+import { openGateModal } from "./workflow.js?v=73";
 
 async function openPluginsModal() {
   document.getElementById("plugins-modal").classList.remove("hidden");

@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from spec_hub.core.delivery import document_key
 from spec_hub.core.document import default_lesson_template, parse_spec_text
 from spec_hub.core.records import VALID_STATUSES
 from spec_hub.core.workflow import WorkflowEvent
@@ -112,9 +113,9 @@ class Lessons:
             raise KeyError(f"Lesson '{ref}' not found")
         return self.documents.sync_record(rec, include_content=include_content)
 
-    def delete(self, ref: str) -> dict[str, Any]:
+    def delete(self, ref: str, *, reason="discarded_by_user") -> dict[str, Any]:
         """Physically delete a discarded LESSON (both markdown file and SQLite records)."""
-        deleted = self.documents.specs.delete_lesson(ref)
+        deleted = self.documents.specs.delete_lesson(ref, reason=reason)
         file_path = Path(deleted["file_path"])
         if file_path.is_file():
             try:
@@ -132,30 +133,42 @@ class Lessons:
         extra_transcript_paths: list[str] | None = None,
         command: str | None = None,
     ) -> dict[str, Any] | None:
-        """Create a draft LESSON card ('提炼中') and launch a visible agent session to distill it.
-
-        Once the visible session finishes distilling (Stop hook -> `AgentTurnFinished`),
-        `WorkflowStore` automatically transitions `exec -> review(1/2)` and injects
-        Lesson Review; on `[TASK:passed]` (zero-edit verification), the lesson is
-        automatically promoted from `draft` ('提炼中') to `saved` ('教训').
-        """
+        """Resume the same draft after an interrupted extraction."""
         if not sessions.server_base_url:
             return None
-
-        lesson = self.create(
-            project_name=spec["project"],
-            title=f"提炼自 {spec['code']}：{spec['title']}"[:60],
-            status="draft",
-            source_spec_slug=spec["slug"],
-            source_session_id=claude_session_id,
-            trigger_scene="（正在从源会话对话记录中自动提炼…）",
-            redlines="- （提炼中…）",
-            pitfalls="- （提炼中…）",
-        )
+        lesson = next((row for row in self.list_all(project=spec["project"], sync=False)
+                       if row["source_spec_id"] == spec["id"] and row["status"] == "draft"), None)
+        if lesson:
+            live = sessions.get_session_for_spec(lesson["slug"])
+            if live and live.compute_live_status() != "exited":
+                if live.compute_live_status() != "idle" or live.pending_input:
+                    raise RuntimeError("提炼会话仍在运行或有未提交输入，请先核对")
+                sessions.stop_session(live.session_id)
+        else:
+            lesson = self.create(
+                project_name=spec["project"],
+                title=f"提炼自 {spec['code']}：{spec['title']}"[:60],
+                status="draft",
+                source_spec_slug=spec["slug"],
+                source_session_id=claude_session_id,
+                trigger_scene="（正在从源会话对话记录中自动提炼…）",
+                redlines="- （提炼中…）",
+                pitfalls="- （提炼中…）",
+            )
+            self.documents.specs.merge_ext_data(lesson["slug"], ext_data={
+                "placeholder": document_key(Path(lesson["file_path"]).read_text(encoding="utf-8"))
+            })
+        with self.documents.store.connect() as conn:
+            conn.execute("""UPDATE specs SET ext_data_json=json_set(ext_data_json,'$.distill_lesson',?)
+                            WHERE id=? AND json_extract(ext_data_json,'$.distillation')='running'""",
+                         (lesson["slug"], spec["id"]))
+            conn.execute("""UPDATE spec_claude_sessions SET lesson_id=?,distill_status='running',distill_error=NULL
+                            WHERE spec_id=? AND (distill_status IS NULL OR distill_status IN ('pending','running','failed','paused'))""",
+                         (lesson["id"], spec["id"]))
         slug = lesson["slug"]
         workflow.dispatch(
             slug,
-            WorkflowEvent("LessonDistillStarted", {}),
+            WorkflowEvent("LessonDistillStarted", {"self_check": True}),
             kind="lesson",
             status="draft",
         )

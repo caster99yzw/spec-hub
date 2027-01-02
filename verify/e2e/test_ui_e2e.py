@@ -335,6 +335,8 @@ def test_draft_to_catalog(probe_workbench, browser):
         page.locator('#btn-force-gate:visible, #btn-stage-action[data-action="implement"]').first.wait_for()
         if page.locator("#btn-force-gate").is_visible():
             page.click("#btn-force-gate")
+        page.locator('.group-in_progress + .group-list .spec-card.active').wait_for()
+        assert not page.locator(".group-saved").count()
         (hub.data_dir / "phase-ready").touch()
         (hub.data_dir / "allow-implementation").touch()
         with page.expect_response("**/dispatch-phase") as response:
@@ -428,13 +430,14 @@ def test_draft_to_catalog(probe_workbench, browser):
         wait_for(lambda: client.get("/api/distiller/status").raise_for_status().json()["active_count"] == 0)
         lesson_file = Path(lesson["file_path"])
         lesson_file.write_text(lesson_file.read_text(encoding="utf-8").replace("提炼中…", "复核来源与产物"), encoding="utf-8")
-        assert review("lesson", "L1", lid)["task"] == "passed"
+        turn(hub, client, lid, "self-check", "[TASK:passed]", True).raise_for_status()
+        assert workflow(hub, client, lesson["slug"])["task"] == "passed"
         reviews = [line for line in inputs(hub, sid) if "review prompt " in line]
         assert len(reviews) == 3
         for line, step in zip(reviews, ("P1 --round 1", "P1 --round 2", "P2 --round 1")):
             assert "--phase " + step in line
         assert sum("review prompt spec" in s for s in inputs(hub, draft_sid)) == 1
-        assert sum("review prompt lesson" in s for s in inputs(hub, lid)) == 1
+        assert sum("review prompt lesson" in s for s in inputs(hub, lid)) == 0
         catalog = cli(hub, "catalog", "--project", "alpha-app", "--kind", "lesson")
         assert len(catalog) == 1 and catalog[0]["source_spec_id"] == doc["id"]
         assert catalog[0]["source_session_id"] in {"one", "two"}

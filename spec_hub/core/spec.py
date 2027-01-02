@@ -15,7 +15,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from spec_hub.config import HubPaths, resolve_paths
-from spec_hub.core.delivery import archive_blocker
+from spec_hub.core.delivery import archive_blocker, document_key
 from spec_hub.core.document import (
     ParsedSpec,
     apply_todo,
@@ -722,19 +722,22 @@ class SpecService:
         force: bool = False,
     ) -> dict[str, Any]:
         rec = self.sync_spec(slug, force=True)
+        if rec["status"] == "archived":
+            if publish:
+                raise RuntimeError("文档已由其他任务归档，请先核对外部交付结果")
+            return rec
         workflow = WorkflowStore(self.store).get_state(rec["slug"])
         check_completion = rec["status"] in {"saved", "done", "in_progress"} and not (force or exclude_from_search)
         if check_completion:
             self._check_completion(rec, workflow)
+        pending_job = None
         if not publish:
             with self.store.connect() as conn:
-                active = conn.execute(
-                    """SELECT 1 FROM archive_jobs WHERE spec_id=? AND (
-                        state IN ('reviewing','publishing') OR
-                        (state='paused' AND json_extract(data, '$.commit') IS NOT NULL))""",
-                    (rec["id"],),
+                pending_job = conn.execute(
+                    """SELECT state, json_extract(data, '$.commit') FROM archive_jobs
+                       WHERE spec_id=? AND state != 'done'""", (rec["id"],),
                 ).fetchone()
-            if active:
+            if pending_job and (pending_job[0] != "paused" or pending_job[1] is not None):
                 raise RuntimeError("归档任务正在运行或已有审核提交，请先核对发布结果并继续原任务")
         project = self.projects.require(rec["project"])
         old_status = rec["status"]
@@ -804,8 +807,14 @@ class SpecService:
                 ext_data["checks"] = workflow.checks
             if force or exclude_from_search:
                 ext_data["forced_archive"] = True
+            if pending_job:
+                # Archiving rewrites the header. Check both versions before resuming the old job.
+                ext_data["archive_source_key"] = document_key(original.decode("utf-8").replace("\r\n", "\n"))
+                ext_data["archive_result_key"] = document_key(content)
             if release:
                 ext_data["release"] = release
+            if rec["kind"] == "spec" and not (from_draft or exclude_from_search):
+                ext_data.setdefault("distillation", "queued")
             if from_draft:
                 ext_data["archived_from"] = "draft"
                 ext_data["exclude_from_search"] = True

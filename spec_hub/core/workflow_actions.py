@@ -19,8 +19,9 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from spec_hub.core import standards
 from spec_hub.core.delivery import document_key, reported_checks
-from spec_hub.core.document import parse_spec_text
+from spec_hub.core.document import STATUS_QUOTE_RE, parse_spec_text
 from spec_hub.core.spec import SpecService
 from spec_hub.core.task_protocol import parse_terminal_task_outcome
 from spec_hub.core.workflow import dispatch_target, WorkflowEffect, WorkflowEvent, WorkflowState
@@ -46,12 +47,13 @@ class WorkflowCoordinator:
         inject_delay: float = 0.25,
     ) -> None:
         self._phase_locks = [threading.Lock() for _ in range(64)]
+        self.distiller = None
         self.service = service
         self.sessions = sessions
         self.workflow = workflow
         self.inject_delay = max(0.0, float(inject_delay))
 
-    def dispatch_phase(self, slug, phase, *, version, repeat, cols, rows, hook_base_url, recover_session_id=None):
+    def dispatch_phase(self, slug, phase, *, version, repeat, cols, rows, hook_base_url, recover_session_id=None, content=None):
         ref = self.service.specs.get_by_ref(slug)
         if not ref:
             raise KeyError(slug)
@@ -59,6 +61,8 @@ class WorkflowCoordinator:
         lock = self._phase_locks[hash(slug) % len(self._phase_locks)]
         with lock:
             doc = self.service.show_spec(slug)
+            if content is not None and doc["content"] != content:
+                raise RuntimeError("阶段目标或文档已变化，请刷新后核对")
             if not doc["content"]:
                 raise RuntimeError("文档不存在或为空，请刷新后核对")
             if doc["kind"] != "spec" or doc["status"] in {"done", "archived"}:
@@ -67,7 +71,8 @@ class WorkflowCoordinator:
             if version is not None and version != state.version:
                 raise RuntimeError("工作流已变化，请刷新后核对派发状态")
             # A checkout can replace content while preserving the previous mtime.
-            phases = parse_spec_text(doc["content"]).phases_as_dicts()
+            original = doc["content"]
+            phases = parse_spec_text(original).phases_as_dicts()
             existing = self.sessions.get_session_for_spec(slug)
             live = existing and existing.compute_live_status() != "exited"
             if existing and (existing.spec_id != doc["id"] or existing.cwd != doc["project_root_path"]):
@@ -84,7 +89,8 @@ class WorkflowCoordinator:
             target = dispatch_target(replace(state, task="exec") if recovering else state, phases, phase)
             if live and existing.pending_input:
                 raise RuntimeError("主会话有未提交输入，请先处理或按 Ctrl+U 清空")
-            if state.wf == target and state.task == "exec":
+            prior_dispatch = doc["status"] == "saved" and self.workflow.prior_dispatch(slug)
+            if prior_dispatch or (state.wf == target and state.task == "exec"):
                 if not repeat or version is None:
                     raise RuntimeError("已有派发记录，请核对终端后再决定是否重新执行")
             elif repeat and not recovering:
@@ -106,6 +112,14 @@ class WorkflowCoordinator:
                 if updated["status"] != "in_progress":
                     raise RuntimeError("文档状态已变化，请刷新后核对")
                 dispatch_target(state, updated["phases"], target)
+            confirmed = self.service.show_spec(slug)
+
+            def requirements(body):
+                return [line for idx, line in enumerate(body.splitlines())
+                        if line.strip() and not (idx < 30 and STATUS_QUOTE_RE.match(line))]
+
+            if requirements(confirmed["content"]) != requirements(original):
+                raise RuntimeError("阶段目标已变化，请刷新后核对")
             session = existing
             if not live or draft:
                 saved = doc.get("claude_session_id")
@@ -136,6 +150,8 @@ class WorkflowCoordinator:
                 raise RuntimeError("主会话已退出或切换，请刷新后重试")
             if session.hook_driven and session.compute_live_status() != "idle":
                 raise RuntimeError("主会话正忙，请等待当前输入处理完成")
+            if self.service.show_spec(slug)["content"] != confirmed["content"]:
+                raise RuntimeError("启动期间文档已变化，尚未派发，请核对新目标")
             state, _ = self.workflow.dispatch(
                 slug, WorkflowEvent("PhaseDispatched", {"phase_id": target}),
                 status="in_progress", expected_version=state.version,
@@ -151,9 +167,18 @@ class WorkflowCoordinator:
 
     def _checkpoint(self, doc):
         root = Path(doc["project_root_path"])
-        if not (root / ".git").exists():
-            return ""
-        return _fingerprint(snapshot(doc, self.service.store.db_path)) or ""
+        store = self.service.store
+        if (root / ".git").exists():
+            files = snapshot(doc, store.db_path)
+            if not files:
+                return ""
+        else:
+            try:
+                files = {"/@spec": document_key(Path(doc["file_path"]).read_text(encoding="utf-8"))}
+            except OSError:
+                return ""
+        files["/@defaults"] = standards.effective(store, doc["project"], standards.document_scope(doc))
+        return _fingerprint(files) or ""
 
     def control(self, slug, action, version, session_id, *, typed=False, name="", content=None):
         doc = self.service.show_spec(slug)
@@ -210,6 +235,8 @@ class WorkflowCoordinator:
                     paused, _ = self.workflow.dispatch(slug, WorkflowEvent("PauseCheckpointRecorded", {
                         "checkpoint": checkpoint,
                     }), expected_version=paused.version)
+                if doc["kind"] == "lesson" and self.distiller:
+                    self.distiller.set_paused(doc, True)
                 return paused
             revision = session.input_revision
             if not typed and (session.pending_input or session.compute_live_status() != "idle"):
@@ -238,7 +265,11 @@ class WorkflowCoordinator:
                     line += f"用户已取消本次必验「{item['name']}」，保留原结果「{item['status']}」，按调整后范围复核。"
                 elif item["required"] and item["status"] in {"未验证", "失败"}:
                     line += f"只补验「{item['name']}」及受影响路径，更新同名验证结果。"
-            if resumed.task == "review":
+            if domain == "lesson":
+                if self.distiller:
+                    self.distiller.set_paused(doc, False)
+                line += "核对来源与已有内容，只补未完成的自检。无增量仅回复 NO_LESSON，通过后末行写 [TASK:passed]。\r"
+            elif resumed.task == "review":
                 line += build_review_kickstart_line(domain, slug, phase_id=resumed.wf,
                     round_number=resumed.review_round, max_rounds=resumed.max_rounds,
                     next_cmd=resumed.last_next_cmd)
@@ -361,9 +392,13 @@ class WorkflowCoordinator:
                 target_status = str(eff.payload.get("status") or "saved")
                 if slug:
                     try:
-                        self.service.set_status(slug, target_status, no_hooks=True)
-                    except Exception:
-                        pass
+                        saved = self.service.set_status(slug, target_status, no_hooks=True)
+                    except Exception as exc:
+                        if self.distiller:
+                            self.distiller.failed(slug, str(exc))
+                        raise
+                    if self.distiller:
+                        self.distiller.completed(saved)
             elif eff.effect_type == "inject_review":
                 kickstart = str(eff.payload.get("kickstart") or "")
                 if session is not None and kickstart and session.compute_live_status() != "exited":
@@ -433,7 +468,7 @@ class WorkflowCoordinator:
         current = self.workflow.get_state(slug, kind=kind, status=status)
         text = str(payload.get("prompt") or "").strip().rstrip("。！!")
         action = {"暂停": "pause", "停止": "pause", "停下": "pause", "今天先到这里": "pause",
-                  "继续": "resume", "继续执行": "resume", "继续复核": "recheck", "继续整改": "repair"}.get(text)
+                  "继续": "resume", "继续吧": "resume", "继续执行": "resume", "继续复核": "recheck", "继续整改": "repair"}.get(text)
         if not action:
             return {"action": "noop"}
         if current.task == "max_rounds" and action == "resume" and current.resume_action == "recheck":
@@ -467,11 +502,17 @@ class WorkflowCoordinator:
         if session.mode == "create" and status != "draft":
             return {"action": "ignored", "reason": "draft_closed"}
         cur_state = self.workflow.get_state(slug, kind=kind, status=status)
+        if tail.turn_id and tail.turn_id == cur_state.last_turn_id:
+            return {"action": "ignored", "reason": "duplicate_turn"}
+        if kind == "lesson" and self.distiller and cur_state.task in {"exec", "review"}:
+            result = self.distiller.finish_turn(doc, session, tail, verdict)
+            if result:
+                return result
         changed = tail.mutated_in_turn
         # Capture delivery before the reviewer can edit anything or open the CLI.
         reviewing = cur_state.task in {"exec", "review"} and verdict in {"review", "passed"}
         start = self._checkpoint(doc) if reviewing else ""
-        if not changed and cur_state.task == "review" and verdict == "passed":
+        if not changed and cur_state.task == "review" and verdict in {"passed", "review"}:
             changed = (start != cur_state.review_start if cur_state.review_start else
                        review_inputs_changed(self.service.store, doc, cur_state))
         # Older implementation prompts predate the explicit pending marker.
@@ -517,6 +558,7 @@ class WorkflowCoordinator:
                     "interrupted": tail.user_interrupted,
                     "mutated": changed,
                     "explicit_delivery": True,
+                    "self_check": kind == "lesson",
                     "review_start": start,
                     "checkpoint": self._checkpoint(doc) if tail.user_interrupted else "",
                 },

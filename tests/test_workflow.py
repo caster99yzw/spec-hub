@@ -218,7 +218,31 @@ class TestWorkflowReducerAndStore(unittest.TestCase):
         self.assertEqual(st.task, "max_rounds")
         self.assertFalse(any(e.effect_type == "inject_review" for e in eff))
 
-    def test_lesson_domain_exec_to_two_round_review_and_auto_promote(self) -> None:
+    def test_lesson_self_check_and_legacy_replay(self):
+        state = initial_workflow_state("lesson", kind="lesson")
+        passed, effects = reduce_workflow(state, WorkflowEvent("AgentTurnFinished", {
+            "verdict": "passed", "mutated": True, "explicit_delivery": True, "self_check": True,
+        }))
+        self.assertEqual((passed.task, passed.status, passed.review_round), ("passed", "saved", 0))
+        self.assertEqual([e.effect_type for e in effects], ["promote_lesson"])
+
+    def test_archive_changes_are_scoped_to_explicit_requests(self):
+        from spec_hub.core.archive import revised_plan
+        job = {"target": {"branch": "topic"}, "policy": "release"}
+        self.assertEqual(revised_plan("直接提交到Master分支上，别切分支", job), ("release", "master"))
+        self.assertEqual(revised_plan("先在本地先在本地提到Master分支。别去推送", job), ("local", "master"))
+        job["policy"] = "local"
+        self.assertEqual(revised_plan("提交呀", job), ("local", "topic"))
+        self.assertEqual(revised_plan("打标签推送", job), ("release", "topic"))
+        for text in ("你帮我做不行吗？", "没事，你确保完成活就行了"):
+            self.assertEqual(revised_plan(text, job), ("local", "topic"))
+            with self.assertRaises(RuntimeError):
+                revised_plan(text, dict(job, hold=True))
+        for text in ("推送吗？", "别推送，推送", "你帮我推送不行吗？", "删除冲突提交", "之前说的是打标签推送"):
+            with self.assertRaises(RuntimeError):
+                revised_plan(text, job)
+
+    def test_historical_lesson_domain_exec_to_two_round_review_and_auto_promote(self) -> None:
         self.assertEqual(DEFAULT_MAX_ROUNDS["lesson"], 2)
         st = initial_workflow_state("lesson-001", kind="lesson", status="draft")
         st, eff = reduce_workflow(st, WorkflowEvent("LessonDistillStarted"))

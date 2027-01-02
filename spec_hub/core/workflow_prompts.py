@@ -37,7 +37,8 @@ def build_review_kickstart_line(
     )
     cli_cmd = f"spechub review prompt {domain} {slug}{phase_flag}"
     protocol_tail = (
-        "独立核对交付结果，若同一问题无新证据或可行办法，说明卡点并交还人工。"
+        "独立核对交付结果、组合操作、遗漏和必验证据。通过即停。只因实际变化、遗留问题或证据缺失追加复核，"
+        "同一问题无新证据或可行办法时说明卡点、已尝试动作和下一步选项，交还人工。"
         f"只差复核时下一步写 [NEXT_CMD] {RECHECK_PREFIX}<复核范围>，仍需改动时直接写整改事项。"
         "回复末尾单独输出任务状态：[TASK:passed]（零缺陷且本轮一行未改）、"
         "[TASK:review]（需继续整改/复审，并在下一行附 `[NEXT_CMD] <下一步具体指令>`）"
@@ -132,8 +133,9 @@ def build_lesson_distill_kickstart_line(
         f"请从{src_desc}"
         f"中综合去重提炼可复用的工程教训与红线，直接精炼写入 `{lesson_file_path}`（保留编号/项目元信息，严禁复述 Spec 原文，"
         f"只保留真实摩擦/纠偏/返工踩坑，最多 1~3 条红线与教训）。"
-        f"若全部会话均为顺风局无真实教训，请清空红线并在末尾单独一行输出 `[TASK:escalated]` 提示人工丢弃；"
-        f"若提炼完成，末行单独写 [TASK:review] 进入 Lesson Review。\r"
+        "先核对已有正文和用户改动，只补缺失工作，冲突先问。自检来源、真实纠偏、适用范围及与既有教训的差异。"
+        "来源缺失或自检未完成请说明阻碍。确认无增量时保持占位稿不变，仅回复 NO_LESSON。"
+        "长期偏好仅建议。自检通过后仅在回复末行写 [TASK:passed]，正文不得包含控制标记。\r"
     )
 
 

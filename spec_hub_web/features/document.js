@@ -1,7 +1,7 @@
-import { state, listen } from "../core/state.js?v=72";
-import { isAgentDisabledForSpec } from "./workspace.js?v=72";
-import { renderPhasesBar } from "./workflow.js?v=72";
-import { archiveLabel } from "./archive.js?v=72";
+import { state, listen } from "../core/state.js?v=73";
+import { isAgentDisabledForSpec } from "./workspace.js?v=73";
+import { renderPhasesBar } from "./workflow.js?v=73";
+import { archiveLabel } from "./archive.js?v=73";
 
 let lastRenderedDocSlug = null;
 let lastRenderedDocContent = null;
@@ -179,6 +179,11 @@ export function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {
     quickArchiveBtn.textContent = "强制归档";
     quickArchiveBtn.title = "跳过归档门禁直接归档此 Spec";
     quickArchiveBtn.classList.remove("hidden");
+  } else if (sp.status === "archived" && sp.ext_data?.release?.local) {
+    stageBtn.textContent = stageBtn.disabled ? archiveLabel(sp) : "接续发布";
+    stageBtn.className = "btn btn-outline";
+    stageBtn.dataset.action = "archive";
+    quickArchiveBtn.classList.add("hidden");
   } else if (sp.status === "in_progress") {
     stageBtn.textContent = sp.archive_job?.state === "paused" ? "继续归档" : archiveLabel(sp) || "归档";
     stageBtn.className = "btn btn-primary";

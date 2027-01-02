@@ -72,7 +72,7 @@ class AgentSession:
     role: str = "main"
     thread_id: str | None = None
     document: Path | None = None
-    document_state: tuple[int, int] | None = None
+    document_state: bytes | None = None
     label: str = ""
     output: SessionOutput | None = None
     watcher: threading.Thread | None = None

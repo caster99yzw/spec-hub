@@ -35,6 +35,7 @@ class AgentRuntime:
         self.session_context: Callable[..., str] | None = None
         self.on_session_end: Callable[[int, str], bool] | None = None
         self.on_session_stop: Callable[[AgentSession, AgentTurn], None] | None = None
+        self.on_archive_prompt = None
         self.on_user_prompt: Callable[[AgentSession, dict[str, Any]], dict | None] | None = None
         self._sessions: dict[str, AgentSession] = {}
         self._spec_session_index: dict[str, str] = {}
@@ -159,6 +160,8 @@ class AgentRuntime:
             notify_main(session, turn)
 
     def _notify_user_prompt(self, session: AgentSession, payload: dict[str, Any]) -> str:
+        if session.role == "archive" and self.on_archive_prompt and payload.get("prompt"):
+            return self.on_archive_prompt(session, payload["prompt"])
         if self.on_user_prompt is None or session.is_side_tab:
             return ""
         try:
@@ -244,11 +247,11 @@ class AgentRuntime:
         return {"ok": True, **result}
 
     @staticmethod
-    def _document_state(path: Path | None) -> tuple[int, int] | None:
+    def _document_state(path: Path | None) -> bytes | None:
         if path is not None:
             try:
-                stat = path.stat()
-                return stat.st_mtime_ns, stat.st_size
+                import hashlib
+                return hashlib.sha256(path.read_bytes()).digest()
             except OSError:
                 pass
         return None
@@ -266,7 +269,7 @@ class AgentRuntime:
         if session.terminal.stop_event.is_set():
             return
         if event == "PromptText":
-            if self._owns_binding(session):
+            if session.role == "archive" or self._owns_binding(session):
                 self._notify_user_prompt(session, payload)
             return
         if event == "ThreadPersisted":

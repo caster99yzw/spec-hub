@@ -316,7 +316,7 @@ class SpecRepository:
             row = self._fetch_one(conn, "s.id = ?", (existing["id"],))
         return self._to_dict(row)
 
-    def delete_lesson(self, ref: str) -> dict[str, Any]:
+    def delete_lesson(self, ref: str, *, reason="discarded_by_user") -> dict[str, Any]:
         """Physically delete a LESSON record, its FTS index, and workflow rows; mark source session skipped."""
         rec = self.get(ref)
         if not rec:
@@ -330,23 +330,29 @@ class SpecRepository:
                 """
                 UPDATE spec_claude_sessions
                 SET distill_status = 'skipped',
-                    distill_error = 'discarded_by_user',
+                    distill_error = ?,
                     lesson_id = NULL
                 WHERE lesson_id = ?
                 """,
-                (lesson_id,),
+                (reason, lesson_id),
             )
             if rec.get("source_spec_id") and rec.get("source_session_id"):
                 conn.execute(
                     """
                     UPDATE spec_claude_sessions
                     SET distill_status = 'skipped',
-                        distill_error = 'discarded_by_user',
+                        distill_error = ?,
                         lesson_id = NULL
                     WHERE spec_id = ? AND claude_session_id = ?
                     """,
-                    (rec["source_spec_id"], rec["source_session_id"]),
+                    (reason, rec["source_spec_id"], rec["source_session_id"]),
                 )
+            if rec.get("source_spec_id"):
+                status, message = ("empty", "无新增教训") if reason == "NO_LESSON" else ("discarded", "已丢弃")
+                conn.execute("""UPDATE specs SET ext_data_json=json_set(ext_data_json,'$.distillation',?,
+                              '$.distill_error',?, '$.distill_lesson',NULL)
+                              WHERE id=? AND json_extract(ext_data_json,'$.distill_lesson')=?""",
+                             (status, message, rec["source_spec_id"], slug))
             conn.execute("DELETE FROM specs_fts WHERE spec_id = ?", (lesson_id,))
             conn.execute("DELETE FROM workflow_states WHERE slug = ?", (slug,))
             conn.execute("DELETE FROM workflow_events WHERE slug = ?", (slug,))

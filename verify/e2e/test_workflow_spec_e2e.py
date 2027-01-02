@@ -289,7 +289,7 @@ def test_draft_review_budget_ui(live_workbench, browser):
                     {
                         "type": "assistant",
                         "uuid": "e2e-d2",
-                        "message": {"role": "assistant", "content": "继续修订。\n[TASK:review]"},
+                        "message": {"role": "assistant", "content": "继续修订。\n[TASK:review]\n[NEXT_CMD] 补充暂停后的操作说明"},
                     },
                     ensure_ascii=False,
                 )
@@ -308,7 +308,7 @@ def test_draft_review_budget_ui(live_workbench, browser):
                     {
                         "type": "assistant",
                         "uuid": "e2e-d3",
-                        "message": {"role": "assistant", "content": "仍有分歧。\n[TASK:review]"},
+                        "message": {"role": "assistant", "content": "仍有分歧。\n[TASK:review]\n[NEXT_CMD] 核实恢复时已有提交"},
                     },
                     ensure_ascii=False,
                 )

@@ -265,7 +265,7 @@ def reduce_workflow(
         )
 
     if et == "LessonDistillStarted":
-        max_r = int(p.get("max_rounds") or DEFAULT_MAX_ROUNDS["lesson"])
+        max_r = 0 if p.get("self_check") else int(p.get("max_rounds") or DEFAULT_MAX_ROUNDS["lesson"])
         return (
             replace(
                 state,
@@ -513,6 +513,16 @@ def reduce_workflow(
         max_r = eff_state.max_rounds or DEFAULT_MAX_ROUNDS.get(domain, 3)
         phase_arg = eff_state.wf if domain == "coding" else None
         gate_note = ""
+
+        # Historical events replay the original review protocol.
+        if domain == "lesson" and p.get("self_check") and not interrupted:
+            if verdict == "passed":
+                return replace(eff_state, task="passed", status="saved", last_verdict="passed",
+                               last_turn_id=turn_id, last_message="提炼自检通过", gate_reason="",
+                               version=state.version + 1), [WorkflowEffect("promote_lesson", {"slug": state.slug})]
+            if verdict == "review":
+                interrupted = True
+                p = dict(p, reason="需在原提炼会话完成来源与增量自检")
 
         if domain == "coding":
             eff_state = replace(eff_state, checks=merge_checks(eff_state.checks, p.get("checks", [])),
@@ -801,6 +811,14 @@ def reduce_workflow(
                     )
                 ]
 
+            if (p.get("explicit_delivery") and not mutated and not eff_state.review_dirty
+                    and not (safe_cmd and safe_cmd != eff_state.last_next_cmd)
+                    and state.checks == eff_state.checks):
+                issue = f"「{safe_cmd}」" if safe_cmd else ""
+                reason = f"第 {eff_state.review_round} 轮已核对{issue}，未发现新变化或证据。请补充具体整改办法或缺失证据，再继续整改。"
+                return replace(eff_state, task="interrupted", scheduled={}, resume_action="resume",
+                               last_message=reason, gate_reason=reason, last_turn_id=turn_id,
+                               version=state.version + 1), []
             if eff_state.review_round >= max_r:
                 reason = f"自动 Review 已达 {max_r} 轮上限"
                 recheck = not safe_cmd or bool(gate_note) or safe_cmd.startswith(RECHECK_PREFIX)

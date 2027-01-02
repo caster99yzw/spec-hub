@@ -1,10 +1,10 @@
-import { state, getSpecSessions, listen } from "../core/state.js?v=72";
-import { escapeHtml, showBanner } from "../core/ui.js?v=72";
-import { api, readLatest } from "../core/http.js?v=72";
-import { disposeTerminal, detachTerminal } from "./terminal.js?v=72";
-import { renderWorkspace } from "./workspace.js?v=72";
-import { loadSpecs } from "./specs.js?v=72";
-import { openGateModal } from "./workflow.js?v=72";
+import { state, getSpecSessions, listen } from "../core/state.js?v=73";
+import { escapeHtml, showBanner } from "../core/ui.js?v=73";
+import { api, readLatest } from "../core/http.js?v=73";
+import { disposeTerminal, detachTerminal } from "./terminal.js?v=73";
+import { renderWorkspace } from "./workspace.js?v=73";
+import { loadSpecs } from "./specs.js?v=73";
+import { openGateModal } from "./workflow.js?v=73";
 
 export async function loadProjects({ background = false } = {}) {
   const nextProjects = await readLatest("/api/projects");

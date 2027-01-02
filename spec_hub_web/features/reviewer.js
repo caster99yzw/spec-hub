@@ -1,13 +1,13 @@
-import { state, listen } from "../core/state.js?v=72";
-import { escapeHtml, showBanner } from "../core/ui.js?v=72";
-import { api, readLatest, restoreOnce } from "../core/http.js?v=72";
-import { estimateTerminalDims, detachTerminal, attachTerminal } from "./terminal.js?v=72";
-import { applyPaneVisibility } from "./workspace.js?v=72";
-import { renderSpecGroups } from "./specs.js?v=72";
-import { renderMarkdown } from "./document.js?v=72";
-import { formatSessionHint, renderSessionProfile } from "./tabs.js?v=72";
+import { state, listen } from "../core/state.js?v=73";
+import { escapeHtml, showBanner } from "../core/ui.js?v=73";
+import { api, readLatest, restoreOnce } from "../core/http.js?v=73";
+import { estimateTerminalDims, detachTerminal, attachTerminal } from "./terminal.js?v=73";
+import { applyPaneVisibility } from "./workspace.js?v=73";
+import { renderSpecGroups } from "./specs.js?v=73";
+import { renderMarkdown } from "./document.js?v=73";
+import { formatSessionHint, renderSessionProfile } from "./tabs.js?v=73";
 
-import { openDecisions } from "./suggestions.js?v=72";
+import { openDecisions } from "./suggestions.js?v=73";
 
 export const reviewerProfile = {
   repoRoot: "",

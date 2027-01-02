@@ -23,9 +23,13 @@ python -m pytest verify/e2e/test_archive_local_e2e.py::test_force_archive_and_no
 
 ## archive
 
+`TestArchiveRelease` 用同一归档会话验证改投分支、收回推送、分叉保护和已归档后接续发布。涉及 master 的改投只检查本地引用。接续发布使用夹具允许的 release-test，核对工作区分支保持不变、提交复用和提炼次数。分别在接续发布审核中、推送前撤回授权，核对迟到的审核结果和普通继续均不触发推送，明确重新授权后仍复用原提交。发布探针模拟构建成功或失败，不替代产品验包。
+
 ```powershell
 # B19–B20 本地裸仓发布、冲突、中断与重试，发布脚本单独执行此组
 python -m pytest verify/e2e/test_archive_e2e.py::TestArchiveRelease -q -rs
+# B19 只有 VERSION 变化时，构建探针记录、标签和交付分支必须指向同一提交
+python -m pytest verify/e2e/test_archive_e2e.py::test_version_only_delivery -v -ra
 # B19 发布前置条件
 python -m pytest verify/e2e/test_archive_e2e.py::test_publication_preflight -v -ra
 # B18 进度与停止

@@ -84,6 +84,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         answer = "hello\n[TASK:passed]"
+        if "自检来源".encode() in body and hasattr(self.server, "lesson_service"):
+            lesson, = self.server.lesson_service.lessons.list_all(project="demo")
+            path = Path(lesson["file_path"])
+            path.write_text(path.read_text(encoding="utf-8").replace("提炼中…", "核查来源"), encoding="utf-8")
         item = {
             "type": "message", "id": "msg_demo", "role": "assistant", "status": "completed",
             "content": [{"type": "output_text", "text": answer, "annotations": []}],
@@ -307,18 +311,21 @@ def test_agent_settings_and_codex_terminal(native_project, browser, workbench_ou
             assert workflow["task"] == "passed" and workflow["status"] == "draft"
             client.put("/api/agents", json={"default": {"agent": "codex", "model": "gpt-5.2"}}).raise_for_status()
             client.post(url + "/todos/P1/1", json={"checked": True}).raise_for_status()
+            local_provider.lesson_service = app.state.service
             client.post(url + "/status", json={"status": "done"}).raise_for_status()
             assert app.state.distiller.wait_idle(15)
             links = app.state.service.specs.list_spec_claude_sessions(live.spec_id)
             link, = [r for r in links if r["claude_session_id"] == "codex-" + live.thread_id]
             _record(workbench_output_dir, source_id=link["claude_session_id"], status=link["distill_status"],
                     lesson_id=link.get("lesson_id"), error=link.get("distill_error"))
-            assert link["distill_status"] == "done"
+            assert link["distill_status"] in {"running", "done"}
             lesson, = app.state.service.lessons.list_all(project="demo")
             assert lesson["source_spec_id"] == live.spec_id and lesson["source_session_id"] == link["claude_session_id"]
             assert lesson["id"] == link["lesson_id"] and Path(lesson["file_path"]).is_file()
             review = f"spechub review prompt lesson {lesson['slug']}".encode()
-            wait_for(lambda: any(review in body for body in local_provider.requests), timeout=30)
+            wait_for(lambda: any("自检来源".encode() in body for body in local_provider.requests), timeout=30)
             lesson_url = "/api/specs/" + lesson["slug"]
             wait_for(lambda: client.get(lesson_url).raise_for_status().json()["status"] == "saved")
+            assert all(review not in body for body in local_provider.requests)
+            assert "核查来源" in Path(lesson["file_path"]).read_text(encoding="utf-8")
             _record(workbench_output_dir, lesson_id=lesson["id"], status="saved")

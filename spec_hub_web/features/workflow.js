@@ -1,12 +1,12 @@
-import { state, upsertSpecSession, isSideTabSession, listen } from "../core/state.js?v=72";
-import { escapeHtml, showBanner, reportHookResults } from "../core/ui.js?v=72";
-import { api } from "../core/http.js?v=72";
-import { attachTerminal, estimateTerminalDims, closeTerminalSockets, reconnectActiveTerminals } from "./terminal.js?v=72";
-import { applyPaneVisibility } from "./workspace.js?v=72";
-import { loadSpecs, refreshAfterWrite } from "./specs.js?v=72";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=72";
-import { archiveSelectedSpecWithGate } from "./archive.js?v=72";
-import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=72";
+import { state, upsertSpecSession, isSideTabSession, listen } from "../core/state.js?v=73";
+import { escapeHtml, showBanner, reportHookResults } from "../core/ui.js?v=73";
+import { api } from "../core/http.js?v=73";
+import { attachTerminal, estimateTerminalDims, closeTerminalSockets, reconnectActiveTerminals } from "./terminal.js?v=73";
+import { applyPaneVisibility, selectSpec } from "./workspace.js?v=73";
+import { loadSpecs, refreshAfterWrite } from "./specs.js?v=73";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=73";
+import { archiveSelectedSpecWithGate } from "./archive.js?v=73";
+import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=73";
 
 const gateModal = {
   onForce: null,
@@ -58,7 +58,7 @@ export function stageConfirmation(sp, action, recover = false, allowInterrupted 
   const sessionId = sp.session?.session_id;
   const matches = item => item && item.id === sp.id && gateKey(item) === key &&
     item.file_mtime_ns === sp.file_mtime_ns && item.content === sp.content &&
-    item.archive_job?.state === sp.archive_job?.state;
+    JSON.stringify(item.archive_job) === JSON.stringify(sp.archive_job);
   return async (...args) => {
     if (selection !== state.selection) return;
     let fresh;
@@ -126,6 +126,7 @@ function resultLines(sp) {
       lines.push(...phase.todos.map(t => [phase.id, t.checked ? "已完成" : "待完成", t.text].join(" · ")));
     }
   }
+  if (sp.ext_data?.distill_error) lines.push(sp.ext_data.distill_error);
   if (sp.ext_data?.forced_archive) lines.unshift("强制归档，未发布");
   if (sp.applied_defaults) lines.push(...sp.applied_defaults);
   if (wf.progress) lines.unshift(wf.progress);
@@ -133,7 +134,7 @@ function resultLines(sp) {
   if (wf.review_round) lines.push("第 " + wf.review_round + "/" + wf.max_rounds + " 轮审查");
   if (wf.last_next_cmd) lines.push(wf.last_next_cmd);
   const release = sp.ext_data?.release;
-  if (release) lines.push([release.branch, release.commit, release.tag].filter(Boolean).join(" · "));
+  if (release) lines.push([release.local ? "仅本地提交" : "远端已核验", release.branch, release.commit, release.tag].filter(Boolean).join(" · "));
   return lines;
 }
 
@@ -313,6 +314,41 @@ export function renderPhasesBar(sp) {
     revoke.onclick = () => controlWorkflow(sp, "revoke", wf.version, sp.session.session_id);
     steps.append(revoke);
   }
+  if (sp.status === "archived" && paused && !sp.ext_data?.release?.local && !sp.ext_data?.forced_archive) {
+    const verify = document.createElement("button");
+    verify.className = "btn btn-sm btn-outline";
+    verify.textContent = "核对外部交付";
+    verify.onclick = async () => {
+      verify.disabled = true;
+      try {
+        await api("/api/specs/" + encodeURIComponent(sp.slug) + "/reconcile",
+          {method:"POST", body:JSON.stringify({content:sp.content})});
+        await loadSpecs({syncSelected:true});
+      } catch (err) { showBanner(err.message, "error"); verify.disabled = false; }
+    };
+    steps.append(verify);
+  }
+  if (["failed", "paused"].includes(sp.ext_data?.distillation)) {
+    const retry = document.createElement("button");
+    retry.className = "btn btn-sm btn-outline";
+    retry.textContent = sp.ext_data.distillation === "paused" ? "继续提炼" : "重试提炼";
+    retry.title = sp.ext_data.distill_error;
+    retry.onclick = async () => {
+      retry.disabled = true;
+      try {
+        await api("/api/specs/" + encodeURIComponent(sp.slug) + "/distill", {method:"POST"});
+        await loadSpecs({syncSelected:true});
+      } catch (err) { showBanner(err.message, "error"); retry.disabled = false; }
+    };
+    steps.append(retry);
+    if (sp.ext_data.distill_lesson) {
+      const record = document.createElement("button");
+      record.className = "btn btn-sm btn-ghost";
+      record.textContent = "查看提炼记录";
+      record.onclick = () => selectSpec(sp.ext_data.distill_lesson);
+      steps.append(record);
+    }
+  }
   if (sp.applied_defaults?.length || checks.length || wf.progress || sp.status === "archived" || sp.ext_data?.release || wf.review_round || (running && wf.task === "exec")) {
     const results = document.createElement("button");
     results.className = "btn btn-sm btn-ghost";
@@ -321,9 +357,9 @@ export function renderPhasesBar(sp) {
     steps.append(results);
   }
   const task = {exec: wf.last_verdict === "pending" ? wf.last_message : "执行中", review:"审查中", escalated:"等待人工确认", interrupted:"已暂停",
-    max_rounds:"审查轮次已用完", passed:"审查通过"}[wf.task];
+    max_rounds:"审查轮次已用完", passed:sp.kind === "lesson" ? "自检通过" : "审查通过"}[wf.task];
   const round = wf.review_round && wf.max_rounds ? `第 ${wf.review_round}/${wf.max_rounds} 轮审查` : "";
-  const problem = sp.archive_job?.error || wf.gate_reason || (blocked && wf.task !== "review" ? wf.last_message : "");
+  const problem = sp.archive_job?.error || (["failed", "paused"].includes(sp.ext_data?.distillation) && sp.ext_data.distill_error) || wf.gate_reason || (blocked && wf.task !== "review" ? wf.last_message : "");
   const hint = !blocked && (saved || (running && (current || !phases.length))) ? reason : "";
   const waiting = waitingPermission ? "主会话等待确认，请在原生终端处理权限" : "";
   let archiveHint = "";
@@ -494,9 +530,10 @@ async function executeSaveSpec(sp) {
     if (selection !== state.selection) return;
     reportHookResults(res.hook_results);
     showBanner(
-      sp.kind === "lesson" ? `${sp.code} 已保存进入「教训」` : `${sp.code} 已保存进入「创建」`,
+      sp.kind === "lesson" ? `${sp.code} 已保存进入「教训」` : `${sp.code} 已保存进入「开发中」`,
       "info"
     );
+    state.collapsedGroups.in_progress = false;
     await refreshAfterWrite(sp.slug, res);
   } catch (err) {
     if (selection === state.selection) showBanner(err.message, "error");
@@ -545,7 +582,7 @@ async function dispatchPhaseToAgent(phaseId, repeat = false, recoverSessionId = 
   if ((plan.blocked && !needsHandoff(sp)) || plan.reason || plan.current !== phaseId) return;
   const wf = sp.workflow || {};
   const recover = needsHandoff(sp) && wf.wf === phaseId;
-  if (!repeat && (recover || (wf.wf === phaseId && wf.task === "exec"))) {
+  if (!repeat && (recover || sp.prior_dispatch || (wf.wf === phaseId && wf.task === "exec"))) {
     openGateModal({
       title: recover ? "启动实施会话" : "重新执行 " + phaseId,
       subtitle: recover ? "请核对草稿记录，确认尚未开工且没有其他实施会话。" : "已有派发记录，请先核对终端，避免重复执行。",
@@ -562,7 +599,7 @@ async function dispatchPhaseToAgent(phaseId, repeat = false, recoverSessionId = 
     const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/dispatch-phase`, {
       method: "POST",
       body: JSON.stringify({
-        phase: phaseId, version: wf.version, repeat,
+        phase: phaseId, version: wf.version, content: sp.content, repeat,
         recover_session_id: recoverSessionId, ...estimateTerminalDims(),
       }),
     });
@@ -577,6 +614,7 @@ async function dispatchPhaseToAgent(phaseId, repeat = false, recoverSessionId = 
     if (res.session.claude_session_id) current.claude_session_id = res.session.claude_session_id;
     if (res.session.thread_id) current.codex_thread_id = res.session.thread_id;
     current.status = res.status;
+    delete current.prior_dispatch;
     current.workflow = res.workflow;
     renderWorkspaceMetadataAndDoc(current, { preserveScroll: true });
     renderTerminalTabs();

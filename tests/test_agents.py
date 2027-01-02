@@ -272,16 +272,39 @@ class TestAgentSessions(unittest.TestCase):
         assert not main.pending_input
         assert main.terminal.pty.writes == ["phase", "\x15"]
 
+    def test_saved_history_requires_progress_check(self):
+        self.state.service.set_status("one", "saved")
+        url = "/api/specs/one"
+        self.client.post(url + "/dispatch-phase", json={"phase": "P1"}).raise_for_status()
+        self.state.service.set_status("one", "saved")
+        summary = self.client.get(url).raise_for_status().json()
+        assert summary["prior_dispatch"] == "P1"
+        request = {"phase": "P1", "version": summary["workflow"]["version"]}
+        assert self.client.post(url + "/dispatch-phase", json=request).status_code == 409
+        assert self.client.post(url + "/dispatch-phase", json=dict(request, repeat=True, content="old")).status_code == 409
+        assert len(self.main_session().terminal.pty.writes) == 2
+
     def test_cold_start_does_not_dispatch_until_ready(self):
         self.state.service.set_status("one", "saved")
-        main = self.main_session()
-        assert main.ready_event.wait(1)
-        main.ready_event.clear()
+        draft = self.main_session()
+        assert draft.mode == "create" and draft.ready_event.wait(1)
+        runtime = self.state.sessions
+        start = runtime.start_session
+
+        def cold(**kwargs):
+            session = start(**kwargs)
+            assert session.ready_event.wait(1)
+            session.ready_event.clear()
+            self.enterContext(patch.object(session.ready_event, "wait", side_effect=lambda timeout: session.ready_event.is_set()))
+            return session
+
         url = "/api/specs/one/dispatch-phase"
-        with patch.object(main.ready_event, "wait", return_value=False):
+        with patch.object(runtime, "start_session", side_effect=cold):
             response = self.client.post(url, json={"phase": "P1"})
         assert response.status_code == 409 and "尚未开始" in response.text
-        assert not main.terminal.pty.writes
+        main = runtime.get_session_for_spec("one")
+        assert main is not draft and main.mode == "implement"
+        assert not main.terminal.pty.writes and not draft.terminal.pty.writes
         main.observe_output("› ")
         self.client.post(url, json={"phase": "P1"}).raise_for_status()
         assert len(main.terminal.pty.writes) == 2
@@ -643,7 +666,9 @@ class TestAgentSessions(unittest.TestCase):
         assert paused.task == "interrupted"
         turn("status", "刚才改了什么？")
         assert wf.get_state("one") == paused and session.terminal.pty.writes == writes
-        turn("continue", "继续")
+        turn("question2", "继续吧？")
+        assert wf.get_state("one") == paused
+        turn("continue", "继续吧")
         resumed = wf.get_state("one")
         assert resumed.task == "review" and resumed.review_round == 2
         assert resumed.review_cycle == before.review_cycle

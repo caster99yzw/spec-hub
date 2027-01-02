@@ -81,6 +81,9 @@ class TestDistiller(unittest.TestCase):
             assert "迁移新列的索引必须放到 _migrate() 里建" in digest.digest_text
 
     def test_parse_distill_response_handles_no_lesson_and_json(self) -> None:
+        for incomplete in ("", "{}", "NO_LESSON\nsource unavailable"):
+            with self.assertRaises(ValueError):
+                parse_distill_response(incomplete)
         assert parse_distill_response("NO_LESSON") is None
         assert parse_distill_response("no_lesson\n") is None
 
@@ -293,6 +296,25 @@ class TestDistiller(unittest.TestCase):
         assert captured["env"]["ANTHROPIC_MODEL"] == DEFAULT_DISTILL_MODEL
         if os.name == "nt":
             assert captured["creationflags"] & subprocess.CREATE_NO_WINDOW
+
+    def test_busy_or_stopped_queue_keeps_retry_available(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            svc = SpecService(resolve_paths(root / "hub-data"))
+            svc.projects.register("demo", root)
+            svc.new_spec("retry", project_name="demo", no_hooks=True)
+            svc.set_todo("retry", "P1", 1, checked=True)
+            svc.set_status("retry", "done", no_hooks=True)
+            svc.specs.merge_ext_data("retry", ext_data={"distillation": "failed", "distill_attempt": 2})
+            spec = svc.specs.get("retry")
+            for busy in (True, False):
+                distiller = LessonDistiller(svc, auto_start=False)
+                if busy:
+                    self.assertTrue(distiller.enqueue(spec["id"], "__spec_batch__"))
+                else:
+                    distiller.stop()
+                self.assertFalse(distiller.queue_archive(spec, retry=True))
+                self.assertEqual(svc.specs.get("retry")["ext_data"], spec["ext_data"])
 
     def test_visible_launch_type_error_is_recorded_without_relaunch(self) -> None:
         self._check_failed_launch(TypeError("after draft creation"), "after draft creation")

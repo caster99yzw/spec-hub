@@ -38,10 +38,11 @@ class Services:
         verify_recovery = VerifyRecovery(sessions)
         workflow = WorkflowStore(service.store)
         distiller = LessonDistiller(
-            service, auto_start=False,
+            service, sessions=sessions, auto_start=False,
             visible_distill_launcher=partial(service.lessons.start_visible, sessions, workflow),
         )
         coordinator = WorkflowCoordinator(service, sessions, workflow)
+        coordinator.distiller = distiller
         sessions.on_session_end = distiller.enqueue
         sessions.on_session_stop = coordinator.handle_session_stop
         sessions.on_user_prompt = coordinator.handle_user_prompt
@@ -52,6 +53,7 @@ class Services:
             repo=intake_repo, dispatcher=dispatcher, auto_start=False,
         )
         self.archives = ArchiveService(service, sessions, verify_recovery, distiller)
+        sessions.on_archive_prompt = self.archives.change_request
         self.paths = cfg
         self.service = service
         self.plugins = plugins

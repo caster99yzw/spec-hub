@@ -1,4 +1,4 @@
-import { updateLocateButton } from "./workflow.js?v=72";
+import { updateLocateButton } from "./workflow.js?v=73";
 import {
   state,
   getSpecSessions,
@@ -7,21 +7,21 @@ import {
   upsertSpecSession,
   getActiveTabForSpec,
   listen,
-} from "../core/state.js?v=72";
-import { showBanner } from "../core/ui.js?v=72";
-import { api, readLatest, restoreOnce } from "../core/http.js?v=72";
+} from "../core/state.js?v=73";
+import { showBanner } from "../core/ui.js?v=73";
+import { api, readLatest, restoreOnce } from "../core/http.js?v=73";
 import {
   estimateTerminalDims,
   scheduleFitTerminal,
   fitTerminal,
   detachTerminal,
   attachTerminal,
-} from "./terminal.js?v=72";
-import { loadSpecs, renderSpecGroups } from "./specs.js?v=72";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=72";
-import { renderTerminalTabs } from "./tabs.js?v=72";
-import { closeVerifyModal, restoreVerifySessionsForSpec } from "./verify.js?v=72";
-import { reviewerProfile, renderReviewerTerminalTabs, ensureReviewerSession } from "./reviewer.js?v=72";
+} from "./terminal.js?v=73";
+import { loadSpecs, renderSpecGroups } from "./specs.js?v=73";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=73";
+import { renderTerminalTabs } from "./tabs.js?v=73";
+import { closeVerifyModal, restoreVerifySessionsForSpec } from "./verify.js?v=73";
+import { reviewerProfile, renderReviewerTerminalTabs, ensureReviewerSession } from "./reviewer.js?v=73";
 
 export function applyPaneVisibility({ showAgent, showDoc }) {
   // Always keep at least one pane visible
@@ -57,7 +57,7 @@ export function applyPaneVisibility({ showAgent, showDoc }) {
 
 export function isAgentDisabledForSpec(sp) {
   if (!sp) return true;
-  if (sp.status === "archived" || sp.status === "done") return true;
+  if (sp.status === "archived" || sp.status === "done") return !sp.archive_job;
   if (sp.kind === "lesson" && sp.status !== "draft" && sp.status !== "in_progress") return true;
   return false;
 }

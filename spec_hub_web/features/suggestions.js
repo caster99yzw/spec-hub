@@ -1,5 +1,5 @@
-import { api } from "../core/http.js?v=72";
-import { scheduleSync } from "./refresh.js?v=72";
+import { api } from "../core/http.js?v=73";
+import { scheduleSync } from "./refresh.js?v=73";
 
 const labels = {pending:"待确认", later:"已暂缓", rejected:"已拒绝", active:"已生效", revoked:"已撤销"};
 const stages = {spec:"起草与需求审查", coding:"实施、代码审查与归档", lesson:"经验提炼与审查"};
