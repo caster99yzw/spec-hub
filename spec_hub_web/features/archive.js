@@ -1,12 +1,12 @@
-import { state, getSpecSessions, listen } from "../core/state.js?v=73";
-import { showBanner, reportHookResults } from "../core/ui.js?v=73";
-import { api } from "../core/http.js?v=73";
-import { disposeTerminal } from "./terminal.js?v=73";
-import { loadSpecs, refreshAfterWrite } from "./specs.js?v=73";
-import { openGateModal, closeGateModal, stageConfirmation } from "./workflow.js?v=73";
-import { executeDiscardLesson } from "./lessons.js?v=73";
+import { state, getSpecSessions, listen } from "../core/state.js?v=76";
+import { showBanner, reportHookResults } from "../core/ui.js?v=76";
+import { api } from "../core/http.js?v=76";
+import { disposeTerminal } from "./terminal.js?v=76";
+import { loadSpecs, refreshAfterWrite } from "./specs.js?v=76";
+import { openGateModal, closeGateModal, stageConfirmation } from "./workflow.js?v=76";
+import { executeDiscardLesson } from "./lessons.js?v=76";
 
-function checkArchiveGate(sp) {
+export function checkArchiveGate(sp) {
   const issues = (sp.workflow?.checks || []).filter(c =>
     c.required && !c.waived && ["未验证", "失败"].includes(c.status)).map(c => [c.phase, c.name, c.status].join(" · "));
   if (sp.workflow?.wf?.startsWith("P") && sp.workflow.task !== "passed") {

@@ -1,13 +1,13 @@
-import { state, getSpecSessions, getSpecSideSessions, aggregateSpecStatus, lifetime, listen } from "../core/state.js?v=73";
-import { escapeHtml, showBanner } from "../core/ui.js?v=73";
-import { api, readLatest } from "../core/http.js?v=73";
-import { selectSpec, renderWorkspace } from "./workspace.js?v=73";
-import { loadProjects } from "./projects.js?v=73";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=73";
-import { archiveLabel } from "./archive.js?v=73";
-import { renderPhasesBar } from "./workflow.js?v=73";
-import { renderTerminalTabs } from "./tabs.js?v=73";
-import { agentUI } from "./agents.js?v=73";
+import { state, getSpecSessions, getSpecSideSessions, aggregateSpecStatus, lifetime, listen } from "../core/state.js?v=76";
+import { escapeHtml, showBanner } from "../core/ui.js?v=76";
+import { api, readLatest } from "../core/http.js?v=76";
+import { selectSpec, renderWorkspace } from "./workspace.js?v=76";
+import { loadProjects } from "./projects.js?v=76";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=76";
+import { archiveLabel } from "./archive.js?v=76";
+import { renderPhasesBar } from "./workflow.js?v=76";
+import { renderTerminalTabs } from "./tabs.js?v=76";
+import { agentUI } from "./agents.js?v=76";
 
 const STATUS_GROUPS = [
   { key: "draft", label: "草稿" },
@@ -67,8 +67,13 @@ function updateList(items) {
 
 export function renderSpecGroups() {
   const container = document.getElementById("spec-groups");
+  const focused = container.contains(document.activeElement) ? document.activeElement.dataset : null;
   container.innerHTML = "";
   const isSearching = document.getElementById("search-input").value.trim().length > 0;
+  if (isSearching && !state.specs.length) {
+    container.textContent = "未找到匹配的 Spec";
+    return;
+  }
 
   for (const grp of STATUS_GROUPS) {
     // Separate LESSON items into "提炼中" (draft/in_progress) and "教训" (saved/done/archived)
@@ -92,13 +97,15 @@ export function renderSpecGroups() {
     block.className = "group-block";
 
     const collapsed = isSearching ? false : !!state.collapsedGroups[grp.key];
-    const header = document.createElement("div");
+    const header = document.createElement(isSearching ? "div" : "button");
+    header.dataset.group = grp.key;
+    if (!isSearching) header.setAttribute("aria-expanded", String(!collapsed));
     header.className = `group-header group-${grp.key}`;
     header.innerHTML = `
       <span class="group-title-left"><span>${collapsed ? "▸" : "▾"}</span><span>${grp.label}</span></span>
       <span class="group-count">${items.length}</span>
     `;
-    header.addEventListener("click", () => {
+    if (!isSearching) header.addEventListener("click", () => {
       state.collapsedGroups[grp.key] = !state.collapsedGroups[grp.key];
       renderSpecGroups();
     });
@@ -109,10 +116,10 @@ export function renderSpecGroups() {
       list.className = "group-list";
 
       for (const sp of items) {
-        const card = document.createElement("div");
+        const card = document.createElement("button");
         card.className = "spec-card" + (sp.slug === state.selectedSlug ? " active" : "");
         card.dataset.slug = sp.slug;
-        card.title = `${sp.code} ${sp.title}`;
+        card.title = `${sp.code} ${sp.title}\n${sp.project}`;
         card.addEventListener("click", () => selectSpec(sp.slug));
 
         const sessStatus = aggregateSpecStatus(sp);
@@ -123,17 +130,18 @@ export function renderSpecGroups() {
           liveSideCount > 0
             ? `会话状态: ${sessStatus}（含 ${liveSideCount} 个扩展页签）`
             : `Agent 会话: ${sessStatus}`;
-        const row1 = document.createElement("div");
+        const row1 = document.createElement("span");
         row1.className = "spec-card-row1";
         row1.innerHTML = `
           <span class="spec-code">${escapeHtml(sp.code)}</span>
           <span class="spec-card-title">${escapeHtml(sp.title)}</span>
           <span class="status-dot dot-${sessStatus}" title="${escapeHtml(dotTitle)}"></span>
+          ${sessStatus === "waiting" ? '<span class="waiting-label">待确认</span>' : ""}
         `;
         card.appendChild(row1);
 
         const dateText = archiveLabel(sp) || (sp.kind === "spec" && sp.status === "saved" && "待开工") || (sp.doc_date || sp.created_at || "").slice(0, 10);
-        const row2 = document.createElement("div");
+        const row2 = document.createElement("span");
         row2.className = "spec-card-row2";
         row2.innerHTML = `
           <span class="spec-card-proj">${escapeHtml(sp.project)}</span>
@@ -142,7 +150,7 @@ export function renderSpecGroups() {
         card.appendChild(row2);
 
         if (isSearching && sp.snippet) {
-          const snip = document.createElement("div");
+          const snip = document.createElement("span");
           snip.className = "spec-snippet";
           snip.textContent = sp.snippet;
           card.appendChild(snip);
@@ -155,6 +163,8 @@ export function renderSpecGroups() {
 
     container.appendChild(block);
   }
+  if (focused?.slug) container.querySelector(`[data-slug="${CSS.escape(focused.slug)}"]`)?.focus({preventScroll:true});
+  if (focused?.group) container.querySelector(`[data-group="${CSS.escape(focused.group)}"]`)?.focus({preventScroll:true});
 }
 
 function specSummaryChanged(cur, summary) {

@@ -313,7 +313,8 @@ def test_new_session_preserves_budget_but_requires_full_read(start_workbench, ag
         assert not inputs(hub, new["session_id"])
 
 
-def test_typed_resume_reaches_archive_gate(probe_workbench, browser):
+@pytest.mark.parametrize("resume", ["继续", "继续吧。", "继续执行"])
+def test_typed_resume_reaches_archive_gate(probe_workbench, browser, resume):
     from playwright.sync_api import expect
     from workbench_checks import workbench_page
 
@@ -334,7 +335,7 @@ def test_typed_resume_reaches_archive_gate(probe_workbench, browser):
         for prompt in ("继续吧？", "先别继续吧"):
             hook(hub, client, sid, "UserPromptSubmit", prompt=prompt).raise_for_status()
             assert workflow(hub, client, slug)["task"] == "interrupted"
-        hook(hub, client, sid, "UserPromptSubmit", prompt="继续吧。").raise_for_status()
+        hook(hub, client, sid, "UserPromptSubmit", prompt=resume).raise_for_status()
         assert workflow(hub, client, slug)["task"] == "exec"
         turn(hub, client, sid, "delivery", "[必验通过] 恢复 | 核对原结果\n[TASK:review]").raise_for_status()
         wait_for(lambda: any("--round 1" in line for line in inputs(hub, sid)))
@@ -419,9 +420,23 @@ def test_delivery_decision_and_archive(probe_workbench, browser):
         expect(page.locator("#btn-force-gate")).to_have_text("仅归档")
         expect(page.locator("#gate-issues-list")).to_contain_text("P1 · 已调整范围 · 桌面125% · 未验证")
         expect(page.locator("#gate-issues-list")).to_contain_text("P2 · 必验 · 桌面125% · 通过")
+        page.click("#btn-cancel-gate")
+        before_archive = cli(hub, "show", slug)
+        assert before_archive["status"] == "in_progress" and not client.get(url).json().get("archive_job")
+        page.click("#btn-stage-action")
+        expect(page.locator("#btn-force-gate")).to_have_text("仅归档")
         page.click("#btn-force-gate")
         page.wait_for_function("() => state.selectedSpec.status === 'archived'")
         archived = client.get(url).raise_for_status().json()
+        from pathlib import Path
+        assert cli(hub, "show", slug)["status"] == "archived"
+        assert not archived["ext_data"].get("release")
+        assert Path(archived["file_path"]).read_text(encoding="utf-8") == archived["content"]
+        assert all(t["text"] in archived["content"] for p in before_archive["phases"] for t in p["todos"])
+        page.reload(wait_until="networkidle")
+        if not page.locator(f'[data-slug="{slug}"]').is_visible():
+            page.click(".group-archived")
+        page.click(f'[data-slug="{slug}"]')
         assert archived["ext_data"]["checks"][1]["status"] == "未验证"
         assert archived["ext_data"]["checks"][2]["status"] == "通过"
         page.get_by_role("button", name="归档结果").click()

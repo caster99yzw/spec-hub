@@ -1,10 +1,10 @@
-import { state, getSpecSessions, listen } from "../core/state.js?v=73";
-import { escapeHtml, showBanner } from "../core/ui.js?v=73";
-import { api, readLatest } from "../core/http.js?v=73";
-import { disposeTerminal, detachTerminal } from "./terminal.js?v=73";
-import { renderWorkspace } from "./workspace.js?v=73";
-import { loadSpecs } from "./specs.js?v=73";
-import { openGateModal } from "./workflow.js?v=73";
+import { state, getSpecSessions, listen } from "../core/state.js?v=76";
+import { escapeHtml, showBanner } from "../core/ui.js?v=76";
+import { api, readLatest } from "../core/http.js?v=76";
+import { disposeTerminal, detachTerminal } from "./terminal.js?v=76";
+import { renderWorkspace } from "./workspace.js?v=76";
+import { loadSpecs } from "./specs.js?v=76";
+import { openGateModal } from "./workflow.js?v=76";
 
 export async function loadProjects({ background = false } = {}) {
   const nextProjects = await readLatest("/api/projects");
@@ -87,6 +87,7 @@ function renderProjectPickerList(filterText) {
   for (const p of matched) {
     const btn = document.createElement("button");
     btn.type = "button";
+    btn.title = p.name + "\n" + p.root_path;
     btn.className = "picker-option" + (state.selectedProject === p.name ? " active" : "");
     btn.innerHTML = `
       <span class="picker-option-name">${escapeHtml(p.name)}</span>

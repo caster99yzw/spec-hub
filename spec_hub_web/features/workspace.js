@@ -1,4 +1,4 @@
-import { updateLocateButton } from "./workflow.js?v=73";
+import { updateLocateButton } from "./workflow.js?v=76";
 import {
   state,
   getSpecSessions,
@@ -7,21 +7,21 @@ import {
   upsertSpecSession,
   getActiveTabForSpec,
   listen,
-} from "../core/state.js?v=73";
-import { showBanner } from "../core/ui.js?v=73";
-import { api, readLatest, restoreOnce } from "../core/http.js?v=73";
+} from "../core/state.js?v=76";
+import { showBanner } from "../core/ui.js?v=76";
+import { api, readLatest, restoreOnce } from "../core/http.js?v=76";
 import {
   estimateTerminalDims,
   scheduleFitTerminal,
   fitTerminal,
   detachTerminal,
   attachTerminal,
-} from "./terminal.js?v=73";
-import { loadSpecs, renderSpecGroups } from "./specs.js?v=73";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=73";
-import { renderTerminalTabs } from "./tabs.js?v=73";
-import { closeVerifyModal, restoreVerifySessionsForSpec } from "./verify.js?v=73";
-import { reviewerProfile, renderReviewerTerminalTabs, ensureReviewerSession } from "./reviewer.js?v=73";
+} from "./terminal.js?v=76";
+import { loadSpecs, renderSpecGroups } from "./specs.js?v=76";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=76";
+import { renderTerminalTabs } from "./tabs.js?v=76";
+import { closeVerifyModal, restoreVerifySessionsForSpec } from "./verify.js?v=76";
+import { reviewerProfile, renderReviewerTerminalTabs, ensureReviewerSession } from "./reviewer.js?v=76";
 
 export function applyPaneVisibility({ showAgent, showDoc }) {
   // Always keep at least one pane visible

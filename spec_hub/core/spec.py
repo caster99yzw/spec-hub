@@ -561,6 +561,8 @@ class SpecService:
         new_status: str,
         *,
         no_hooks: bool = False,
+        expected_content: str | None = None,
+        expected_version: int | None = None,
     ) -> dict[str, Any]:
         if new_status not in ("draft", "saved", "in_progress", "done"):
             raise ValueError(
@@ -568,6 +570,8 @@ class SpecService:
             )
         rec = self.sync_spec(slug, force=new_status == "done")
         old_status = rec["status"]
+        if expected_content is not None and (new_status != "saved" or old_status != "draft"):
+            raise RuntimeError("草稿状态已变化，请重新核对")
         if new_status == "done":
             self._check_completion(rec, WorkflowStore(self.store).get_state(rec["slug"]))
         project = self.projects.require(rec["project"])
@@ -582,7 +586,29 @@ class SpecService:
 
         p = Path(rec["file_path"])
         mtime_ns = rec["file_mtime_ns"]
-        if p.exists():
+        if new_status == "saved" and old_status == "draft":
+            # Stage the edit alongside the draft. A failed write must leave the original intact.
+            if not p.is_file():
+                raise RuntimeError("草稿文件不存在，请恢复文件后再保存")
+            staged = p.with_name(f".{uuid4().hex}.tmp")
+            try:
+                shutil.copyfile(p, staged)
+                original = staged.read_text(encoding="utf-8")
+                if expected_content is not None and original != expected_content:
+                    raise RuntimeError("草稿正文已变化，请重新核对")
+                update_status_in_file(staged, new_status, datetime.now().strftime("%Y-%m-%d"))
+                wf = WorkflowStore(self.store).get_state(rec["slug"], kind=rec["kind"], status=old_status)
+                if expected_version is not None and wf.version != expected_version:
+                    raise RuntimeError("工作流已变化，请重新核对")
+                if rec["kind"] == "spec" and wf.task in {"review", "interrupted", "escalated", "max_rounds"}:
+                    raise RuntimeError("草稿流程尚未结束，请先处理当前审查或中断")
+                if p.read_text(encoding="utf-8") != original:
+                    raise RuntimeError("草稿正文已变化，请重新核对")
+                staged.replace(p)
+            finally:
+                staged.unlink(missing_ok=True)
+            mtime_ns = p.stat().st_mtime_ns
+        elif p.exists():
             update_status_in_file(p, new_status, datetime.now().strftime("%Y-%m-%d"))
             mtime_ns = p.stat().st_mtime_ns
 

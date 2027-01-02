@@ -42,13 +42,13 @@ def instance_env(instance):
 
 
 @contextmanager
-def workbench_page(live_workbench, browser):
+def workbench_page(live_workbench, browser, *, expected_console_errors=()):
     context = browser.new_context(viewport={"width": 1440, "height": 900})
     page = None
     try:
         page = context.new_page()
         page.set_default_timeout(10000)
-        with observe_page(page):
+        with observe_page(page, expected_console_errors=expected_console_errors):
             page.goto(live_workbench.base_url, wait_until="networkidle")
             yield page
     except Exception:
@@ -73,7 +73,7 @@ def workbench_page(live_workbench, browser):
 
 
 @contextmanager
-def observe_page(page):
+def observe_page(page, *, expected_console_errors=()):
     # Expose diagnostics only to Playwright, using the same module URLs as the page.
     page.add_init_script("""document.addEventListener("DOMContentLoaded", async () => {
         const entry = document.querySelector('script[type="module"][src*="/static/app.js"]');
@@ -84,7 +84,8 @@ def observe_page(page):
         Object.assign(window, {state, disposeTerminal});
     })""")
     errors = []
-    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+    console_errors = []
+    page.on("console", lambda msg: console_errors.append((msg.location["url"], msg.text)) if msg.type == "error" else None)
     page.on("pageerror", lambda exc: errors.append(str(exc)))
     page.on("response", lambda r: errors.append(f"{r.status} {r.url}") if r.status >= 500 else None)
     yield
@@ -101,6 +102,7 @@ def observe_page(page):
     finally:
         sockets.dispose()
     assert not errors, errors
+    assert console_errors == list(expected_console_errors), console_errors
 
 
 @contextmanager

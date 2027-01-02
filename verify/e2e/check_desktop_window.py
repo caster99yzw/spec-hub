@@ -77,6 +77,12 @@ def exercise(window, out, client):
             if js(expr):
                 return
             time.sleep(.1)
+        if js("!!window.testEntry"):
+            print(js("""(() => {
+                const t = testEntry.term, b = t.buffer.active;
+                return [t.cols, t.rows, b.cursorX, b.cursorY, b.baseY, b.viewportY,
+                    b.getLine(b.cursorY + b.baseY)?.translateToString(true)];
+            })()"""), flush=True)
         raise AssertionError((expr, js("document.body.innerText.slice(0,600)")))
 
     def click(selector):
@@ -135,6 +141,22 @@ def exercise(window, out, client):
             wait("testEntry.ws !== oldSocket && testEntry.ws?.readyState === 1")
             assert js("checkState.termPool[checkState.activeSessionId] === testEntry")
             assert js("document.activeElement.id === 'search-input'"), js("document.activeElement.outerHTML.slice(0,200)")
+            # Wait for the resized prompt itself, not just the previous cursor column.
+            prompt = """(() => {
+                const b = testEntry.term.buffer.active;
+                const size = testEntry.fitAddon.proposeDimensions();
+                return size.cols === testEntry.term.cols && size.rows === testEntry.term.rows &&
+                    b.cursorX === 1 && b.getLine(b.cursorY + b.baseY).translateToString(true) === '>';
+            })()"""
+            wait(prompt)
+            # Exercise xterm's user input path, including scrollOnUserInput.
+            # Sending directly to the socket skips the terminal's key handling.
+            js("testEntry.term.input('echo READY'); true")
+            wait("""(() => {
+                const b = testEntry.term.buffer.active;
+                return b.baseY === b.viewportY && b.getLine(b.cursorY + b.baseY)
+                    .translateToString(true).endsWith('echo READY');
+            })()""")
             for view, toggle in [("split","#btn-toggle-doc"), ("terminal","#btn-toggle-doc"),
                                  ("split","#btn-toggle-agent"), ("doc","#btn-toggle-agent")]:
                 wait(f"!!document.querySelector('.view-{view}')")
@@ -144,6 +166,8 @@ def exercise(window, out, client):
                     wait("document.querySelector('.slot-active .xterm-screen').getBoundingClientRect().bottom <= innerHeight")
                 snapshot(f"{width}-{mode}-{view}")
                 click(toggle)
+            js(r"testEntry.term.input('\r'); true")
+            wait(prompt)
             rows.append([window.width, window.height, *js("[innerWidth,innerHeight,devicePixelRatio]")])
             print(width, height, rows[-1], flush=True)
             js("window.beforeCancel = document.querySelector('.slot-active .xterm-screen'); true")
@@ -196,7 +220,7 @@ def run_window(out, port):
         raise failures[0]
 
 
-@pytest.mark.parametrize("scale", [1, 1.25])
+@pytest.mark.parametrize("scale", [1, 1.25, 1.5])
 def test_window(workbench_output_dir, scale):
     out = workbench_output_dir
     port = _find_free_port(0)
@@ -204,7 +228,7 @@ def test_window(workbench_output_dir, scale):
     assert Path.home().resolve() == (out / "profile").resolve()
     for folder in ("Desktop", "Documents", "Downloads"):
         (Path.home() / folder).mkdir(exist_ok=True)
-    env = dict(os.environ, SPECHUB_PTY_CMD="cmd.exe", HOMEPATH=str(out / "pick"),
+    env = dict(os.environ, SPECHUB_PTY_CMD="cmd.exe", PROMPT="$G", HOMEPATH=str(out / "pick"),
                WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f"--force-device-scale-factor={scale}")
     with (out / "window.log").open("wb") as log:
         proc = subprocess.run([sys.executable, __file__, str(out), str(port)], env=env, stdout=log,

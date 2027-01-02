@@ -1,8 +1,9 @@
-import { listen } from "../core/state.js?v=73";
-import { showBanner } from "../core/ui.js?v=73";
-import { api, readLatest } from "../core/http.js?v=73";
-import { selectSpec } from "./workspace.js?v=73";
-import { loadSpecs } from "./specs.js?v=73";
+import { listen } from "../core/state.js?v=76";
+import { showBanner } from "../core/ui.js?v=76";
+import { api, readLatest } from "../core/http.js?v=76";
+import { selectSpec } from "./workspace.js?v=76";
+import { loadSpecs } from "./specs.js?v=76";
+import { openGateModal } from "./workflow.js?v=76";
 
 const intake = {
   orders: [],
@@ -21,10 +22,13 @@ function updateIntakeIndicator() {
     (o) => o.status === "queued" || o.status === "error"
   ).length;
   dot.classList.toggle("hidden", pendingCount === 0);
+  dot.textContent = pendingCount > 99 ? "99+" : String(pendingCount);
+  dot.parentElement.setAttribute("aria-label", pendingCount ? `接单池，${pendingCount} 项待处理` : "接单池");
 }
 
 function renderIntakePopover() {
   const daemon = intake.daemon || { enabled: false };
+  document.getElementById("intake-daemon-state").textContent = daemon.enabled ? "自动接单中" : "自动接单已停";
   const dot = document.getElementById("intake-daemon-dot");
   const toggleBtn = document.getElementById("btn-intake-toggle-daemon");
   if (dot) {
@@ -47,20 +51,21 @@ function renderIntakePopover() {
   const orders = (intake.orders || []).filter((o) => o.status !== "dismissed");
   const listEl = document.getElementById("intake-order-list");
   if (!listEl) return;
-  listEl.innerHTML = "";
   if (orders.length === 0) {
     listEl.innerHTML = '<div class="muted" style="padding:8px 6px;">暂无单据</div>';
     return;
   }
 
-  for (const o of orders) {
+  // Keep the dialog's return-focus target connected across background polls.
+  const previous = new Map(Array.from(listEl.children, el => [el.dataset.orderId, el]));
+  for (const [index, o] of orders.entries()) {
     const row = document.createElement("div");
     const clickable = !!o.spec_slug;
     row.className = "intake-row" + (clickable ? " clickable" : "");
     row.dataset.orderId = String(o.id);
     row.dataset.status = o.status;
     if (o.spec_slug) row.dataset.specSlug = o.spec_slug;
-    if (o.reason) row.title = o.reason;
+    row.title = [o.title, o.project_name, o.reason].filter(Boolean).join("\n");
 
     const main = document.createElement("div");
     main.className = "intake-row-main";
@@ -85,18 +90,22 @@ function renderIntakePopover() {
       dismissBtn.type = "button";
       dismissBtn.className = "intake-dismiss-btn";
       dismissBtn.title = "忽略";
-      dismissBtn.textContent = "×";
-      dismissBtn.addEventListener("click", async (e) => {
+      dismissBtn.textContent = "忽略";
+      dismissBtn.addEventListener("click", (e) => {
         e.stopPropagation();
-        try {
-          await api(`/api/intake/orders/${o.id}/dismiss`, {
-            method: "POST",
-            body: JSON.stringify({}),
-          });
-          await loadIntakeOrders();
-        } catch (err) {
-          showBanner(`忽略失败: ${err.message}`, "error");
-        }
+        openGateModal({
+          title: "忽略此单据？",
+          subtitle: `「${title.textContent}」将从接单池移除，不再自动接单。`,
+          forceLabel: "确认忽略",
+          onForce: async () => {
+            try {
+              await api(`/api/intake/orders/${o.id}/dismiss`, { method: "POST", body: "{}" });
+              await loadIntakeOrders();
+            } catch (err) {
+              showBanner(`忽略失败: ${err.message}`, "error");
+            }
+          },
+        });
       });
       right.appendChild(dismissBtn);
     }
@@ -105,13 +114,27 @@ function renderIntakePopover() {
     row.appendChild(right);
 
     if (clickable) {
+      row.tabIndex = 0;
+      row.setAttribute("role", "button");
+      row.addEventListener("keydown", e => {
+        if (e.target === row && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          row.click();
+        }
+      });
       row.addEventListener("click", async () => {
         closeIntakePopover();
         await Promise.all([selectSpec(o.spec_slug), loadSpecs()]);
       });
     }
-    listEl.appendChild(row);
+    const existing = previous.get(row.dataset.orderId);
+    const next = existing?.isEqualNode(row) ? existing : row;
+    const current = listEl.children[index];
+    if (current !== next) listEl.insertBefore(next, current || null);
+    if (existing && existing !== next) existing.remove();
+    previous.delete(row.dataset.orderId);
   }
+  for (const stale of previous.values()) stale.remove();
 }
 
 export async function loadIntakeOrders() {
@@ -181,7 +204,7 @@ export function wireIntake() {
   listen(document, "click", (e) => {
     if (!isIntakePopoverOpen()) return;
     const wrap = document.getElementById("intake-popover-wrap");
-    if (wrap && !wrap.contains(e.target)) {
+    if (wrap && !wrap.contains(e.target) && !e.target.closest("#gate-modal")) {
       closeIntakePopover();
     }
   });

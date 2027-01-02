@@ -110,6 +110,7 @@ def test_archive_progress_and_stop(live_workbench, browser):
             page.click("#btn-force-gate")
             page.locator(".group-archiving + .group-list .spec-card").wait_for()
             page.locator(".term-tab.active .term-tab-close").click()
+            page.get_by_role("button", name="确认结束", exact=True).click()
             page.locator("#btn-stage-action", has_text="继续归档").wait_for()
             page.click("#btn-stage-action")
             page.click("#btn-archive-only")

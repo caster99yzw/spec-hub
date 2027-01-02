@@ -1,9 +1,9 @@
-import { state, getSpecSessions } from "../core/state.js?v=73";
-import { showBanner } from "../core/ui.js?v=73";
-import { api } from "../core/http.js?v=73";
-import { disposeTerminal } from "./terminal.js?v=73";
-import { selectSpec, renderWorkspace } from "./workspace.js?v=73";
-import { loadSpecs } from "./specs.js?v=73";
+import { state, getSpecSessions } from "../core/state.js?v=76";
+import { showBanner } from "../core/ui.js?v=76";
+import { api } from "../core/http.js?v=76";
+import { disposeTerminal } from "./terminal.js?v=76";
+import { selectSpec, renderWorkspace } from "./workspace.js?v=76";
+import { loadSpecs } from "./specs.js?v=76";
 
 export async function executeDiscardLesson(sp) {
   try {

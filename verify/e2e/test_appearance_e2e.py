@@ -130,9 +130,9 @@ def test_cached_assets(browser, workbench_output_dir):
             legacy = False
             page.goto(page.url)
             upgraded = resources(page)
-            assert "/static/style.css?v=44" in upgraded
+            assert "/static/style.css?v=46" in upgraded
             assert len(upgraded) >= len(old)
-            assert all(p.endswith("?v=73") for p in upgraded if ".js" in p)
+            assert all(p.endswith("?v=76") for p in upgraded if ".js" in p)
             expect(page.locator("html")).to_have_attribute("data-appearance", "light")
         with agent_page(app, browser) as page:
             fresh = resources(page)
@@ -366,7 +366,29 @@ def test_live_appearance(browser, workbench_output_dir, monkeypatch):
         save(out, "events.json", dict(writes=writes, reconnects=sockets,
                                      sessions=page.evaluate("savedTerms.map(([id]) => id)")))
         close = page.locator('[data-tab-kind="chat"] .term-tab-close')
+        close.focus()
+        page.evaluate("""async () => {
+          const version = new URL(document.querySelector('script[type="module"]').src).search
+          const {renderTerminalTabs} = await import('/static/features/tabs.js' + version)
+          renderTerminalTabs()
+        }""")
+        expect(close).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(page.locator("#btn-cancel-gate")).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(page.locator("#gate-modal")).to_be_hidden()
+        expect(close).to_be_visible()
+        assert not writes
         close.press("Enter")
+        page.get_by_role("button", name="确认结束", exact=True).click()
         expect(close).to_have_count(0)
         expect(page.locator('[data-tab-id="main"]')).to_have_attribute("aria-selected", "true")
         assert writes == [page.url + "api/sessions/" + page.evaluate("savedActive")]
+        page.click("#btn-stop-session")
+        expect(page.locator("#gate-modal-title")).to_contain_text("主会话")
+        page.click("#btn-cancel-gate")
+        assert len(writes) == 1
+        page.click("#btn-stop-session")
+        page.get_by_role("button", name="确认结束", exact=True).click()
+        expect(page.locator("#btn-start-session")).to_be_visible()
+        assert len(writes) == 2

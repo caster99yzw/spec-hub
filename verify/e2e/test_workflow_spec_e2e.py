@@ -110,6 +110,8 @@ def test_spec_workflow_e2e_no_premature_review_escalation_rearm_and_pass(live_wo
         )
         wf = _wait_workflow(client, slug, expected_task="review", expected_round=1)
         assert wf["max_rounds"] == 2
+        assert client.post(f"/api/specs/{slug}/status", json={"status": "saved"}).status_code == 409
+        assert client.get(f"/api/specs/{slug}").json()["status"] == "draft"
 
         # 3. Review escalates -> terminal escalated
         _write_transcript(

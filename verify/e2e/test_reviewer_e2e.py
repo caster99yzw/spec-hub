@@ -55,6 +55,13 @@ def test_reviewer_assets_and_live_refresh(reviewer_workbench, browser):
             timeout=6_000,
         )
         page.screenshot(path=str(live_workbench.screenshots_dir / "05-reviewer-profile.png"))
+        assert not page.locator("#btn-open-dir").is_visible()
+        page.click("#btn-stop-session")
+        page.click("#btn-cancel-gate")
+        assert page.request.get(live_workbench.base_url + "/api/reviewer/profile").json()["session"]["session_id"] == rev_sid
+        page.click("#btn-stop-session")
+        page.click("#btn-force-gate")
+        page.locator("#btn-start-session").wait_for()
         # Clicking a Spec card seamlessly switches back to regular workspace
         page.locator(f'.spec-card[data-slug="{live_workbench.spec_slug}"]').click()
         page.locator("#reviewer-asset-select").wait_for(state="hidden", timeout=5_000)

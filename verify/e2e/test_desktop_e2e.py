@@ -10,9 +10,17 @@ from unittest.mock import patch
 
 import httpx
 
-from spec_hub.runtime.desktop import BUNDLED_ICON_PATH
-from spec_hub.runtime.desktop import launch_desktop
+from spec_hub.runtime.desktop import BUNDLED_ICON_PATH, _window_icon, launch_desktop
 from spec_hub.config import resolve_paths
+
+
+def test_unusable_window_icon(workbench_output_dir):
+    icon = workbench_output_dir / "broken.ico"
+    with patch("spec_hub.runtime.desktop.BUNDLED_ICON_PATH", icon):
+        assert _window_icon() is None
+        if sys.platform == "win32":
+            icon.write_bytes(b"broken")
+            assert _window_icon() is None
 
 
 class WindowEvent:
@@ -21,7 +29,7 @@ class WindowEvent:
         return self
 
 
-def test_desktop_close_callbacks(workbench_output_dir, isolate_environment):
+def test_desktop_close_callbacks(workbench_output_dir, isolate_environment, monkeypatch):
     events = SimpleNamespace(closing=WindowEvent(), closed=WindowEvent())
     confirmed = threading.Event()
     calls = []
@@ -62,7 +70,9 @@ def test_desktop_close_callbacks(workbench_output_dir, isolate_environment):
             )
 
     host = SimpleNamespace(create_window=create_window, start=start, FileDialog=SimpleNamespace(FOLDER=1))
-    with patch.dict(sys.modules, webview=host):
-        assert launch_desktop(resolve_paths(workbench_output_dir / "data"), port=0) == 0
+    # Restoring all of sys.modules invalidates httptools' native exception classes
+    # on the next WebSocket upgrade. Only replace the window host.
+    monkeypatch.setitem(sys.modules, "webview", host)
+    assert launch_desktop(resolve_paths(workbench_output_dir / "data"), port=0) == 0
     with socket.socket() as sock:
         assert sock.connect_ex(("127.0.0.1", int(window.url.rsplit(":", 1)[1]))) != 0

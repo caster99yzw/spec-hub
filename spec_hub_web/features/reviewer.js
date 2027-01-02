@@ -1,13 +1,13 @@
-import { state, listen } from "../core/state.js?v=73";
-import { escapeHtml, showBanner } from "../core/ui.js?v=73";
-import { api, readLatest, restoreOnce } from "../core/http.js?v=73";
-import { estimateTerminalDims, detachTerminal, attachTerminal } from "./terminal.js?v=73";
-import { applyPaneVisibility } from "./workspace.js?v=73";
-import { renderSpecGroups } from "./specs.js?v=73";
-import { renderMarkdown } from "./document.js?v=73";
-import { formatSessionHint, renderSessionProfile } from "./tabs.js?v=73";
+import { state, listen } from "../core/state.js?v=76";
+import { escapeHtml, showBanner } from "../core/ui.js?v=76";
+import { api, readLatest, restoreOnce } from "../core/http.js?v=76";
+import { estimateTerminalDims, detachTerminal, attachTerminal } from "./terminal.js?v=76";
+import { applyPaneVisibility } from "./workspace.js?v=76";
+import { renderSpecGroups } from "./specs.js?v=76";
+import { renderMarkdown } from "./document.js?v=76";
+import { formatSessionHint, renderSessionProfile } from "./tabs.js?v=76";
 
-import { openDecisions } from "./suggestions.js?v=73";
+import { openDecisions } from "./suggestions.js?v=76";
 
 export const reviewerProfile = {
   repoRoot: "",
@@ -139,6 +139,7 @@ async function openReviewerWorkspace() {
   state.workspaceMode = "reviewer";
   state.selectedSlug = null;
   state.selectedSpec = null;
+  document.getElementById("btn-open-dir").classList.add("hidden");
   document.getElementById("feedback-banner").classList.add("hidden");
   for (const id of ["ws-project", "ws-title"]) {
     document.getElementById(id).textContent = "";
@@ -165,7 +166,6 @@ async function openReviewerWorkspace() {
   try {
     await refreshReviewerProfile({ preserveScroll: false });
     if (selection !== state.selection) return;
-    document.getElementById("btn-open-dir").title = `Spec Hub 仓库：${reviewerProfile.repoRoot}`;
     applyPaneVisibility({ showAgent: true, showDoc: true });
     const sess = reviewerProfile.session;
     if (sess && sess.status !== "exited") {

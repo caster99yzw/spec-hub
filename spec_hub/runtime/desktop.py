@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import socket
 import subprocess
 import sys
@@ -16,6 +17,24 @@ from spec_hub_web import STATIC_DIR
 
 
 BUNDLED_ICON_PATH = STATIC_DIR / "spechub.ico"
+
+
+def _window_icon() -> str | None:
+    path = BUNDLED_ICON_PATH.resolve()
+    if path.is_file():
+        if sys.platform != "win32":
+            return str(path)
+        import ctypes
+
+        # WinForms rejects corrupt icon files during window creation.
+        user32 = ctypes.WinDLL("user32")
+        user32.LoadImageW.restype = ctypes.c_void_p
+        handle = user32.LoadImageW(None, str(path), 1, 0, 0, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+        if handle:
+            user32.DestroyIcon(ctypes.c_void_p(handle))
+            return str(path)
+    logging.getLogger(__name__).warning("无法加载 %s，请修复当前安装的图标资源", path)
+    return None
 
 
 def install_desktop_shortcut(paths: HubPaths | None = None) -> dict[str, str]:
@@ -106,6 +125,16 @@ def _wait_for_health(url: str, timeout: float = 10.0) -> bool:
 
 def launch_desktop(paths: HubPaths | None = None, *, port: int = 8770) -> int:
     """Start 127.0.0.1 FastAPI server in-process and open a native pywebview window."""
+    if sys.platform == "win32":
+        # Set the taskbar group before WinForms creates its first window.
+        # Otherwise Windows can reuse pythonw.exe's icon for the whole group.
+        import ctypes
+
+        try:
+            ctypes.OleDLL("shell32").SetCurrentProcessExplicitAppUserModelID("SpecHub.Workbench.Desktop")
+        except (AttributeError, OSError):
+            logging.getLogger(__name__).warning("无法设置任务栏标识，将使用系统默认分组", exc_info=True)
+
     import uvicorn
     import webview
 
@@ -193,7 +222,7 @@ def launch_desktop(paths: HubPaths | None = None, *, port: int = 8770) -> int:
             text_select=True,
         )
 
-        icon_path = str(BUNDLED_ICON_PATH.resolve()) if BUNDLED_ICON_PATH.is_file() else None
+        icon_path = _window_icon()
         app.state.pick_directory = _pick_directory
         app.state.confirm_app_close = _confirm_app_close
         window.events.closing += _request_close_confirm

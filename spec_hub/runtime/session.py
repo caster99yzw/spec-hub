@@ -30,6 +30,7 @@ class AgentTurn:
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 # xterm sends terminal replies and keystrokes over the same input channel.
 # Match complete reports only: CSI also introduces history and editing keys.
+CODEX_COLOR_REPLY = re.compile(r"\x1b\]1[01];rgb:[0-9a-fA-F/]+(?:\x07|\x1b\\)")
 TERMINAL_REPORTS = re.compile(
     r"(?:\x1b\[(?:[IO]|\?(?:2004|9001);[0-4]\$y|\??\d+;\d+R|[?>]?[0-9;]+c|0n|<\d+;\d+;\d+[Mm])"
     r"|\x1b\](?:4;\d+|1[012]);rgb:[0-9a-fA-F/]+(?:\x07|\x1b\\))+"

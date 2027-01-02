@@ -1,9 +1,9 @@
-import { state, lifetime, listen } from "./core/state.js?v=73";
-import { showBanner } from "./core/ui.js?v=73";
-import { disposeTerminals } from "./features/terminal.js?v=73";
-import { selectSpec, loadAppMeta, wireWorkspace } from "./features/workspace.js?v=73";
-import { loadProjects, closeProjectPicker, closeProjectsModal, wireProjects } from "./features/projects.js?v=73";
-import { closePluginsModal, wirePlugins } from "./features/plugins.js?v=73";
+import { state, lifetime, listen } from "./core/state.js?v=76";
+import { showBanner } from "./core/ui.js?v=76";
+import { disposeTerminals } from "./features/terminal.js?v=76";
+import { selectSpec, loadAppMeta, wireWorkspace } from "./features/workspace.js?v=76";
+import { loadProjects, closeProjectPicker, closeProjectsModal, wireProjects } from "./features/projects.js?v=76";
+import { closePluginsModal, wirePlugins } from "./features/plugins.js?v=76";
 import {
   loadSpecs,
   openCreateModal,
@@ -11,15 +11,15 @@ import {
   openPalette,
   closePalette,
   wireSpecs,
-} from "./features/specs.js?v=73";
-import { wireDocument } from "./features/document.js?v=73";
-import { closeGateModal, wireWorkflow } from "./features/workflow.js?v=73";
-import { wireArchive } from "./features/archive.js?v=73";
-import { wireTabs } from "./features/tabs.js?v=73";
-import { closeVerifyModal, wireVerify } from "./features/verify.js?v=73";
-import { wireReviewer } from "./features/reviewer.js?v=73";
-import { loadIntakeOrders, closeIntakePopover, wireIntake } from "./features/intake.js?v=73";
-import { startRefresh, stopRefresh } from "./features/refresh.js?v=73";
+} from "./features/specs.js?v=76";
+import { wireDocument } from "./features/document.js?v=76";
+import { wireWorkflow } from "./features/workflow.js?v=76";
+import { wireArchive } from "./features/archive.js?v=76";
+import { wireTabs } from "./features/tabs.js?v=76";
+import { closeVerifyModal, wireVerify } from "./features/verify.js?v=76";
+import { wireReviewer } from "./features/reviewer.js?v=76";
+import { loadIntakeOrders, closeIntakePopover, wireIntake } from "./features/intake.js?v=76";
+import { startRefresh, stopRefresh } from "./features/refresh.js?v=76";
 
 async function boot() {
   wireProjects();
@@ -34,7 +34,7 @@ async function boot() {
   wireDocument();
   wireIntake();
   listen(window, "keydown", (e) => {
-    if (document.getElementById("agent-settings").open) return;
+    if (document.querySelector("dialog[open]")) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       openPalette();
@@ -49,7 +49,6 @@ async function boot() {
       closePalette();
       closeCreateModal();
       closeVerifyModal();
-      closeGateModal();
     } else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !e.ctrlKey && !e.metaKey && !e.altKey) {
       // Allow Up/Down arrow navigation across visible sidebar spec cards unless
       // focus is inside an input/textarea/select, xterm terminal, or an open modal/picker.

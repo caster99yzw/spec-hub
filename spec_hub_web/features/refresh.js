@@ -1,10 +1,10 @@
-import { state, lifetime, listen } from "../core/state.js?v=73";
-import { invalidateReads } from "../core/http.js?v=73";
-import { scheduleFitTerminal, reconnectActiveTerminals } from "./terminal.js?v=73";
-import { loadProjects } from "./projects.js?v=73";
-import { loadSpecs } from "./specs.js?v=73";
-import { refreshReviewerProfile } from "./reviewer.js?v=73";
-import { loadIntakeOrders, isIntakePopoverOpen } from "./intake.js?v=73";
+import { state, lifetime, listen } from "../core/state.js?v=76";
+import { invalidateReads } from "../core/http.js?v=76";
+import { scheduleFitTerminal, reconnectActiveTerminals } from "./terminal.js?v=76";
+import { loadProjects } from "./projects.js?v=76";
+import { loadSpecs } from "./specs.js?v=76";
+import { refreshReviewerProfile } from "./reviewer.js?v=76";
+import { loadIntakeOrders, isIntakePopoverOpen } from "./intake.js?v=76";
 
 let timer;
 let scheduled;

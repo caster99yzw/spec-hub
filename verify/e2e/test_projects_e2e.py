@@ -30,6 +30,12 @@ def test_project_lifecycle(live_workbench, browser):
         created = cli(hub, "new", "owned", "--project", "sample", "--title", "归属核对标记")
         session = client.post("/api/specs/owned/session", json={}).raise_for_status().json()
         row.get_by_text("重命名").click()
+        expect(page.locator("#gate-input")).to_be_focused()
+        page.keyboard.press("Escape")
+        page.screenshot(path=hub.screenshots_dir / "rename-escape.png")
+        expect(page.locator("#gate-modal")).to_be_hidden()
+        expect(row.get_by_text("重命名")).to_be_focused()
+        row.get_by_text("重命名").click()
         page.fill("#gate-input", "renamed")
         page.click("#btn-force-gate")
         renamed = rows.filter(has_text="renamed")
@@ -37,6 +43,12 @@ def test_project_lifecycle(live_workbench, browser):
         assert cli(hub, "show", created["code"])["project"] == "renamed"
         assert [x["slug"] for x in cli(hub, "search", "归属核对", "--project", "renamed")] == ["owned"]
         assert client.get("/api/sessions").json()[0]["project"] == "renamed"
+        renamed.get_by_text("删除").click()
+        expect(page.locator("#btn-cancel-gate")).to_be_focused()
+        page.keyboard.press("Control+k")
+        expect(page.locator("#palette-modal")).to_be_hidden()
+        page.keyboard.press("Escape")
+        expect(renamed).to_be_visible()
         renamed.get_by_text("删除").click()
         page.click("#btn-force-gate")
         expect(renamed).to_have_count(0)

@@ -1,4 +1,4 @@
-import { updateLocateButton } from "./workflow.js?v=73";
+import { openGateModal, updateLocateButton } from "./workflow.js?v=76";
 import {
   state,
   getSpecMainSession,
@@ -6,13 +6,13 @@ import {
   upsertSpecSession,
   getActiveTabForSpec,
   listen,
-} from "../core/state.js?v=73";
-import { escapeHtml, showBanner } from "../core/ui.js?v=73";
-import { api } from "../core/http.js?v=73";
-import { estimateTerminalDims, disposeTerminal, detachTerminal, attachTerminal } from "./terminal.js?v=73";
-import { applyPaneVisibility } from "./workspace.js?v=73";
-import { loadSpecs } from "./specs.js?v=73";
-import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=73";
+} from "../core/state.js?v=76";
+import { escapeHtml, showBanner } from "../core/ui.js?v=76";
+import { api } from "../core/http.js?v=76";
+import { estimateTerminalDims, disposeTerminal, detachTerminal, attachTerminal } from "./terminal.js?v=76";
+import { applyPaneVisibility } from "./workspace.js?v=76";
+import { loadSpecs } from "./specs.js?v=76";
+import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=76";
 
 export function formatSessionHint(session, specStatus) {
   if (!session || session.status === "exited") return "未启动";
@@ -44,6 +44,8 @@ export function renderTerminalTabs() {
   const stopBtn = document.getElementById("btn-stop-session");
   if (!tabsEl) return;
 
+  const focusedTab = document.activeElement?.closest("#terminal-tabs [data-tab-id]");
+  const closing = document.activeElement?.classList.contains("term-tab-close");
   tabsEl.innerHTML = "";
   const sp = state.selectedSpec;
   const specStatus = sp ? sp.status : "";
@@ -118,12 +120,17 @@ export function renderTerminalTabs() {
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "term-tab-close";
-    closeBtn.title = vs.draft_history ? "关闭草稿会话" : isChat ? "关闭并结束此会话" : "关闭并结束此验证会话";
-    closeBtn.setAttribute("aria-label", `关闭 ${tabLabel}`);
+    const active = vs.status !== "exited" && !state.termPool[vs.session_id]?.exited;
+    closeBtn.title = active ? `结束会话并关闭「${tabLabel}」` : `关闭「${tabLabel}」页签`;
+    closeBtn.setAttribute("aria-label", closeBtn.title);
     closeBtn.textContent = "×";
     closeBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      closeSideTab(vs.session_id);
+      if (!active) return closeSideTab(vs.session_id);
+      confirmEndSession(tabLabel, () => {
+        if (getSpecSideSessions(state.selectedSpec).some(item => item.session_id === vs.session_id))
+          return closeSideTab(vs.session_id);
+      });
     });
     tab.appendChild(closeBtn);
     tab.addEventListener("click", () => switchTerminalTab(vs.session_id));
@@ -135,6 +142,11 @@ export function renderTerminalTabs() {
       }
     });
     tabsEl.appendChild(tab);
+  }
+
+  if (focusedTab) {
+    const tab = tabsEl.querySelector(`[data-tab-id="${CSS.escape(focusedTab.dataset.tabId)}"]`);
+    (closing ? tab?.querySelector(".term-tab-close") : tab)?.focus({ preventScroll: true });
   }
 
   // Main-session lifecycle actions
@@ -244,50 +256,51 @@ async function launchChatSession() {
   }
 }
 
+function confirmEndSession(label, end) {
+  const selection = state.selection;
+  openGateModal({
+    title: `结束「${label}」？`,
+    subtitle: "将停止此会话中的任务，未发送的输入会丢失。",
+    forceLabel: "确认结束",
+    onForce: () => {
+      if (selection === state.selection) return end();
+    },
+  });
+}
+
 export function wireTabs() {
   listen(document.getElementById("btn-open-chat"), "click", launchChatSession);
-  listen(document.getElementById("btn-stop-session"), "click", async () => {
-    if (state.workspaceMode === "reviewer") {
-      const rSess = reviewerProfile.session;
-      const rSid = (rSess && rSess.session_id) || state.activeSessionId;
-      if (!rSid) return;
+  listen(document.getElementById("btn-stop-session"), "click", () => {
+    const reviewer = state.workspaceMode === "reviewer";
+    const current = () => reviewer ? reviewerProfile.session : getSpecMainSession(state.selectedSpec);
+    const session = current();
+    if (!session) return;
+    const sid = session.session_id;
+    const selection = state.selection;
+    confirmEndSession(reviewer ? "Reviewer 人设" : "主会话", async () => {
+      if (current()?.session_id !== sid) return;
       try {
-        await api(`/api/sessions/${encodeURIComponent(rSid)}`, { method: "DELETE" });
-        disposeTerminal(rSid);
-        if (state.workspaceMode !== "reviewer" || reviewerProfile.session?.session_id !== rSid) return;
-        reviewerProfile.session = null;
-        renderReviewerTerminalTabs();
-        applyPaneVisibility({ showAgent: true, showDoc: true });
+        await api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
+        disposeTerminal(sid);
+        if (selection !== state.selection || current()?.session_id !== sid) return;
+        if (reviewer) {
+          reviewerProfile.session = null;
+          renderReviewerTerminalTabs();
+          applyPaneVisibility({ showAgent: true, showDoc: true });
+          return;
+        }
+        const sp = state.selectedSpec;
+        if (session.thread_id) sp.codex_thread_id = session.thread_id;
+        sp.session = null;
+        sp.sessions = (sp.sessions || []).filter(s => s.session_id !== sid);
+        renderTerminalTabs();
+        const remaining = getSpecSideSessions(sp).find(s => s.status !== "exited");
+        if (remaining) switchTerminalTab(remaining.session_id);
+        else applyPaneVisibility({ showAgent: true, showDoc: true });
+        await loadSpecs();
       } catch (err) {
         showBanner(err.message, "error");
       }
-      return;
-    }
-    const selection = state.selection;
-    const mainSess = getSpecMainSession(state.selectedSpec);
-    const sid = (mainSess && mainSess.session_id) || state.activeSessionId;
-    if (!sid) return;
-    try {
-      await api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
-      disposeTerminal(sid);
-      const sp = state.selectedSpec;
-      if (sp && selection === state.selection) {
-        if (mainSess?.thread_id) sp.codex_thread_id = mainSess.thread_id;
-        sp.session = null;
-        if (Array.isArray(sp.sessions)) {
-          sp.sessions = sp.sessions.filter((s) => s.session_id !== sid);
-        }
-        renderTerminalTabs();
-        const remainingSide = getSpecSideSessions(sp).find((v) => v.status !== "exited");
-        if (remainingSide) {
-          switchTerminalTab(remainingSide.session_id);
-        } else {
-          applyPaneVisibility({ showAgent: true, showDoc: true });
-        }
-      }
-      await loadSpecs();
-    } catch (err) {
-      showBanner(err.message, "error");
-    }
+    });
   });
 }

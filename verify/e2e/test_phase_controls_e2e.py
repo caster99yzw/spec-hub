@@ -115,13 +115,11 @@ def test_dispatch_feedback(probe_workbench, browser, outcome):
                 page.screenshot(path=hub.screenshots_dir / (outcome + ".png"))
                 if outcome == "sent":
                     expect(stage).to_have_text("归档")
-                    expect(stage).to_be_enabled()
-                    assert stage.evaluate("""el => {
-                        const style = getComputedStyle(el)
-                        return style.color === style.borderTopColor && style.cursor === 'pointer'
-                    }""")
-                    page.screenshot(path=hub.screenshots_dir / "archive-available.png")
-                    stage.click()
+                    expect(stage).to_be_disabled()
+                    expect(page.locator("#phases-stepper")).to_contain_text("P2 尚未通过阶段审查")
+                    page.screenshot(path=hub.screenshots_dir / "archive-blocked.png")
+                    page.get_by_role("button", name="查看结果").click()
+                    page.click("#btn-force-consequences")
                     expect(page.locator("#btn-force-gate")).to_have_text("强制归档")
                     page.click("#btn-cancel-gate")
                     assert client.get(url).json()["status"] == "in_progress"
@@ -141,6 +139,17 @@ def test_phase_layout(live_workbench, browser, width, height):
     hub = live_workbench
     with workbench_page(hub, browser) as page:
         page.set_viewport_size(dict(width=width, height=height))
+        page.locator("#sidebar").evaluate("el => el.style.width = '268px'")
+        assert page.evaluate("""() => {
+            const footer = document.querySelector('.footer-right')
+            return footer.scrollWidth <= footer.clientWidth && [...footer.querySelectorAll(':scope > button')].every(b => {
+                const label = document.createRange()
+                label.selectNodeContents(b.lastChild)
+                return label.getClientRects().length === 1 && b.scrollWidth <= b.clientWidth
+            })
+        }""")
+        page.screenshot(path=hub.screenshots_dir / "narrow-sidebar.png")
+        page.locator("#sidebar").evaluate("el => el.style.width = ''")
         detail = dict(DETAIL)
         from urllib.parse import parse_qs, urlsplit
 
@@ -230,7 +239,9 @@ def test_replaced_document_invalidates_confirmation(probe_workbench, browser, op
             if operation == "repeat":
                 page.get_by_role("button", name="重新执行 P1").click()
             else:
-                page.click("#btn-stage-action")
+                page.get_by_role("button", name="查看结果").click()
+                page.click("#btn-force-consequences")
+                expect(page.locator("#btn-force-gate")).to_have_text("强制归档")
             expect(page.locator("#btn-force-gate")).to_be_visible()
             path = Path(original["file_path"])
             stat = path.stat()
@@ -266,7 +277,12 @@ def test_stale_stage_confirmation(live_workbench, browser, operation):
         url = hub.base_url + "/api/specs/" + slug
         with workbench_page(hub, browser) as page:
             page.click(f'[data-slug="{slug}"]')
-            page.click("#btn-stage-action")
+            if operation == "save":
+                page.click("#btn-stage-action")
+            else:
+                page.get_by_role("button", name="查看结果").click()
+                page.click("#btn-force-consequences")
+                expect(page.locator("#btn-force-gate")).to_have_text("强制归档")
             expect(page.locator("#btn-force-gate")).to_be_visible()
             # The workflow has changed on the server, before the next sidebar refresh.
             fresh = client.get(url).raise_for_status().json()

@@ -15,7 +15,7 @@ from spec_hub.database import SQLiteStore
 from spec_hub.runtime import claude as claude_launch, claude_transcript as transcript
 from spec_hub.runtime import codex as codex_launch, codex_rollout as codex
 from spec_hub.runtime.bindings import AgentBindings, binding
-from spec_hub.runtime.session import TERMINAL_REPORTS, AgentSession, AgentTurn, SessionOutput
+from spec_hub.runtime.session import CODEX_COLOR_REPLY, TERMINAL_REPORTS, AgentSession, AgentTurn, SessionOutput
 from spec_hub.runtime.settings import Profile, load_settings
 from spec_hub.runtime.terminal import TerminalProcess
 
@@ -621,7 +621,14 @@ class AgentRuntime:
                 raise RuntimeError(f"Session '{session_id}' has already exited")
             if expected_input is not None and (session.input_revision != expected_input or session.status == "waiting"):
                 raise RuntimeError("终端输入或审批状态已变化，已取消自动提交")
-            if human and data and not TERMINAL_REPORTS.fullmatch(data):
+            report = human and TERMINAL_REPORTS.fullmatch(data)
+            if report and session.profile.agent == "codex":
+                # Late xterm foreground/background replies reach Codex via ConPTY
+                # as Escape (interrupt) followed by literal prompt text.
+                data = CODEX_COLOR_REPLY.sub("", data)
+                if not data:
+                    return
+            if human and data and not report:
                 with session.lock:
                     session.pending_input = data not in ("\x03", "\x15")
                     session.input_revision += 1

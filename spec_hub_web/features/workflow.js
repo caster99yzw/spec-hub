@@ -1,12 +1,12 @@
-import { state, upsertSpecSession, isSideTabSession, listen } from "../core/state.js?v=73";
-import { escapeHtml, showBanner, reportHookResults } from "../core/ui.js?v=73";
-import { api } from "../core/http.js?v=73";
-import { attachTerminal, estimateTerminalDims, closeTerminalSockets, reconnectActiveTerminals } from "./terminal.js?v=73";
-import { applyPaneVisibility, selectSpec } from "./workspace.js?v=73";
-import { loadSpecs, refreshAfterWrite } from "./specs.js?v=73";
-import { renderWorkspaceMetadataAndDoc } from "./document.js?v=73";
-import { archiveSelectedSpecWithGate } from "./archive.js?v=73";
-import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=73";
+import { state, upsertSpecSession, isSideTabSession, listen } from "../core/state.js?v=76";
+import { escapeHtml, showBanner, reportHookResults } from "../core/ui.js?v=76";
+import { api } from "../core/http.js?v=76";
+import { attachTerminal, estimateTerminalDims, closeTerminalSockets, reconnectActiveTerminals } from "./terminal.js?v=76";
+import { applyPaneVisibility, selectSpec } from "./workspace.js?v=76";
+import { loadSpecs, refreshAfterWrite } from "./specs.js?v=76";
+import { renderWorkspaceMetadataAndDoc } from "./document.js?v=76";
+import { archiveSelectedSpecWithGate, checkArchiveGate } from "./archive.js?v=76";
+import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=76";
 
 const gateModal = {
   onForce: null,
@@ -37,7 +37,7 @@ function phasePlan(sp) {
 function reviewTarget(sp) {
   const wf = sp.workflow || {};
   const main = sp.session;
-  if (!blockedTasks.has(wf.task) || (wf.task === "review" && !wf.gate_reason && main?.status !== "waiting")) return;
+  if (main?.status !== "waiting" && (!blockedTasks.has(wf.task) || (wf.task === "review" && !wf.gate_reason))) return;
   if (!main?.session_id || main.spec_slug !== sp.slug || main.status === "exited" ||
       state.termPool[main.session_id]?.exited || sp.archive_job || ["archived", "done"].includes(sp.status)) return;
   const live = (sp.sessions || []).filter(s => !isSideTabSession(s) && s.status !== "exited");
@@ -91,13 +91,14 @@ export function updateLocateButton() {
   button.classList.toggle("hidden", !id);
   if (!id) return;
   const key = gateKey(sp);
-  const sessionId = sp.session?.session_id;
   const selection = state.selection;
+  const waiting = sp.session?.status === "waiting";
   button.onclick = async () => {
     const foreground = state.activeSessionId;
     const visible = state.showAgent;
     button.disabled = true;
-    const valid = item => item && gateKey(item) === key && reviewTarget(item) === id;
+    const valid = item => item && gateKey(item) === key && reviewTarget(item) === id &&
+      (item.session?.status === "waiting") === waiting;
     try {
       const fresh = await api("/api/specs/" + encodeURIComponent(sp.slug));
       if (state.selection !== selection || foreground !== state.activeSessionId || visible !== state.showAgent) return;
@@ -147,12 +148,11 @@ function viewResults(sp) {
   const wf = sp.workflow;
   const index = sp.phases?.findIndex(p => p.id === wf.wf);
   const next = index >= 0 && sp.phases[index + 1];
-  if (sp.status === "in_progress" && wf.task === "interrupted" && !sp.archive_job) {
-    const exception = document.getElementById("btn-archive-only");
+  if (sp.status === "in_progress" && !sp.archive_job && checkArchiveGate(sp).length &&
+      (!blockedTasks.has(wf.task) || wf.task === "interrupted")) {
+    const exception = document.getElementById("btn-force-consequences");
     exception.classList.remove("hidden");
-    exception.textContent = "查看强制归档后果";
     exception.onclick = stageConfirmation(sp, archiveSelectedSpecWithGate, false, true);
-    return;
   }
   if (sp.status !== "in_progress" || !sp.session || !["exec", "review"].includes(wf.task)
       || wf.scheduled?.phase || !next || !next.total || next.completed) return;
@@ -234,17 +234,17 @@ export function renderPhasesBar(sp) {
   const gaps = checks.filter(c => c.required && !c.waived && unverified(c));
   const optional = checks.filter(c => !c.required && unverified(c)).length;
   const waitingPermission = sp.session?.status === "waiting";
+  const archiveIssue = running && !sp.archive_job ? checkArchiveGate(sp)[0] || "" : "";
   stage.removeAttribute("title");
   stage.removeAttribute("aria-description");
   if (saved || running || sp.status === "draft") {
-    stage.disabled = !!sending || blocked || ["reviewing", "publishing"].includes(sp.archive_job?.state)
+    stage.disabled = !!sending || blocked || !!archiveIssue || ["reviewing", "publishing"].includes(sp.archive_job?.state)
       || (saved && !!reason);
     document.getElementById("btn-quick-archive").disabled = blocked || !!sending;
   }
   if (saved) stage.textContent = sending ? "正在启动实施会话…" : "开始执行" + (reason ? "" : " " + current);
   if (running) {
-    const ready = paused || (!blocked && phases.length && phases.every(p => p.total && p.completed) && wf.task !== "exec");
-    stage.className = ready ? "btn btn-primary" : "btn btn-outline";
+    stage.className = stage.disabled ? "btn btn-outline" : "btn btn-primary";
   }
   if (phases.length) {
     const track = document.createElement("div");
@@ -349,7 +349,7 @@ export function renderPhasesBar(sp) {
       steps.append(record);
     }
   }
-  if (sp.applied_defaults?.length || checks.length || wf.progress || sp.status === "archived" || sp.ext_data?.release || wf.review_round || (running && wf.task === "exec")) {
+  if (archiveIssue || sp.applied_defaults?.length || checks.length || wf.progress || sp.status === "archived" || sp.ext_data?.release || wf.review_round || (running && wf.task === "exec")) {
     const results = document.createElement("button");
     results.className = "btn btn-sm btn-ghost";
     results.textContent = sp.status === "archived" ? "归档结果" : "查看结果";
@@ -364,14 +364,15 @@ export function renderPhasesBar(sp) {
   const waiting = waitingPermission ? "主会话等待确认，请在原生终端处理权限" : "";
   let archiveHint = "";
   if (running && stage.disabled) {
-    const cause = sending ? "正在派发 " + sending : blocked ? problem || task : stage.textContent;
+    const cause = sending ? "正在派发 " + sending : blocked ? problem || task : archiveIssue || stage.textContent;
     stage.title = "暂不可归档：" + cause;
     stage.setAttribute("aria-description", stage.title);
     archiveHint = blocked ? "暂不可归档" : stage.title;
   }
   const phase = phases.find(p => p.id === current);
-  const goal = running && phase ? [wf.task === "passed" ? "下一步" : "当前目标", phase.id, phase.title].join(" ") : "";
-  const summary = wf.task === "passed" && running && !current && !sp.archive_job && phases.length && phases.every(p => p.completed) ? "可归档" : "";
+  const goal = running && phase && !archiveHint.includes(phase.title)
+    ? [wf.task === "passed" ? "下一步" : "当前目标", phase.id, phase.title].join(" ") : "";
+  const summary = wf.task === "passed" && running && !stage.disabled && !sp.archive_job ? "可归档" : "";
   const message = needsHandoff(sp) ? "实施尚待核对，请检查草稿记录" : [
     goal, blocked ? round : "", wf.last_verdict === "uncertain" ? "等待核对" : task, problem, waiting, wf.progress, summary,
     optional ? optional + " 项可选观察未通过或未做，不阻塞归档" : "", hint,
@@ -461,6 +462,9 @@ export function openGateModal({
   }
   document.getElementById("archive-policy").classList.add("hidden");
   const secondary = document.getElementById("btn-archive-only");
+  const consequences = document.getElementById("btn-force-consequences");
+  consequences.classList.add("hidden");
+  consequences.onclick = null;
   secondary.classList.add("hidden");
   secondary.textContent = "仅归档";
   secondary.onclick = null;
@@ -468,20 +472,22 @@ export function openGateModal({
   forceBtn.textContent = forceLabel;
   forceBtn.className = `btn btn-${forceVariant === "primary" ? "primary" : "danger"}`;
   forceBtn.disabled = false;
-  document.getElementById("btn-cancel-gate").classList.toggle("hidden", !onForce);
+  const cancel = document.getElementById("btn-cancel-gate");
+  cancel.classList.toggle("hidden", !onForce);
   gateModal.onForce = onForce;
-  document.getElementById("gate-modal").classList.remove("hidden");
-  if (hasInput && inputEl) {
-    setTimeout(() => {
-      inputEl.focus();
-      inputEl.select();
-    }, 20);
-  }
+  const dialog = document.getElementById("gate-modal");
+  dialog.classList.remove("hidden");
+  if (!dialog.open) dialog.showModal();
+  const target = hasInput ? inputEl : onForce ? cancel : forceBtn;
+  target.focus();
+  if (hasInput) inputEl.select();
 }
 
 export function closeGateModal() {
   gateModal.onForce = null;
-  document.getElementById("gate-modal").classList.add("hidden");
+  const dialog = document.getElementById("gate-modal");
+  dialog.close();
+  dialog.classList.add("hidden");
 }
 
 async function confirmForceGate() {
@@ -525,7 +531,7 @@ async function executeSaveSpec(sp) {
   try {
     const res = await api(`/api/specs/${encodeURIComponent(sp.slug)}/status`, {
       method: "POST",
-      body: JSON.stringify({ status: "saved" }),
+      body: JSON.stringify({ status: "saved", content: sp.content, version: sp.workflow?.version }),
     });
     if (selection !== state.selection) return;
     reportHookResults(res.hook_results);
@@ -536,7 +542,10 @@ async function executeSaveSpec(sp) {
     state.collapsedGroups.in_progress = false;
     await refreshAfterWrite(sp.slug, res);
   } catch (err) {
-    if (selection === state.selection) showBanner(err.message, "error");
+    if (selection === state.selection) {
+      showBanner(err.message, "error");
+      if (err.status === 409) await refreshAfterWrite(sp.slug);
+    }
   } finally {
     pendingSaves.delete(sp.slug);
   }
@@ -637,6 +646,10 @@ async function dispatchPhaseToAgent(phaseId, repeat = false, recoverSessionId = 
 }
 
 export function wireWorkflow() {
+  listen(document.getElementById("gate-modal"), "cancel", (event) => {
+    event.preventDefault();
+    closeGateModal();
+  });
   listen(document.getElementById("btn-stage-action"), "click", handleStageAction);
   listen(document.getElementById("btn-close-gate"), "click", closeGateModal);
   listen(document.getElementById("btn-cancel-gate"), "click", closeGateModal);

@@ -156,6 +156,7 @@ def test_multi_tab_verify_and_zero_js_errors(probe_workbench, browser):
 
         # 7. Close Verify Tab #1 via × -> disappears, switches back to main "开发" tab, main unaffected
         page.click(f'#terminal-tabs .term-tab[data-session-id="{v1_sid}"] .term-tab-close')
+        page.get_by_role("button", name="确认结束", exact=True).click()
         page.wait_for_selector(
             f'#terminal-tabs .term-tab[data-session-id="{v1_sid}"]',
             state="detached",
@@ -172,6 +173,20 @@ def test_multi_tab_verify_and_zero_js_errors(probe_workbench, browser):
             assert spec_now["session"]["session_id"] == original_sid
 
         page.screenshot(path=str(live_workbench.screenshots_dir / "04-after-close.png"))
+        verify_tabs.first.click()
+        locate = page.locator("#locate-session")
+        expect(locate).to_be_hidden()
+        httpx.post(f"{live_workbench.base_url}/api/sessions/{original_sid}/hook",
+                   json={"hook_event_name": "PermissionRequest", "tool_name": "Bash"}).raise_for_status()
+        expect(locate).to_be_visible()
+        writes = []
+        page.on("request", lambda r: writes.append(r.url) if r.method != "GET" else None)
+        page.screenshot(path=live_workbench.screenshots_dir / "05-main-permission.png")
+        locate.click()
+        expect(page.locator(".slot-active textarea")).to_be_focused()
+        assert page.evaluate("state.activeSessionId") == original_sid
+        expect(locate).to_be_hidden()
+        assert not writes
 
 
 def test_versions_home_and_local_assets(live_workbench, browser):

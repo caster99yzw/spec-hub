@@ -290,7 +290,10 @@ def test_draft_to_catalog(probe_workbench, browser):
     hub = probe_workbench
     title = "跨域交付样例"
     cli(hub, "new", "outside", "--project", "unrelated-proj", "--title", title)
-    with httpx.Client(base_url=hub.base_url, timeout=15) as client, workbench_page(hub, browser) as page:
+    expected_errors = []
+    with httpx.Client(base_url=hub.base_url, timeout=15) as client, workbench_page(
+        hub, browser, expected_console_errors=expected_errors
+    ) as page:
         page.click("#btn-create-spec")
         page.select_option("#create-project", "alpha-app")
         page.fill("#create-idea", title)
@@ -305,6 +308,37 @@ def test_draft_to_catalog(probe_workbench, browser):
         log(hub, slug=slug, sid=sid, spec_file=str(path), source=doc["id"])
         hook(hub, client, sid, "SessionStart").raise_for_status()
         wait_for(lambda: inputs(hub, sid))
+        initial = path.read_bytes()
+        hook(hub, client, sid, "UserPromptSubmit", prompt="先讨论，不落盘").raise_for_status()
+        turn(hub, client, sid, "discuss", "待反馈\n[TASK:pending]").raise_for_status()
+        assert path.read_bytes() == initial
+        hook(hub, client, sid, "UserPromptSubmit", prompt="沉淀文档吧").raise_for_status()
+        with path.open("a", encoding="utf-8") as file:
+            file.write("\n已讨论的范围，待反馈\n")
+        turn(hub, client, sid, "partial", "已写入，待反馈\n[TASK:pending]", True).raise_for_status()
+        expect(page.locator("#doc-rendered")).to_contain_text("已讨论的范围，待反馈")
+        assert workflow(hub, client, slug)["task"] == "exec"
+        assert not any("review prompt spec" in line for line in inputs(hub, sid))
+        page.click("#btn-stage-action")
+        page.click("#btn-cancel-gate")
+        assert cli(hub, "show", slug)["status"] == "draft"
+        page.screenshot(path=hub.screenshots_dir / "partial-draft.png")
+        import stat
+        partial = path.read_bytes()
+        page.click("#btn-stage-action")
+        path.chmod(stat.S_IREAD)
+        try:
+            with page.expect_response("**/status") as failed:
+                page.click("#btn-force-gate")
+            assert failed.value.status == 409
+            expected_errors.append((hub.base_url + url + "/status",
+                                    "Failed to load resource: the server responded with a status of 409 (Conflict)"))
+            expect(page.locator("#feedback-banner.error")).to_be_visible()
+            page.screenshot(path=hub.screenshots_dir / "save-failed.png")
+            expect(page.locator('#btn-stage-action[data-action="save"]')).to_be_visible()
+            assert path.read_bytes() == partial and cli(hub, "show", slug)["status"] == "draft"
+        finally:
+            path.chmod(stat.S_IWRITE | stat.S_IREAD)
         hook(hub, client, sid, "UserPromptSubmit", prompt="就在当前会话选，跨模块别漏掉交接").raise_for_status()
         with path.open("a", encoding="utf-8") as file:
             file.write("\n仅改接单选接单。跨模块增加插件与交接，重复检查执行一次，缺证补查。"
@@ -336,6 +370,9 @@ def test_draft_to_catalog(probe_workbench, browser):
         if page.locator("#btn-force-gate").is_visible():
             page.click("#btn-force-gate")
         page.locator('.group-in_progress + .group-list .spec-card.active').wait_for()
+        assert cli(hub, "show", slug)["status"] == "saved"
+        assert "已讨论的范围，待反馈" in path.read_text(encoding="utf-8")
+        assert client.get(url).json()["session"]["session_id"] == sid
         assert not page.locator(".group-saved").count()
         (hub.data_dir / "phase-ready").touch()
         (hub.data_dir / "allow-implementation").touch()

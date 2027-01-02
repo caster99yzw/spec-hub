@@ -1,7 +1,7 @@
-import { state, listen } from "../core/state.js?v=73";
-import { isAgentDisabledForSpec } from "./workspace.js?v=73";
-import { renderPhasesBar } from "./workflow.js?v=73";
-import { archiveLabel } from "./archive.js?v=73";
+import { state, listen } from "../core/state.js?v=76";
+import { isAgentDisabledForSpec } from "./workspace.js?v=76";
+import { renderPhasesBar } from "./workflow.js?v=76";
+import { archiveLabel } from "./archive.js?v=76";
 
 let lastRenderedDocSlug = null;
 let lastRenderedDocContent = null;
@@ -147,7 +147,9 @@ export function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {
     const label = document.getElementById(id);
     label.title = label.textContent = value || "";
   }
-  document.getElementById("btn-open-dir").title = `打开项目目录：${sp.project_root_path}`;
+  const openDir = document.getElementById("btn-open-dir");
+  openDir.classList.remove("hidden");
+  openDir.title = `打开项目目录：${sp.project_root_path}`;
 
   // Stage-specific primary button in topbar:
   //   draft -> 保存 (+ 强制归档) | saved -> 开始执行 (+ 强制归档) | in_progress -> 归档 | archived -> none
@@ -203,7 +205,8 @@ export function renderWorkspaceMetadataAndDoc(sp, { preserveScroll = false } = {
     a.href = lnk.url;
     a.target = "_blank";
     a.rel = "noopener noreferrer";
-    a.textContent = lnk.label || lnk.url;
+    a.textContent = (lnk.label || lnk.url) + " ↗";
+    a.title = lnk.url;
     linksEl.appendChild(a);
   }
 

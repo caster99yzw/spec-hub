@@ -103,4 +103,6 @@ python -m pytest verify/e2e/test_ui_e2e.py::test_workbench_ui_multi_tab_verify_f
 python -m pytest verify/e2e/test_ui_e2e.py::test_draft_to_catalog -v -ra
 ```
 
+核对 partial-draft.png 和 save-failed.png。只读草稿应仅在定稿请求产生一次预期的 HTTP 409，正文逐字节不变，解除只读后沿用原会话。核对仅归档取消时没有创建任务，确认后重开能看到原验收记录，CLI 与工作台读取同一份归档正文。
+
 按节点保留命令、退出码、日志及相关截图或文件，汇总到本次根 report.md。核对 [分支预期](e2e/coverage.md#页面操作分支与预期)。检查夹具关闭浏览器、服务、监听端口和子进程，仅清理本次临时资源。失败、漏跑、所需环境或证据缺失立即停止提交和发布。

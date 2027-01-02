@@ -710,9 +710,9 @@ def reduce_workflow(
             no_delivery = verdict == "pending" or (not mutated and verdict not in ("review", "passed"))
             if domain in ("spec", "coding") and no_delivery:
                 wait_msg = (
-                    "等待需求澄清与草稿落盘"
+                    "草稿待反馈，可继续编辑"
                     if domain == "spec"
-                    else f"{eff_state.wf} 尚未开始，请核对会话" if verdict == "pending"
+                    else f"{eff_state.wf} 尚未交付，请核对会话" if verdict == "pending"
                     else f"{eff_state.wf} 执行中（本轮未修改文件，未触发自动 Review）"
                 )
                 nxt = replace(

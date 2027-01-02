@@ -31,6 +31,8 @@ class SpecRegisterReq(BaseModel):
 
 class StatusUpdateReq(BaseModel):
     status: str
+    content: str | None = None
+    version: int | None = None
     no_hooks: bool = False
 
 
@@ -219,7 +221,12 @@ def register(app: FastAPI, services: "Services") -> None:
     @app.post("/api/specs/{slug}/status")
     def update_status(slug: str, req: StatusUpdateReq, request: Request):
         try:
-            updated = service.set_status(slug, req.status, no_hooks=req.no_hooks)
+            updated = service.set_status(slug, req.status, no_hooks=req.no_hooks,
+                                         expected_content=req.content, expected_version=req.version)
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail="无法写入文档，请检查只读属性、文件占用和写入权限后重试") from exc
+        except (RuntimeError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except ValueError as exc:

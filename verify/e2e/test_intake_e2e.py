@@ -1,4 +1,5 @@
 import httpx
+from playwright.sync_api import expect
 
 from workbench_checks import workbench_page
 
@@ -34,6 +35,40 @@ def test_intake_pool_and_daemon(probe_workbench, browser):
 
         # Dismiss E2E-1 inside popover
         pending_row.locator(".intake-dismiss-btn").click()
+        # A different order changes while the user is reading the confirmation.
+        def update_neighbor(route):
+            payload = route.fetch().json()
+            next_order = next(o for o in payload["orders"] if o["external_id"] == "E2E-2")
+            next_order["title"] = "另一条单据已更新"
+            route.fulfill(json=payload)
+
+        def refresh_orders():
+            with page.expect_response("**/api/intake/orders"):
+                page.evaluate("""async () => {
+                    const version = new URL(document.querySelector('script[type="module"]').src).search
+                    const {loadIntakeOrders} = await import('/static/features/intake.js' + version)
+                    await loadIntakeOrders()
+                }""")
+
+        page.route("**/api/intake/orders", update_neighbor)
+        try:
+            refresh_orders()
+            expect(page.locator("#intake-order-list")).to_contain_text("另一条单据已更新")
+        finally:
+            page.unroute("**/api/intake/orders", update_neighbor)
+        refresh_orders()
+        expect(page.locator("#intake-order-list")).to_contain_text(titles["E2E-2"])
+        expect(page.locator("#btn-cancel-gate")).to_be_focused()
+        page.keyboard.press("Escape")
+        page.screenshot(path=hub.screenshots_dir / "dismiss-escape.png")
+        assert pending_row.is_visible()
+        assert not page.locator("#gate-modal").is_visible()
+        expect(pending_row.locator(".intake-dismiss-btn")).to_be_focused()
+        pending_row.locator(".intake-dismiss-btn").click()
+        page.click("#btn-cancel-gate")
+        assert pending_row.is_visible()
+        pending_row.locator(".intake-dismiss-btn").click()
+        page.click("#btn-force-gate")
         page.wait_for_function(
             "() => !document.getElementById('intake-order-list').innerText.includes('E2E 接单池待办')",
             timeout=5_000,
@@ -145,6 +180,7 @@ def test_intake_order_chain(probe_workbench, browser):
         page.locator("#intake-popover").wait_for(state="visible")
         assert page.locator("#spec-workspace").is_visible()
         page.locator(".intake-row", has_text="ignore").locator(".intake-dismiss-btn").click()
+        page.click("#btn-force-gate")
         page.locator(".intake-row", has_text="ignore").wait_for(state="hidden")
         page.click("#btn-intake-toggle-daemon")
         wait_for(lambda: any(x["event"] == "after_intake_claimed" for x in calls(root)))

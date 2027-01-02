@@ -260,6 +260,10 @@ def test_agent_settings_and_codex_terminal(native_project, browser, workbench_ou
         assert any(f"spechub review prompt spec {live.spec_slug}".encode() in body
                    for body in local_provider.requests)
         assert live.status == "idle"
+        # A late startup query (also replayed on reconnect) must not type into Codex.
+        page.evaluate(r"""sid => new Promise(resolve => {
+            state.termPool[sid].term.write('\x1b]10;?\x07\x1b]11;?\x07', resolve);
+        })""", live.session_id)
         page.locator(".xterm-screen").last.click()
         # Codex groups rapid key bursts as a paste, including the following Enter.
         page.keyboard.type("native ping", delay=80)
@@ -268,12 +272,14 @@ def test_agent_settings_and_codex_terminal(native_project, browser, workbench_ou
             return buf && Array.from({length: buf.length}, (_, i) =>
                 buf.getLine(i).translateToString(true)).join("").includes("native ping");
         }""", arg=live.session_id)
+        page.screenshot(path=str(workbench_output_dir / "first-input.png"))
         page.keyboard.press("Enter")
         for _ in range(40):
             if any(b"native ping" in body for body in local_provider.requests):
                 break
             page.wait_for_timeout(100)
         assert any(b"native ping" in body for body in local_provider.requests)
+        assert all(b"]10;rgb:" not in body and b"]11;rgb:" not in body for body in local_provider.requests)
         wait_for(lambda: live.prompt_submit_count == 3 and live.status == "idle")
         before_resume = _completed_turns(workbench_output_dir, live)
         assert len(before_resume) == 3

@@ -1,11 +1,11 @@
-import { state, getSpecSessions, isSideTabSession, listen } from "../core/state.js?v=73";
-import { showBanner } from "../core/ui.js?v=73";
-import { connectTerminal } from "../core/socket.js?v=73";
-import { renderSpecGroups } from "./specs.js?v=73";
-import { renderPhasesBar, updateLocateButton } from "./workflow.js?v=73";
-import { renderTerminalTabs } from "./tabs.js?v=73";
-import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=73";
-import { scheduleSync } from "./refresh.js?v=73";
+import { state, getSpecSessions, isSideTabSession, listen } from "../core/state.js?v=76";
+import { showBanner } from "../core/ui.js?v=76";
+import { connectTerminal } from "../core/socket.js?v=76";
+import { renderSpecGroups } from "./specs.js?v=76";
+import { renderPhasesBar, updateLocateButton } from "./workflow.js?v=76";
+import { renderTerminalTabs } from "./tabs.js?v=76";
+import { reviewerProfile, renderReviewerTerminalTabs } from "./reviewer.js?v=76";
+import { scheduleSync } from "./refresh.js?v=76";
 
 function ensureTerminalResizeObserver() {
   if (state.termResizeObserver) return;
@@ -210,7 +210,7 @@ function createTerminalEntry(sessionId) {
       if (reconnected) scheduleSync(true);
       if (state.activeSessionId === sessionId) {
         fitTerminal();
-        if (!reconnected || document.activeElement === document.body) term.focus();
+        if ((!reconnected || document.activeElement === document.body) && !document.querySelector(".modal:not(.hidden)")) term.focus();
       }
     },
     onMessage(msg) {
@@ -372,7 +372,10 @@ export function fitTerminal() {
     const cols = proposed.cols;
     const rows = proposed.rows;
     if (entry.term.cols !== cols || entry.term.rows !== rows) {
+      const buffer = entry.term.buffer.active;
+      const atBottom = buffer.viewportY === buffer.baseY;
       entry.term.resize(cols, rows);
+      if (atBottom) entry.term.scrollToBottom();
     }
     resetHorizontalScroll(entry.slot);
     // Avoid `entry.term.refresh()` / `_renderService.clear()` on reflow: ConPTY + Ink
@@ -429,12 +432,14 @@ export function attachTerminal(sessionId) {
   }
   state.activeSessionId = sessionId;
   updateLocateButton();
+  const focused = document.activeElement;
   requestAnimationFrame(() => {
     if (state.activeSessionId !== sessionId) return;
     fitTerminal();
     try {
       entry.term.refresh(0, Math.max(0, entry.term.rows - 1));
-      entry.term.focus();
+      if ((focused === document.activeElement || document.activeElement === document.body)
+          && !document.querySelector(".modal:not(.hidden)")) entry.term.focus();
     } catch {}
   });
 }

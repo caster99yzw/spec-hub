@@ -1,10 +1,10 @@
-import { state, upsertSpecSession, listen } from "../core/state.js?v=73";
-import { escapeHtml, showBanner } from "../core/ui.js?v=73";
-import { api, restoreOnce } from "../core/http.js?v=73";
-import { estimateTerminalDims, attachTerminal } from "./terminal.js?v=73";
-import { applyPaneVisibility } from "./workspace.js?v=73";
-import { loadSpecs } from "./specs.js?v=73";
-import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=73";
+import { state, upsertSpecSession, listen } from "../core/state.js?v=76";
+import { escapeHtml, showBanner } from "../core/ui.js?v=76";
+import { api, restoreOnce } from "../core/http.js?v=76";
+import { estimateTerminalDims, attachTerminal } from "./terminal.js?v=76";
+import { applyPaneVisibility } from "./workspace.js?v=76";
+import { loadSpecs } from "./specs.js?v=76";
+import { renderTerminalTabs, switchTerminalTab } from "./tabs.js?v=76";
 
 const pendingLaunches = new Set();
 const verifyModal = {

@@ -167,6 +167,21 @@ class TestAgentSessions(unittest.TestCase):
         info = self.client.post("/api/specs/one/session", json={}).raise_for_status().json()
         return self.state.sessions.get_session(info["session_id"])
 
+    def test_draft_save_rechecks_content_version_and_write_failure(self):
+        url = "/api/specs/one"
+        draft = self.client.get(url).raise_for_status().json()
+        path = Path(draft["file_path"])
+        original = path.read_bytes()
+        save = dict(status="saved", content=draft["content"], version=draft["workflow"]["version"])
+        for change in (dict(content="旧正文"), dict(version=save["version"] + 1)):
+            self.assertEqual(self.client.post(url + "/status", json=save | change).status_code, 409)
+            self.assertEqual(path.read_bytes(), original)
+        with patch("spec_hub.core.spec.update_status_in_file", side_effect=OSError("写入失败")):
+            self.assertEqual(self.client.post(url + "/status", json=save).status_code, 409)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.client.get(url).json()["status"], "draft")
+        self.assertEqual(self.client.post(url + "/status", json=save).json()["status"], "saved")
+
     def test_draft_handoff_and_late_turn(self):
         draft = self.main_session()
         self.record(draft, "task_started", turn_id="partial")
@@ -233,14 +248,28 @@ class TestAgentSessions(unittest.TestCase):
         assert self.client.post(url, json={"phase": "P1"}).status_code == 409
         assert len(main.terminal.pty.writes) == 2
 
+    def test_codex_color_replies_do_not_reach_prompt(self):
+        main = self.main_session()
+        write = self.state.sessions.write_input
+        fg = "\x1b]10;rgb:2020/2929/3838\x1b\\"
+        bg = "\x1b]11;rgb:f6f6/f8f8/fcfc\x07"
+        for reply in (fg, bg, fg + bg):
+            write(main.session_id, reply)
+        self.assertEqual(main.terminal.pty.writes, [])
+        self.assertFalse(main.pending_input)
+        for text in ("\x1b", fg[1:-2], "\x1b[200~" + bg + "\x1b[201~"):
+            write(main.session_id, text)
+            self.assertEqual(main.terminal.pty.writes[-1], text)
+        self.assertTrue(main.pending_input)
+
     def test_history_key_cancels_enter_but_terminal_reports_do_not(self):
         main = self.main_session()
         runtime = self.state.sessions
         sid = main.session_id
-        reports = "\x1b[?2004;1$y\x1b[?9001;0$y\x1b[12;40R\x1b[?1;2c\x1b]11;rgb:ffff/ffff/ffff\x1b\\"
+        reports = "\x1b[?2004;1$y\x1b[?9001;0$y\x1b[12;40R\x1b[?1;2c"
 
         def report_before_enter(delay):
-            runtime.write_input(sid, reports)
+            runtime.write_input(sid, reports + "\x1b]11;rgb:ffff/ffff/ffff\x1b\\")
             return False
 
         with patch.object(main.terminal.stop_event, "wait", side_effect=report_before_enter):
